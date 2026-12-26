@@ -1,0 +1,1197 @@
+pub mod runtime;
+
+pub use runtime::{
+    RuntimeError, RuntimeHandle, StandaloneToolErrorKind, StandaloneToolOutcome, StreamFrame,
+};
+
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::stream::{self, Stream};
+use meridian_mcp::McpPolicyError;
+use meridian_types::{CasHash, HarnessKind, ModelTier, ThreadId};
+use rust_embed::Embed;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::convert::Infallible;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio_stream::StreamExt;
+use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
+use ulid::Ulid;
+
+#[derive(Embed)]
+#[folder = "$OUT_DIR/web-dist"]
+struct EmbeddedPwa;
+
+const CSP_HEADER_VALUE: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+
+#[derive(Clone)]
+pub struct AppState {
+    pub runtime: RuntimeHandle,
+    pub csrf_token: Arc<String>,
+    pub session_token: Arc<String>,
+}
+
+impl AppState {
+    pub fn new(runtime: RuntimeHandle) -> Self {
+        let csrf_token = format!("{}{}", Ulid::new(), Ulid::new());
+        let session_token = format!("{}{}", Ulid::new(), Ulid::new());
+        Self {
+            runtime,
+            csrf_token: Arc::new(csrf_token),
+            session_token: Arc::new(session_token),
+        }
+    }
+}
+
+pub fn build_router(state: AppState) -> Router {
+    let api = Router::new()
+        .route("/health", get(get_health))
+        .route("/threads", get(list_threads).post(create_thread))
+        .route("/threads/{id}", get(get_thread).delete(delete_thread))
+        .route("/threads/{id}/messages", post(post_message))
+        .route("/threads/{id}/stop", post(post_stop))
+        .route("/threads/{id}/steer", post(post_steer))
+        .route("/stream", get(get_stream))
+        .route("/mcp/servers", get(get_mcp_servers))
+        .route("/mcp/servers/{server}/tools", get(get_mcp_tools))
+        .route("/mcp/call", post(post_mcp_call))
+        .route("/cas/{hash}", get(get_cas_blob));
+
+    Router::new()
+        .nest("/api/v1", api)
+        .fallback(serve_embedded_pwa)
+        .layer(middleware::from_fn_with_state(state.clone(), auth_and_security_headers))
+        .with_state(state)
+}
+
+async fn auth_and_security_headers(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let auth_cfg = &state.runtime.config().auth;
+
+    // 1. Optional Tailscale identity enforcement when proxied via `tailscale serve`
+    if let Some(ref expected_login) = auth_cfg.allowed_tailscale_login {
+        let got = req
+            .headers()
+            .get("tailscale-user-login")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim);
+        if got != Some(expected_login.as_str()) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "missing or unauthorized Tailscale-User-Login" })),
+            )
+                .into_response();
+        }
+    }
+
+    // 2. CSRF protection for browser-originated mutating requests
+    let method = req.method().clone();
+    if auth_cfg.require_csrf
+        && !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS)
+        && (req.headers().contains_key(header::ORIGIN)
+            || req.headers().contains_key("sec-fetch-site"))
+    {
+        let sec_fetch = req
+            .headers()
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok());
+        if let Some(site) = sec_fetch {
+            if site != "same-origin" && site != "none" {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "cross-site request rejected" })),
+                )
+                    .into_response();
+            }
+        }
+        let provided = req
+            .headers()
+            .get("x-meridian-csrf")
+            .and_then(|v| v.to_str().ok());
+        if provided != Some(state.csrf_token.as_str()) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "invalid or missing X-Meridian-CSRF token" })),
+            )
+                .into_response();
+        }
+    }
+
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CSP_HEADER_VALUE),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp
+}
+
+#[derive(Serialize)]
+struct HealthResponse {
+    status: &'static str,
+    version: &'static str,
+    primary_harness: HarnessKind,
+    available_harnesses: Vec<HarnessKind>,
+    mcp_read_only: bool,
+    mcp_server_count: usize,
+    csrf_token: String,
+}
+
+async fn get_health(State(state): State<AppState>) -> impl IntoResponse {
+    let mut headers = HeaderMap::new();
+    let cookie = format!(
+        "meridian_session={}; HttpOnly; SameSite=Strict; Path=/",
+        state.session_token
+    );
+    if let Ok(hv) = HeaderValue::from_str(&cookie) {
+        headers.insert(header::SET_COOKIE, hv);
+    }
+    let body = HealthResponse {
+        status: "ok",
+        version: env!("CARGO_PKG_VERSION"),
+        primary_harness: state.runtime.harness_router().primary_kind(),
+        available_harnesses: state.runtime.harness_router().available_kinds(),
+        mcp_read_only: state.runtime.config().mcp.read_only_mode,
+        mcp_server_count: state.runtime.mcp().allowed_servers().len(),
+        csrf_token: (*state.csrf_token).clone(),
+    };
+    (StatusCode::OK, headers, Json(body))
+}
+
+async fn list_threads(State(state): State<AppState>) -> Response {
+    match state.runtime.storage().list_threads(false) {
+        Ok(threads) => (StatusCode::OK, Json(json!({ "threads": threads }))).into_response(),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateThreadReq {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    default_tier: Option<ModelTier>,
+    #[serde(default)]
+    harness_kind: Option<HarnessKind>,
+}
+
+async fn create_thread(
+    State(state): State<AppState>,
+    Json(req): Json<CreateThreadReq>,
+) -> Response {
+    let tier = req
+        .default_tier
+        .unwrap_or(state.runtime.config().harness.default_tier);
+    let harness = req
+        .harness_kind
+        .unwrap_or_else(|| state.runtime.harness_router().primary_kind());
+    match state.runtime.create_thread(req.title, tier, harness).await {
+        Ok(tid) => match state.runtime.storage().list_threads(true) {
+            Ok(all) => {
+                if let Some(t) = all.into_iter().find(|x| x.thread_id == tid) {
+                    (StatusCode::CREATED, Json(json!({ "thread": t }))).into_response()
+                } else {
+                    api_error(StatusCode::INTERNAL_SERVER_ERROR, "created thread not found")
+                }
+            }
+            Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        },
+        Err(e) => api_error(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn get_thread(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let Ok(thread_id) = ThreadId::from_str(&id) else {
+        return api_error(StatusCode::BAD_REQUEST, "invalid thread_id");
+    };
+    let storage = state.runtime.storage();
+    let threads = match storage.list_threads(true) {
+        Ok(t) => t,
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let Some(thread) = threads.into_iter().find(|t| t.thread_id == thread_id) else {
+        return api_error(StatusCode::NOT_FOUND, "thread not found");
+    };
+    let turns = storage.list_turns(thread_id).unwrap_or_default();
+    let messages = storage.list_messages(thread_id).unwrap_or_default();
+    let tool_calls = storage
+        .list_tool_calls_for_thread(thread_id)
+        .unwrap_or_default();
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "thread": thread,
+            "turns": turns,
+            "messages": messages,
+            "tool_calls": tool_calls,
+        })),
+    )
+        .into_response()
+}
+
+async fn delete_thread(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let Ok(thread_id) = ThreadId::from_str(&id) else {
+        return api_error(StatusCode::BAD_REQUEST, "invalid thread_id");
+    };
+    match state.runtime.archive_thread(thread_id).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct PostMessageReq {
+    text: String,
+    #[serde(default)]
+    harness_override: Option<HarnessKind>,
+    #[serde(default = "default_device")]
+    device_id: String,
+}
+
+fn default_device() -> String {
+    "web".to_string()
+}
+
+async fn post_message(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<PostMessageReq>,
+) -> Response {
+    let Ok(thread_id) = ThreadId::from_str(&id) else {
+        return api_error(StatusCode::BAD_REQUEST, "invalid thread_id");
+    };
+    match state
+        .runtime
+        .submit_user_message(thread_id, req.text, req.harness_override, req.device_id)
+        .await
+    {
+        Ok(turn_id) => (
+            StatusCode::ACCEPTED,
+            Json(json!({ "thread_id": thread_id, "turn_id": turn_id })),
+        )
+            .into_response(),
+        Err(RuntimeError::Kernel(meridian_kernel::KernelError::ThreadBusy { .. })) => {
+            api_error(StatusCode::CONFLICT, "thread already has an active turn")
+        }
+        Err(e) => api_error(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct StopReq {
+    #[serde(default = "default_stop_reason")]
+    reason: String,
+}
+
+fn default_stop_reason() -> String {
+    "user_stop".to_string()
+}
+
+async fn post_stop(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<StopReq>>,
+) -> Response {
+    let Ok(thread_id) = ThreadId::from_str(&id) else {
+        return api_error(StatusCode::BAD_REQUEST, "invalid thread_id");
+    };
+    let reason = body.map(|b| b.0.reason).unwrap_or_else(default_stop_reason);
+    match state.runtime.cancel_active_turn(thread_id, reason).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct SteerReq {
+    directive: String,
+    #[serde(default)]
+    preemptive: bool,
+}
+
+async fn post_steer(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<SteerReq>,
+) -> Response {
+    let Ok(thread_id) = ThreadId::from_str(&id) else {
+        return api_error(StatusCode::BAD_REQUEST, "invalid thread_id");
+    };
+    match state
+        .runtime
+        .steer_active_turn(thread_id, req.directive, req.preemptive)
+        .await
+    {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct StreamQuery {
+    #[serde(default)]
+    after_seq: u64,
+    #[serde(default)]
+    thread_id: Option<String>,
+}
+
+fn frame_to_sse_event(frame: &StreamFrame) -> Option<SseEvent> {
+    let data = serde_json::to_string(frame).ok()?;
+    let mut ev = SseEvent::default().data(data);
+    if let Some(seq) = frame.global_seq {
+        ev = ev.id(seq.to_string());
+    }
+    Some(ev)
+}
+
+fn resolve_after_seq(query_after_seq: u64, headers: &HeaderMap) -> u64 {
+    let header_seq = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .and_then(|s| s.parse::<u64>().ok());
+    match header_seq {
+        Some(h) => query_after_seq.max(h),
+        None => query_after_seq,
+    }
+}
+
+async fn get_stream(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<StreamQuery>,
+) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
+    let after_seq = resolve_after_seq(q.after_seq, &headers);
+    let thread_filter = q
+        .thread_id
+        .as_deref()
+        .and_then(|s| ThreadId::from_str(s).ok());
+
+    // Subscribe BEFORE querying backlog so zero events are missed between replay and live tail
+    let rx = state.runtime.subscribe_stream();
+
+    let backlog = if after_seq > 0 {
+        state
+            .runtime
+            .storage()
+            .events_after(after_seq, thread_filter)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let max_replayed_seq = backlog.last().map(|e| e.global_seq).unwrap_or(after_seq);
+    let replay_frames: Vec<Result<SseEvent, Infallible>> = backlog
+        .iter()
+        .filter_map(runtime::event_to_replay_frame)
+        .filter_map(|frame| frame_to_sse_event(&frame).map(Ok))
+        .collect();
+
+    let live_stream = stream::unfold(
+        (BroadcastStream::new(rx), false),
+        move |(mut stream, terminated)| async move {
+            if terminated {
+                return None;
+            }
+            loop {
+                match stream.next().await {
+                    Some(Ok(frame)) => {
+                        if let Some(seq) = frame.global_seq {
+                            if seq <= max_replayed_seq {
+                                continue;
+                            }
+                        }
+                        if let Some(tf) = thread_filter {
+                            if frame.thread_id.is_some() && frame.thread_id != Some(tf) {
+                                continue;
+                            }
+                        }
+                        if let Some(ev) = frame_to_sse_event(&frame) {
+                            return Some((Ok(ev), (stream, false)));
+                        }
+                    }
+                    Some(Err(BroadcastStreamRecvError::Lagged(skipped))) => {
+                        let payload = json!({
+                            "kind": "resync",
+                            "reason": "lagged",
+                            "skipped": skipped,
+                        });
+                        let ev = SseEvent::default()
+                            .event("resync")
+                            .data(payload.to_string());
+                        // Emit resync once and close stream cleanly so client reconnects from SQLite
+                        return Some((Ok(ev), (stream, true)));
+                    }
+                    None => {
+                        return None;
+                    }
+                }
+            }
+        },
+    );
+
+    let combined = stream::iter(replay_frames).chain(live_stream);
+    Sse::new(combined).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("{\"kind\":\"ping\"}"),
+    )
+}
+
+async fn get_mcp_servers(State(state): State<AppState>) -> impl IntoResponse {
+    let servers = state.runtime.mcp().allowed_servers();
+    (StatusCode::OK, Json(json!({ "servers": servers })))
+}
+
+async fn get_mcp_tools(State(state): State<AppState>, Path(server): Path<String>) -> Response {
+    match state.runtime.mcp().list_tools(&server).await {
+        Ok(tools) => (StatusCode::OK, Json(json!({ "tools": tools }))).into_response(),
+        Err(McpPolicyError::SecurityPolicyViolation {
+            server,
+            tool,
+            rule,
+            layer,
+        }) => {
+            let _ = state
+                .runtime
+                .record_security_violation(None, None, server, tool, rule.clone(), layer)
+                .await;
+            api_error(StatusCode::FORBIDDEN, format!("SecurityPolicyViolation: {rule}"))
+        }
+        Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct McpCallReq {
+    thread_id: String,
+    server: String,
+    tool: String,
+    #[serde(default)]
+    arguments: Value,
+}
+
+async fn post_mcp_call(State(state): State<AppState>, Json(req): Json<McpCallReq>) -> Response {
+    let Ok(thread_id) = ThreadId::from_str(&req.thread_id) else {
+        return api_error(StatusCode::BAD_REQUEST, "invalid thread_id");
+    };
+    let args_json = serde_json::to_string(&req.arguments).unwrap_or_else(|_| "{}".to_string());
+    match state
+        .runtime
+        .execute_read_only_tool(thread_id, req.server, req.tool, args_json)
+        .await
+    {
+        Ok(outcome) => {
+            let status = if outcome.ok {
+                StatusCode::OK
+            } else {
+                match outcome.error_kind {
+                    Some(StandaloneToolErrorKind::PolicyDenied) => StatusCode::FORBIDDEN,
+                    Some(StandaloneToolErrorKind::Cancelled) => StatusCode::CONFLICT,
+                    Some(StandaloneToolErrorKind::UpstreamError) | None => StatusCode::BAD_GATEWAY,
+                }
+            };
+            (status, Json(outcome)).into_response()
+        }
+        Err(e) => api_error(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn get_cas_blob(State(state): State<AppState>, Path(hash_hex): Path<String>) -> Response {
+    let Ok(hash) = CasHash::from_hex(&hash_hex) else {
+        return api_error(StatusCode::BAD_REQUEST, "invalid blake3 hex hash");
+    };
+    match state.runtime.storage().get_cas_blob(&hash) {
+        Ok((bytes, media_type)) => {
+            let ct = media_type.unwrap_or_else(|| "application/octet-stream".to_string());
+            let mut headers = HeaderMap::new();
+            if let Ok(hv) = HeaderValue::from_str(&ct) {
+                headers.insert(header::CONTENT_TYPE, hv);
+            }
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=31536000, immutable"),
+            );
+            if let Ok(etag) = HeaderValue::from_str(&format!("\"{hash_hex}\"")) {
+                headers.insert(header::ETAG, etag);
+            }
+            (StatusCode::OK, headers, bytes).into_response()
+        }
+        Err(_) => api_error(StatusCode::NOT_FOUND, "blob not found"),
+    }
+}
+
+async fn serve_embedded_pwa(uri: Uri) -> Response {
+    let raw_path = uri.path().trim_start_matches('/');
+    let path = if raw_path.is_empty() {
+        "index.html"
+    } else {
+        raw_path
+    };
+
+    let (asset, effective_path) = match EmbeddedPwa::get(path) {
+        Some(file) => (Some(file), path),
+        None => (EmbeddedPwa::get("index.html"), "index.html"),
+    };
+
+    match asset {
+        Some(file) => {
+            let mime = mime_guess::from_path(effective_path).first_or_octet_stream();
+            let mut headers = HeaderMap::new();
+            if let Ok(hv) = HeaderValue::from_str(mime.as_ref()) {
+                headers.insert(header::CONTENT_TYPE, hv);
+            }
+            if effective_path.starts_with("assets/") {
+                headers.insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=31536000, immutable"),
+                );
+            } else {
+                headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            }
+            (StatusCode::OK, headers, file.data.into_owned()).into_response()
+        }
+        None => (StatusCode::NOT_FOUND, "PWA assets not embedded").into_response(),
+    }
+}
+
+fn api_error(status: StatusCode, msg: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": msg.into() }))).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use meridian_mcp::McpMuxClient;
+    use meridian_storage::Storage;
+    use meridian_types::{MeridianConfig, SecretScrubber};
+    use tempfile::tempdir;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn server_chat_turn_and_admitter_exclusion_and_embedded_pwa() {
+        let dir = tempdir().unwrap();
+        let mut cfg = MeridianConfig::default();
+        cfg.data_dir = dir.path().to_path_buf();
+        cfg.harness.primary = HarnessKind::Mock;
+        cfg.mcp.token_path = dir.path().join("no-token");
+
+        let storage = Storage::open(&cfg.data_dir).unwrap();
+        let mcp = McpMuxClient::from_config(&cfg.mcp).unwrap();
+        let scrubber = Arc::new(SecretScrubber::new());
+        let runtime = RuntimeHandle::spawn(cfg, storage.clone(), mcp, scrubber).unwrap();
+        let app = build_router(AppState::new(runtime.clone()));
+
+        // 1. Embedded Svelte 5 PWA serves index.html with HTTP CSP header
+        let root_resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(root_resp.status(), StatusCode::OK);
+        assert!(root_resp.headers().contains_key(header::CONTENT_SECURITY_POLICY));
+        let html = String::from_utf8_lossy(
+            &axum::body::to_bytes(root_resp.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .into_owned();
+        assert!(html.contains("viewport-fit=cover"));
+        assert!(!html.contains("<iframe csp="));
+
+        // 2. Create thread
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/threads")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"title":"Integration Test"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let bytes = axum::body::to_bytes(create_resp.into_body(), 65536)
+            .await
+            .unwrap();
+        let created: Value = serde_json::from_slice(&bytes).unwrap();
+        let thread_id = created["thread"]["thread_id"].as_str().unwrap().to_string();
+
+        // 3. Submit chat message through mock harness and wait briefly for completion
+        let msg_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/threads/{thread_id}/messages"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"text":"Hello Meridian"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(msg_resp.status(), StatusCode::ACCEPTED);
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let detail_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/threads/{thread_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let detail_bytes = axum::body::to_bytes(detail_resp.into_body(), 65536)
+            .await
+            .unwrap();
+        let detail: Value = serde_json::from_slice(&detail_bytes).unwrap();
+        assert_eq!(detail["messages"].as_array().unwrap().len(), 2);
+
+        // 4. Attempting admitter via HTTP API returns 403 and records SecurityPolicyViolation in SQLite!
+        let admitter_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/mcp/servers/admitter/tools")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admitter_resp.status(), StatusCode::FORBIDDEN);
+        assert!(!storage.list_security_violations().unwrap().is_empty());
+
+        // 5. Attempting W2 write via /api/v1/mcp/call returns 403 blocked cleanly
+        let w2_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/mcp/call")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"thread_id":"{thread_id}","server":"slack","tool":"conversations_add_message","arguments":{{}}}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(w2_resp.status(), StatusCode::FORBIDDEN);
+
+        // 6. Control-lane Stop preempts an active turn cleanly
+        let long_msg = "Long message to exercise preemptive stop control lane ".repeat(12);
+        let msg2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/threads/{thread_id}/messages"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "text": long_msg }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(msg2.status(), StatusCode::ACCEPTED);
+
+        let stop_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/threads/{thread_id}/stop"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"reason":"test_stop"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stop_resp.status(), StatusCode::OK);
+
+        let after_stop = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/threads/{thread_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let after_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(after_stop.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(after_json["thread"]["active_turn_id"].is_null());
+
+        runtime.shutdown().await;
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct ParsedSseEvent {
+        event: Option<String>,
+        id: Option<String>,
+        data: String,
+    }
+
+    fn parse_sse_blocks(raw: &str) -> Vec<ParsedSseEvent> {
+        let mut out = Vec::new();
+        for block in raw.split("\n\n") {
+            let mut event = None;
+            let mut id = None;
+            let mut data_lines = Vec::new();
+            for line in block.lines() {
+                if line.starts_with(':') || line.is_empty() {
+                    continue;
+                }
+                if let Some(v) = line.strip_prefix("event:") {
+                    event = Some(v.trim_start().to_string());
+                } else if let Some(v) = line.strip_prefix("id:") {
+                    id = Some(v.trim_start().to_string());
+                } else if let Some(v) = line.strip_prefix("data:") {
+                    data_lines.push(v.trim_start().to_string());
+                }
+            }
+            if event.is_some() || id.is_some() || !data_lines.is_empty() {
+                out.push(ParsedSseEvent {
+                    event,
+                    id,
+                    data: data_lines.join("\n"),
+                });
+            }
+        }
+        out
+    }
+
+    async fn read_sse_events(body: Body, expected_count: usize) -> Vec<ParsedSseEvent> {
+        let mut stream = body.into_data_stream();
+        let mut buf = String::new();
+        let mut events = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+
+        while events.len() < expected_count {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!remaining.is_zero(), "timed out waiting for SSE events; got {events:?}");
+            let chunk = tokio::time::timeout(remaining, stream.next())
+                .await
+                .expect("SSE chunk timeout")
+                .expect("SSE stream ended prematurely")
+                .expect("SSE body error");
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+
+            while let Some(pos) = buf.find("\n\n") {
+                let block = buf[..pos].to_string();
+                buf.drain(..pos + 2);
+                events.extend(parse_sse_blocks(&block));
+            }
+        }
+        events
+    }
+
+    #[tokio::test]
+    async fn sse_emits_id_and_resumes_from_last_event_id_and_after_seq_precedence() {
+        let dir = tempdir().unwrap();
+        let mut cfg = MeridianConfig::default();
+        cfg.data_dir = dir.path().to_path_buf();
+        cfg.harness.primary = HarnessKind::Mock;
+        cfg.mcp.token_path = dir.path().join("no-token");
+
+        let storage = Storage::open(&cfg.data_dir).unwrap();
+        let mcp = McpMuxClient::from_config(&cfg.mcp).unwrap();
+        let scrubber = Arc::new(SecretScrubber::new());
+        let runtime = RuntimeHandle::spawn(cfg, storage.clone(), mcp, scrubber).unwrap();
+        let app = build_router(AppState::new(runtime.clone()));
+
+        // Create 4 threads so we have 4 persisted, replayable events (global_seq 1..=4)
+        for i in 1..=4 {
+            runtime
+                .create_thread(format!("Thread {i}"), ModelTier::T1Balanced, HarnessKind::Mock)
+                .await
+                .unwrap();
+        }
+        let all_events = storage.load_all_events().unwrap();
+        let replayable_seqs: Vec<u64> = all_events
+            .iter()
+            .filter_map(|e| runtime::event_to_replay_frame(e).and_then(|f| f.global_seq))
+            .collect();
+        assert_eq!(replayable_seqs, vec![1, 2, 3, 4]);
+
+        // Case A: Last-Event-ID header only (no ?after_seq=) resumes after seq 2 -> yields 3, 4
+        let resp_a = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/stream")
+                    .header("Last-Event-ID", "2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_a.status(), StatusCode::OK);
+        let evs_a = read_sse_events(resp_a.into_body(), 2).await;
+        let seqs_a: Vec<u64> = evs_a
+            .iter()
+            .map(|ev| {
+                let json: Value = serde_json::from_str(&ev.data).unwrap();
+                let seq = json["global_seq"].as_u64().unwrap();
+                assert_eq!(ev.id.as_deref(), Some(seq.to_string().as_str()));
+                seq
+            })
+            .collect();
+        assert_eq!(seqs_a, vec![3, 4]);
+
+        // Case B: Stale ?after_seq=1 + newer Last-Event-ID: 3 -> uses larger (3), yields only 4
+        let resp_b = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/stream?after_seq=1")
+                    .header("Last-Event-ID", "3")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_b.status(), StatusCode::OK);
+        let evs_b = read_sse_events(resp_b.into_body(), 1).await;
+        assert_eq!(evs_b[0].id.as_deref(), Some("4"));
+        let json_b: Value = serde_json::from_str(&evs_b[0].data).unwrap();
+        assert_eq!(json_b["global_seq"].as_u64(), Some(4));
+
+        // Case C: Newer ?after_seq=3 + stale Last-Event-ID: 1 -> uses larger (3), yields only 4
+        let resp_c = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/stream?after_seq=3")
+                    .header("Last-Event-ID", "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_c.status(), StatusCode::OK);
+        let evs_c = read_sse_events(resp_c.into_body(), 1).await;
+        assert_eq!(evs_c[0].id.as_deref(), Some("4"));
+        let json_c: Value = serde_json::from_str(&evs_c[0].data).unwrap();
+        assert_eq!(json_c["global_seq"].as_u64(), Some(4));
+
+        // Case D: Unparsable Last-Event-ID header is ignored gracefully
+        let resp_d = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/stream?after_seq=3")
+                    .header("Last-Event-ID", "not-a-valid-seq")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_d.status(), StatusCode::OK);
+        let evs_d = read_sse_events(resp_d.into_body(), 1).await;
+        assert_eq!(evs_d[0].id.as_deref(), Some("4"));
+
+        // Case E: Live persisted frames carry `id: <global_seq>`, ephemeral delta frames omit `id:`
+        let resp_live = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/stream")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_live.status(), StatusCode::OK);
+
+        runtime.broadcast_frame_for_test(StreamFrame {
+            kind: "delta".to_string(),
+            global_seq: None,
+            thread_id: None,
+            turn_id: None,
+            delta: Some("hello".to_string()),
+            state: None,
+            reason: None,
+            message: None,
+            tool_call: None,
+            server: None,
+            tool: None,
+            rule: None,
+        });
+        runtime
+            .create_thread("Live Thread 5".into(), ModelTier::T1Balanced, HarnessKind::Mock)
+            .await
+            .unwrap();
+
+        let live_evs = read_sse_events(resp_live.into_body(), 2).await;
+        assert_eq!(live_evs[0].id, None);
+        let delta_json: Value = serde_json::from_str(&live_evs[0].data).unwrap();
+        assert_eq!(delta_json["kind"], "delta");
+
+        assert_eq!(live_evs[1].id.as_deref(), Some("5"));
+        let live_json: Value = serde_json::from_str(&live_evs[1].data).unwrap();
+        assert_eq!(live_json["global_seq"].as_u64(), Some(5));
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sse_lagged_subscriber_emits_resync_and_ends_stream() {
+        let dir = tempdir().unwrap();
+        let mut cfg = MeridianConfig::default();
+        cfg.data_dir = dir.path().to_path_buf();
+        cfg.harness.primary = HarnessKind::Mock;
+        cfg.mcp.token_path = dir.path().join("no-token");
+
+        let storage = Storage::open(&cfg.data_dir).unwrap();
+        let mcp = McpMuxClient::from_config(&cfg.mcp).unwrap();
+        let scrubber = Arc::new(SecretScrubber::new());
+        let runtime = RuntimeHandle::spawn(cfg, storage, mcp, scrubber).unwrap();
+        let app = build_router(AppState::new(runtime.clone()));
+
+        // Subscribe via HTTP SSE without reading from the body yet
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/stream")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Overflow the 1024-message broadcast channel capacity before reading
+        for seq in 1..=1100u64 {
+            runtime.broadcast_frame_for_test(StreamFrame {
+                kind: "thread_updated".to_string(),
+                global_seq: Some(seq),
+                thread_id: None,
+                turn_id: None,
+                delta: None,
+                state: None,
+                reason: None,
+                message: None,
+                tool_call: None,
+                server: None,
+                tool: None,
+                rule: None,
+            });
+        }
+
+        // Stream must emit the resync event and terminate cleanly (EOF) without continuing after gap
+        let raw_bytes = tokio::time::timeout(
+            Duration::from_secs(3),
+            axum::body::to_bytes(resp.into_body(), 1024 * 1024),
+        )
+        .await
+        .expect("lagged SSE stream must close cleanly instead of hanging")
+        .unwrap();
+
+        let text = String::from_utf8(raw_bytes.to_vec()).unwrap();
+        let events = parse_sse_blocks(&text);
+        assert_eq!(events.len(), 1, "expected only the resync event before stream end, got {events:?}");
+        assert_eq!(events[0].event.as_deref(), Some("resync"));
+        assert_eq!(events[0].id, None);
+        let payload: Value = serde_json::from_str(&events[0].data).unwrap();
+        assert_eq!(payload["kind"], "resync");
+        assert_eq!(payload["reason"], "lagged");
+        assert!(payload["skipped"].as_u64().unwrap_or(0) > 0);
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn post_mcp_call_returns_403_for_policy_denial_and_502_for_upstream_errors() {
+        // Reserve and immediately close a local port so mcp-mux is deterministically unreachable
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let dir = tempdir().unwrap();
+        let mut cfg = MeridianConfig::default();
+        cfg.data_dir = dir.path().to_path_buf();
+        cfg.harness.primary = HarnessKind::Mock;
+        cfg.mcp.token_path = dir.path().join("no-token");
+        cfg.mcp.base_url = format!("http://{closed_addr}");
+
+        let storage = Storage::open(&cfg.data_dir).unwrap();
+        let mcp = McpMuxClient::from_config(&cfg.mcp).unwrap();
+        let scrubber = Arc::new(SecretScrubber::new());
+        let runtime = RuntimeHandle::spawn(cfg, storage, mcp, scrubber).unwrap();
+        let app = build_router(AppState::new(runtime.clone()));
+
+        let thread_id = runtime
+            .create_thread("MCP Status Test".into(), ModelTier::T1Balanced, HarnessKind::Mock)
+            .await
+            .unwrap();
+
+        // 1. Policy denial (W2 write blocked in Sprint 1 read-only mode) -> 403 FORBIDDEN
+        let w2_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/mcp/call")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"thread_id":"{thread_id}","server":"slack","tool":"conversations_add_message","arguments":{{}}}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(w2_resp.status(), StatusCode::FORBIDDEN);
+        let w2_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(w2_resp.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(w2_body["ok"], false);
+        assert_eq!(w2_body["error_kind"], "policy_denied");
+
+        // 2. Policy denial (admitter hard exclusion) -> 403 FORBIDDEN
+        let admitter_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/mcp/call")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"thread_id":"{thread_id}","server":"admitter","tool":"my_access","arguments":{{}}}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admitter_resp.status(), StatusCode::FORBIDDEN);
+        let admitter_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(admitter_resp.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(admitter_body["ok"], false);
+        assert_eq!(admitter_body["error_kind"], "policy_denied");
+
+        // 3. Unreachable mcp-mux on permitted R2 read -> 502 BAD_GATEWAY
+        let unreachable_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/mcp/call")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"thread_id":"{thread_id}","server":"kubernetes","tool":"pods_list","arguments":{{}}}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unreachable_resp.status(), StatusCode::BAD_GATEWAY);
+        let unreachable_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(unreachable_resp.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(unreachable_body["ok"], false);
+        assert_eq!(unreachable_body["error_kind"], "upstream_error");
+
+        runtime.shutdown().await;
+
+        // 4. Upstream HTTP 500 / protocol error from mcp-mux -> 502 BAD_GATEWAY
+        let err_mux = Router::new().route(
+            "/{server}/mcp",
+            post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "upstream exploded") }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mux_addr = listener.local_addr().unwrap();
+        let mux_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, err_mux).await;
+        });
+
+        let dir2 = tempdir().unwrap();
+        let mut cfg2 = MeridianConfig::default();
+        cfg2.data_dir = dir2.path().to_path_buf();
+        cfg2.harness.primary = HarnessKind::Mock;
+        cfg2.mcp.token_path = dir2.path().join("no-token");
+        cfg2.mcp.base_url = format!("http://{mux_addr}");
+
+        let storage2 = Storage::open(&cfg2.data_dir).unwrap();
+        let mcp2 = McpMuxClient::from_config(&cfg2.mcp).unwrap();
+        let runtime2 =
+            RuntimeHandle::spawn(cfg2, storage2, mcp2, Arc::new(SecretScrubber::new())).unwrap();
+        let app2 = build_router(AppState::new(runtime2.clone()));
+
+        let thread_id2 = runtime2
+            .create_thread("MCP 500 Test".into(), ModelTier::T1Balanced, HarnessKind::Mock)
+            .await
+            .unwrap();
+
+        let proto_resp = app2
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/mcp/call")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"thread_id":"{thread_id2}","server":"kubernetes","tool":"pods_list","arguments":{{}}}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(proto_resp.status(), StatusCode::BAD_GATEWAY);
+        let proto_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(proto_resp.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(proto_body["ok"], false);
+        assert_eq!(proto_body["error_kind"], "upstream_error");
+
+        runtime2.shutdown().await;
+        mux_task.abort();
+    }
+}

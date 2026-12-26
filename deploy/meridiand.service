@@ -1,0 +1,39 @@
+# Meridian systemd user service template (Sprint 1)
+#
+# Installation (manual — NOT enabled automatically):
+#   install -Dm755 target/release/meridiand ~/.local/bin/meridiand
+#   install -Dm644 deploy/meridiand.service ~/.config/systemd/user/meridiand.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now meridiand.service
+#
+# Optional Tailscale Serve exposure (manual — do not use tailscale funnel):
+#   tailscale serve --bg --https=443 http://127.0.0.1:8787
+
+[Unit]
+Description=Meridian Personal Assistant Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/meridiand --listen 127.0.0.1:8787 --data-dir %h/.local/share/meridian
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+
+Environment=RUST_LOG=info
+Environment=XDG_DATA_HOME=%h/.local/share
+Environment=XDG_CONFIG_HOME=%h/.config
+Environment=XDG_STATE_HOME=%h/.local/state
+
+# Sandboxing & hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=%h/.local/share/meridian %h/.gemini %h/.pi %h/.cache
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=no
+
+[Install]
+WantedBy=default.target

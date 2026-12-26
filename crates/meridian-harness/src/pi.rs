@@ -1,0 +1,568 @@
+use crate::process::{STRIPPED_ENV_VARS, kill_process_group_and_reap};
+use crate::{AgentHarness, HarnessCapabilities, HarnessError, HarnessEvent, StepRequest, StepUsage};
+use async_trait::async_trait;
+use meridian_types::{HarnessKind, SecretScrubber};
+use serde_json::{Value, json};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+/// Sprint 1 adapter over `pi --mode json --no-tools --no-mcp` (verified against `pi 1.10.0 --help`).
+/// Strictly enforces read-only chat turns: `--no-tools`, `--no-mcp`, `--no-extensions`, `--no-skills`,
+/// `--no-prompt-templates`, `--no-context-files`, `--no-session`.
+#[derive(Clone)]
+pub struct PiJsonHarness {
+    binary: String,
+    provider: Option<String>,
+    model: Option<String>,
+    scrubber: Arc<SecretScrubber>,
+}
+
+impl PiJsonHarness {
+    pub fn new(
+        binary: String,
+        provider: Option<String>,
+        model: Option<String>,
+        scrubber: Arc<SecretScrubber>,
+    ) -> Self {
+        Self {
+            binary,
+            provider,
+            model,
+            scrubber,
+        }
+    }
+
+    pub fn build_args(&self, req: &StepRequest) -> Vec<String> {
+        let mut args = vec![
+            "--mode".to_string(),
+            "json".to_string(),
+            "--no-tools".to_string(),
+            "--no-mcp".to_string(),
+            "--no-extensions".to_string(),
+            "--no-skills".to_string(),
+            "--no-prompt-templates".to_string(),
+            "--no-context-files".to_string(),
+            "--no-session".to_string(),
+        ];
+
+        if let Some(p) = self.provider.as_ref().filter(|s| !s.trim().is_empty()) {
+            args.push("--provider".to_string());
+            args.push(p.clone());
+        }
+        let model = req.model_override.as_ref().or(self.model.as_ref());
+        if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+            args.push("--model".to_string());
+            args.push(m.clone());
+        }
+        if !req.system_prompt.trim().is_empty() {
+            args.push("--system-prompt".to_string());
+            args.push(req.system_prompt.clone());
+        }
+        args.push("-p".to_string());
+        args.push("--".to_string());
+        args.push(req.compiled_prompt.clone());
+        args
+    }
+}
+
+#[async_trait]
+impl AgentHarness for PiJsonHarness {
+    fn kind(&self) -> HarnessKind {
+        HarnessKind::PiJson
+    }
+
+    fn capabilities(&self) -> HarnessCapabilities {
+        HarnessCapabilities {
+            supports_streaming: true,
+            supports_conversation_resume: false,
+            requires_api_key: false,
+            read_only_enforced: true,
+        }
+    }
+
+    async fn execute_step(
+        &self,
+        req: StepRequest,
+        tx: mpsc::Sender<HarnessEvent>,
+        cancel: CancellationToken,
+    ) -> Result<StepUsage, HarnessError> {
+        let args = self.build_args(&req);
+        let _ = std::fs::create_dir_all(&req.scratch_cwd);
+
+        let mut cmd = Command::new(&self.binary);
+        cmd.args(&args)
+            .current_dir(&req.scratch_cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        for var in STRIPPED_ENV_VARS {
+            cmd.env_remove(var);
+        }
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
+
+        let mut child = cmd.spawn().map_err(|source| HarnessError::Spawn {
+            binary: self.binary.clone(),
+            source,
+        })?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| HarnessError::Protocol("missing pi stdout".into()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| HarnessError::Protocol("missing pi stderr".into()))?;
+
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = String::new();
+            let mut reader = BufReader::new(stderr);
+            let mut line = String::new();
+            while let Ok(n) = reader.read_line(&mut line).await {
+                if n == 0 {
+                    break;
+                }
+                if buf.len() < 8192 {
+                    buf.push_str(&line);
+                }
+                line.clear();
+            }
+            buf
+        });
+
+        let mut lines = BufReader::new(stdout).lines();
+        let mut accumulated = String::new();
+        let mut usage = StepUsage {
+            harness: HarnessKind::PiJson,
+            model: req
+                .model_override
+                .clone()
+                .or_else(|| self.model.clone())
+                .unwrap_or_else(|| "pi-default".to_string()),
+            ..Default::default()
+        };
+        let mut provider_error: Option<String> = None;
+
+        let deadline = tokio::time::sleep(Duration::from_secs(req.timeout_secs.max(15)));
+        tokio::pin!(deadline);
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    kill_process_group_and_reap(&mut child).await;
+                    let _ = stderr_task.await;
+                    return Err(HarnessError::Cancelled);
+                }
+                _ = &mut deadline => {
+                    kill_process_group_and_reap(&mut child).await;
+                    let _ = stderr_task.await;
+                    return Err(HarnessError::TimedOut(req.timeout_secs));
+                }
+                line_res = lines.next_line() => {
+                    match line_res? {
+                        Some(line) => {
+                            let trimmed = line.trim();
+                            if !trimmed.starts_with('{') { continue; }
+                            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                                handle_pi_event(
+                                    &val,
+                                    &self.scrubber,
+                                    &tx,
+                                    &mut accumulated,
+                                    &mut usage,
+                                    &mut provider_error,
+                                )
+                                .await;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+
+        let status = child.wait().await?;
+        let stderr_text = stderr_task.await.unwrap_or_default();
+
+        if let Some(err_msg) = provider_error {
+            if accumulated.is_empty() {
+                return Err(HarnessError::Protocol(self.scrubber.scrub(&err_msg)));
+            }
+        }
+        if !status.success() && accumulated.is_empty() {
+            return Err(HarnessError::ProcessFailed {
+                code: status.code(),
+                stderr: self.scrubber.scrub(stderr_text.trim()),
+            });
+        }
+
+        usage.full_text = self.scrubber.scrub(&accumulated);
+        Ok(usage)
+    }
+}
+
+/// Sprint 1 adapter over `pi --mode rpc --no-tools --no-mcp` (verified against `pi 1.10.0` RPC docs).
+#[derive(Clone)]
+pub struct PiRpcHarness {
+    binary: String,
+    provider: Option<String>,
+    model: Option<String>,
+    scrubber: Arc<SecretScrubber>,
+}
+
+impl PiRpcHarness {
+    pub fn new(
+        binary: String,
+        provider: Option<String>,
+        model: Option<String>,
+        scrubber: Arc<SecretScrubber>,
+    ) -> Self {
+        Self {
+            binary,
+            provider,
+            model,
+            scrubber,
+        }
+    }
+
+    pub fn build_args(&self, req: &StepRequest) -> Vec<String> {
+        let mut args = vec![
+            "--mode".to_string(),
+            "rpc".to_string(),
+            "--no-tools".to_string(),
+            "--no-mcp".to_string(),
+            "--no-extensions".to_string(),
+            "--no-skills".to_string(),
+            "--no-prompt-templates".to_string(),
+            "--no-context-files".to_string(),
+            "--no-session".to_string(),
+        ];
+        if let Some(p) = self.provider.as_ref().filter(|s| !s.trim().is_empty()) {
+            args.push("--provider".to_string());
+            args.push(p.clone());
+        }
+        let model = req.model_override.as_ref().or(self.model.as_ref());
+        if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+            args.push("--model".to_string());
+            args.push(m.clone());
+        }
+        if !req.system_prompt.trim().is_empty() {
+            args.push("--system-prompt".to_string());
+            args.push(req.system_prompt.clone());
+        }
+        args
+    }
+}
+
+#[async_trait]
+impl AgentHarness for PiRpcHarness {
+    fn kind(&self) -> HarnessKind {
+        HarnessKind::PiRpc
+    }
+
+    fn capabilities(&self) -> HarnessCapabilities {
+        HarnessCapabilities {
+            supports_streaming: true,
+            supports_conversation_resume: false,
+            requires_api_key: false,
+            read_only_enforced: true,
+        }
+    }
+
+    async fn execute_step(
+        &self,
+        req: StepRequest,
+        tx: mpsc::Sender<HarnessEvent>,
+        cancel: CancellationToken,
+    ) -> Result<StepUsage, HarnessError> {
+        let args = self.build_args(&req);
+        let _ = std::fs::create_dir_all(&req.scratch_cwd);
+
+        let mut cmd = Command::new(&self.binary);
+        cmd.args(&args)
+            .current_dir(&req.scratch_cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        for var in STRIPPED_ENV_VARS {
+            cmd.env_remove(var);
+        }
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
+
+        let mut child = cmd.spawn().map_err(|source| HarnessError::Spawn {
+            binary: self.binary.clone(),
+            source,
+        })?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| HarnessError::Protocol("missing pi rpc stdin".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| HarnessError::Protocol("missing pi rpc stdout".into()))?;
+
+        let prompt_cmd = json!({
+            "id": format!("turn-{}", req.turn_id),
+            "type": "prompt",
+            "message": req.compiled_prompt,
+        });
+        stdin
+            .write_all(format!("{prompt_cmd}\n").as_bytes())
+            .await?;
+        stdin.flush().await?;
+
+        let mut lines = BufReader::new(stdout).lines();
+        let mut accumulated = String::new();
+        let mut usage = StepUsage {
+            harness: HarnessKind::PiRpc,
+            model: req
+                .model_override
+                .clone()
+                .or_else(|| self.model.clone())
+                .unwrap_or_else(|| "pi-rpc".to_string()),
+            ..Default::default()
+        };
+        let mut provider_error: Option<String> = None;
+
+        let deadline = tokio::time::sleep(Duration::from_secs(req.timeout_secs.max(15)));
+        tokio::pin!(deadline);
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    let _ = stdin.write_all(b"{\"id\":\"abort\",\"type\":\"abort\"}\n").await;
+                    let _ = stdin.flush().await;
+                    drop(stdin);
+                    kill_process_group_and_reap(&mut child).await;
+                    return Err(HarnessError::Cancelled);
+                }
+                _ = &mut deadline => {
+                    drop(stdin);
+                    kill_process_group_and_reap(&mut child).await;
+                    return Err(HarnessError::TimedOut(req.timeout_secs));
+                }
+                line_res = lines.next_line() => {
+                    let Some(line) = line_res? else { break; };
+                    let trimmed = line.trim();
+                    if !trimmed.starts_with('{') { continue; }
+                    let Ok(val) = serde_json::from_str::<Value>(trimmed) else { continue; };
+
+                    let done = handle_pi_event(
+                        &val,
+                        &self.scrubber,
+                        &tx,
+                        &mut accumulated,
+                        &mut usage,
+                        &mut provider_error,
+                    )
+                    .await;
+                    if done {
+                        break;
+                    }
+                }
+            }
+        }
+
+        drop(stdin);
+        let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+        kill_process_group_and_reap(&mut child).await;
+
+        if let Some(err_msg) = provider_error {
+            if accumulated.is_empty() {
+                return Err(HarnessError::Protocol(self.scrubber.scrub(&err_msg)));
+            }
+        }
+
+        usage.full_text = self.scrubber.scrub(&accumulated);
+        Ok(usage)
+    }
+}
+
+/// Processes a single JSONL record from `pi --mode json` or `pi --mode rpc`.
+/// Returns `true` when `agent_settled` arrives.
+async fn handle_pi_event(
+    val: &Value,
+    scrubber: &SecretScrubber,
+    tx: &mpsc::Sender<HarnessEvent>,
+    accumulated: &mut String,
+    usage: &mut StepUsage,
+    provider_error: &mut Option<String>,
+) -> bool {
+    let rec_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match rec_type {
+        "response" => {
+            if val.get("success").and_then(|v| v.as_bool()) == Some(false) {
+                if let Some(err) = val.get("error").and_then(|e| e.as_str()) {
+                    *provider_error = Some(err.to_string());
+                }
+                return true;
+            }
+            false
+        }
+        "message_update" => {
+            if let Some(u) = val.get("usage") {
+                extract_pi_usage(u, usage);
+            }
+            if let Some(ev) = val.get("assistantMessageEvent") {
+                match ev.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                    "text_delta" => {
+                        if let Some(delta) = ev.get("delta").and_then(|v| v.as_str()) {
+                            let clean = scrubber.scrub(delta);
+                            accumulated.push_str(&clean);
+                            let _ = tx.send(HarnessEvent::TextDelta { delta: clean }).await;
+                        }
+                    }
+                    "thinking_delta" => {
+                        if let Some(delta) = ev.get("delta").and_then(|v| v.as_str()) {
+                            let clean = scrubber.scrub(delta);
+                            let _ = tx.send(HarnessEvent::ThinkingDelta { delta: clean }).await;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+        "message_end" | "turn_end" => {
+            if let Some(msg) = val.get("message") {
+                if let Some(m) = msg.get("model").and_then(|v| v.as_str()) {
+                    usage.model = m.to_string();
+                }
+                if let Some(u) = msg.get("usage") {
+                    extract_pi_usage(u, usage);
+                }
+                if msg.get("stopReason").and_then(|v| v.as_str()) == Some("error") {
+                    if let Some(em) = msg.get("errorMessage").and_then(|v| v.as_str()) {
+                        *provider_error = Some(em.to_string());
+                    }
+                }
+                if accumulated.is_empty() && msg.get("role").and_then(|v| v.as_str()) == Some("assistant") {
+                    if let Some(content) = msg.get("content").and_then(|c| c.as_array()) {
+                        for block in content {
+                            if block.get("type").and_then(|t| t.as_str()) == Some("text") {
+                                if let Some(txt) = block.get("text").and_then(|t| t.as_str()) {
+                                    let clean = scrubber.scrub(txt);
+                                    accumulated.push_str(&clean);
+                                    let _ = tx.send(HarnessEvent::TextDelta { delta: clean }).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        }
+        "agent_settled" => true,
+        _ => false,
+    }
+}
+
+fn extract_pi_usage(u: &Value, usage: &mut StepUsage) {
+    if let Some(v) = u.get("input").and_then(|v| v.as_u64()) {
+        usage.input_tokens = v;
+    }
+    if let Some(v) = u.get("cacheRead").and_then(|v| v.as_u64()) {
+        usage.cached_input_tokens = v;
+    }
+    if let Some(v) = u.get("output").and_then(|v| v.as_u64()) {
+        usage.output_tokens = v;
+    }
+    if let Some(total_usd) = u.pointer("/cost/total").and_then(|v| v.as_f64()) {
+        usage.cost_microdollars = (total_usd * 1_000_000.0).round() as u64;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meridian_types::{ModelTier, ThreadId, TurnId};
+    use std::path::PathBuf;
+
+    #[test]
+    fn pi_adapters_disable_all_tools_and_mcp() {
+        let scrubber = Arc::new(SecretScrubber::new());
+        let pj = PiJsonHarness::new(
+            "pi".into(),
+            Some("meta".into()),
+            Some("muse-spark-1.2".into()),
+            scrubber.clone(),
+        );
+        let req = StepRequest {
+            thread_id: ThreadId::from_parts(1, 1),
+            turn_id: TurnId::from_parts(1, 2),
+            tier: ModelTier::T1Balanced,
+            system_prompt: "sys".into(),
+            compiled_prompt: "prompt".into(),
+            user_message: "hi".into(),
+            external_conversation_id: None,
+            model_override: None,
+            timeout_secs: 30,
+            scratch_cwd: PathBuf::from("/tmp"),
+        };
+        let args = pj.build_args(&req);
+        assert!(args.contains(&"--no-tools".to_string()));
+        assert!(args.contains(&"--no-mcp".to_string()));
+        assert!(args.contains(&"--no-session".to_string()));
+
+        let pr = PiRpcHarness::new("pi".into(), None, None, scrubber);
+        let rpc_args = pr.build_args(&req);
+        assert!(rpc_args.contains(&"--mode".to_string()));
+        assert!(rpc_args.contains(&"rpc".to_string()));
+        assert!(rpc_args.contains(&"--no-tools".to_string()));
+        assert!(rpc_args.contains(&"--no-mcp".to_string()));
+    }
+
+    #[tokio::test]
+    async fn parses_verified_pi_jsonl_stream() {
+        let scrubber = SecretScrubber::new();
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut acc = String::new();
+        let mut usage = StepUsage::default();
+        let mut err = None;
+
+        let records = [
+            r#"{"type":"message_update","usage":{"input":425,"output":5,"cacheRead":0},"assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"O"}}"#,
+            r#"{"type":"message_update","usage":{"input":425,"output":14,"cacheRead":0},"assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"K"}}"#,
+            r#"{"type":"turn_end","message":{"role":"assistant","model":"muse-spark-1.2","usage":{"input":425,"output":14,"cacheRead":0,"cost":{"total":0.00059}},"stopReason":"stop"}}"#,
+            r#"{"type":"agent_settled","aborted":false}"#,
+        ];
+
+        let mut settled = false;
+        for r in records {
+            let v: Value = serde_json::from_str(r).unwrap();
+            if handle_pi_event(&v, &scrubber, &tx, &mut acc, &mut usage, &mut err).await {
+                settled = true;
+            }
+        }
+        drop(tx);
+
+        assert!(settled);
+        assert!(err.is_none());
+        assert_eq!(acc, "OK");
+        assert_eq!(usage.model, "muse-spark-1.2");
+        assert_eq!(usage.input_tokens, 425);
+        assert_eq!(usage.output_tokens, 14);
+        assert_eq!(usage.cost_microdollars, 590);
+
+        let mut deltas = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            deltas.push(ev);
+        }
+        assert_eq!(deltas.len(), 2);
+    }
+}
