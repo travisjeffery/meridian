@@ -278,3 +278,104 @@ fn meridian_backup_service_escapes_shell_variables_and_passes_systemd_verify() {
         }
     }
 }
+
+#[test]
+fn meridiand_check_config_validates_example_config_and_rejects_bad_harness_policy() {
+    let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root");
+    let bin = env!("CARGO_BIN_EXE_meridiand");
+
+    // 1. Reference example config parses cleanly as strict default
+    let example_path = workspace_root.join("config/meridian.example.toml");
+    let ok = Command::new(bin)
+        .args(["--check-config", "--config", example_path.to_str().unwrap()])
+        .output()
+        .expect("run meridiand --check-config on example config");
+    assert!(
+        ok.status.success(),
+        "example config must pass --check-config: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let ok_stderr = String::from_utf8_lossy(&ok.stderr);
+    let plain_stderr = strip_ansi(&ok_stderr);
+    assert!(
+        plain_stderr.contains("execution_mode=\"strict\"")
+            || plain_stderr.contains("execution_mode=strict"),
+        "expected execution_mode=strict in check-config output, got: {plain_stderr}"
+    );
+
+    let dir = tempdir().unwrap();
+
+    // 2. Unknown execution_mode is rejected clearly
+    let bad_mode = dir.path().join("bad-mode.toml");
+    std::fs::write(
+        &bad_mode,
+        "[harness]\nexecution_mode = \"totally_invalid\"\n",
+    )
+    .unwrap();
+    let res_mode = Command::new(bin)
+        .args(["--check-config", "--config", bad_mode.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!res_mode.status.success());
+    let mode_out = String::from_utf8_lossy(&res_mode.stderr);
+    assert!(
+        mode_out.contains("unknown harness.execution_mode"),
+        "expected clear execution_mode error, got: {mode_out}"
+    );
+
+    // 3. admitter in [harness].allow_tools is rejected with SecurityPolicyViolation
+    let bad_adm = dir.path().join("bad-admitter-harness.toml");
+    std::fs::write(
+        &bad_adm,
+        "[harness]\nexecution_mode = \"unsandboxed\"\nallow_tools = [\"mcp__admitter__request_access\"]\n",
+    )
+    .unwrap();
+    let res_adm = Command::new(bin)
+        .args(["--check-config", "--config", bad_adm.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!res_adm.status.success());
+    let adm_out = String::from_utf8_lossy(&res_adm.stderr);
+    assert!(
+        adm_out.contains("SecurityPolicyViolation"),
+        "expected SecurityPolicyViolation for admitter in harness allow_tools, got: {adm_out}"
+    );
+
+    // 4. Secret env var in [harness].inherit_env is rejected
+    let bad_env = dir.path().join("bad-env.toml");
+    std::fs::write(
+        &bad_env,
+        "[harness]\nexecution_mode = \"liberal\"\ninherit_env = [\"MCP_MUX_TOKEN\"]\n",
+    )
+    .unwrap();
+    let res_env = Command::new(bin)
+        .args(["--check-config", "--config", bad_env.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!res_env.status.success());
+    let env_out = String::from_utf8_lossy(&res_env.stderr);
+    assert!(
+        env_out.contains("MCP_MUX_TOKEN"),
+        "expected MCP_MUX_TOKEN rejection in stderr, got: {env_out}"
+    );
+}
+
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            for next in chars.by_ref() {
+                if next.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}

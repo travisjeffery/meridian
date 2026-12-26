@@ -30,13 +30,13 @@ use meridian_kernel::{
 use meridian_mcp::{McpPolicyError, PER_MCP_SERVER_SLOTS};
 use meridian_storage::PushSubscriptionRecord;
 use meridian_types::{
-    ApprovalState, CasHash, DeadLetterResolution, HarnessKind, LeaseId, ModelTier, NodeId,
-    NotificationPolicyConfig, OutboxIntentId, ThreadId, TurnId,
+    ApprovalState, CasHash, DeadLetterResolution, HarnessExecutionMode, HarnessKind, LeaseId,
+    ModelTier, NodeId, NotificationPolicyConfig, OutboxIntentId, ThreadId, TurnId,
 };
 use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::convert::Infallible;
 use std::str::FromStr;
 use std::sync::{Arc, RwLock};
@@ -359,6 +359,11 @@ struct HealthResponse {
     version: &'static str,
     primary_harness: HarnessKind,
     available_harnesses: Vec<HarnessKind>,
+    execution_mode: HarnessExecutionMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    background_execution_mode: Option<HarnessExecutionMode>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    role_execution_modes: BTreeMap<String, HarnessExecutionMode>,
     mcp_read_only: bool,
     mcp_server_count: usize,
     pending_approvals: usize,
@@ -405,6 +410,9 @@ async fn get_health(State(state): State<AppState>, req_headers: HeaderMap) -> im
         version: env!("CARGO_PKG_VERSION"),
         primary_harness: state.runtime.harness_router().primary_kind(),
         available_harnesses: state.runtime.harness_router().available_kinds(),
+        execution_mode: state.runtime.harness_router().execution_mode(),
+        background_execution_mode: state.runtime.harness_router().background_execution_mode(),
+        role_execution_modes: state.runtime.harness_router().role_execution_modes(),
         mcp_read_only: state.runtime.config().mcp.read_only_mode,
         mcp_server_count: state.runtime.mcp().allowed_servers().len(),
         pending_approvals,

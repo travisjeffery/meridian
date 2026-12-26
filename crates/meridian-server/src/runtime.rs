@@ -17,8 +17,8 @@ use meridian_notify::{NotificationRequest, NotificationRouter, PushSubscriptionT
 use meridian_storage::Storage;
 use meridian_types::{
     ApprovalState, BudgetEnvelope, BudgetUsage, CallId, CapabilityClass, CapabilityMask, CasHash,
-    CriticVerdict, DeadLetterResolution, EventEnvelope, EventPayload, HarnessKind, LeaseId,
-    MeridianConfig, ModelFamily, ModelTier, NodeId, NodeKind, OutboxIntentId, OutboxState,
+    CriticVerdict, DeadLetterResolution, EventEnvelope, EventPayload, HarnessKind, HarnessRole,
+    LeaseId, MeridianConfig, ModelFamily, ModelTier, NodeId, NodeKind, OutboxIntentId, OutboxState,
     ReconcileOutcome, SecretScrubber, SecurityLayer, ThreadId, TimestampMs, TurnId, TurnState,
     supports_remote_idempotency_key,
 };
@@ -2295,7 +2295,9 @@ impl RuntimeActor {
                             } else {
                                 None
                             };
-                            let backend = match router.resolve(Some(harness)) {
+                            let backend =
+                                match router.resolve_for_role(HarnessRole::Subagent, Some(harness))
+                                {
                                 Ok(b) => b,
                                 Err(e) => {
                                     let _ = data_tx
@@ -2453,7 +2455,7 @@ impl RuntimeActor {
                             else {
                                 return;
                             };
-                            let backend = match router.resolve(None) {
+                            let backend = match router.resolve_for_role(HarnessRole::LlmStep, None) {
                                 Ok(b) => b,
                                 Err(_) => return,
                             };
@@ -2614,7 +2616,9 @@ impl RuntimeActor {
                         return;
                     };
                     let preferred = critic_family.preferred_critic_harness();
-                    let backend = router.get(preferred).or_else(|| router.resolve(None).ok());
+                    let backend = router
+                        .get_for_role(HarnessRole::Critic, preferred)
+                        .or_else(|| router.resolve_for_role(HarnessRole::Critic, None).ok());
                     let verdict = if let Some(b) = backend {
                         if b.kind() == HarnessKind::Mock {
                             CriticVerdict::Pass {
@@ -2805,7 +2809,7 @@ impl RuntimeActor {
                         None
                     };
 
-                    let backend = match router.resolve(Some(harness)) {
+                    let backend = match router.resolve_for_role(HarnessRole::Chat, Some(harness)) {
                         Ok(b) => b,
                         Err(e) => {
                             let _ = data_tx

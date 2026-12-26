@@ -1,4 +1,5 @@
-use crate::process::{apply_isolated_env, kill_process_group_and_reap};
+use crate::policy::{HarnessPolicy, PiAdapterKind};
+use crate::process::{apply_isolated_env_with_extra, kill_process_group_and_reap};
 use crate::{
     AgentHarness, HarnessCapabilities, HarnessError, HarnessEvent, StepRequest, StepUsage,
 };
@@ -13,15 +14,16 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-/// Sprint 1 adapter over `pi --mode json --no-tools --no-mcp` (verified against `pi 1.10.0 --help`).
-/// Strictly enforces read-only chat turns: `--no-tools`, `--no-mcp`, `--no-extensions`, `--no-skills`,
-/// `--no-prompt-templates`, `--no-context-files`, `--no-session`.
+/// Adapter over `pi --mode json --no-mcp` (verified against `pi 1.10.0 --help`).
+/// Always enforces `--no-mcp`, `--no-extensions`, `--no-skills`, `--no-prompt-templates`,
+/// `--no-context-files`, `--no-session`. Tool access is translated from `HarnessPolicy`.
 #[derive(Clone)]
 pub struct PiJsonHarness {
     binary: String,
     provider: Option<String>,
     model: Option<String>,
     scrubber: Arc<SecretScrubber>,
+    policy: HarnessPolicy,
 }
 
 impl PiJsonHarness {
@@ -31,26 +33,55 @@ impl PiJsonHarness {
         model: Option<String>,
         scrubber: Arc<SecretScrubber>,
     ) -> Self {
+        Self::with_policy(binary, provider, model, scrubber, HarnessPolicy::strict())
+    }
+
+    pub fn with_policy(
+        binary: String,
+        provider: Option<String>,
+        model: Option<String>,
+        scrubber: Arc<SecretScrubber>,
+        policy: HarnessPolicy,
+    ) -> Self {
         Self {
             binary,
             provider,
             model,
             scrubber,
+            policy,
         }
     }
 
+    pub fn policy(&self) -> &HarnessPolicy {
+        &self.policy
+    }
+
     pub fn build_args(&self, req: &StepRequest) -> Vec<String> {
-        let mut args = vec![
-            "--mode".to_string(),
-            "json".to_string(),
-            "--no-tools".to_string(),
-            "--no-mcp".to_string(),
-            "--no-extensions".to_string(),
-            "--no-skills".to_string(),
-            "--no-prompt-templates".to_string(),
-            "--no-context-files".to_string(),
-            "--no-session".to_string(),
-        ];
+        let translated = self
+            .policy
+            .translate_pi(PiAdapterKind::Json, req.capability_mask);
+        let mut args = vec!["--mode".to_string(), "json".to_string()];
+        if translated.no_tools {
+            args.push("--no-tools".to_string());
+        }
+        debug_assert!(
+            translated.no_mcp,
+            "SECURITY INVARIANT: pi harness-side MCP must stay disabled"
+        );
+        args.push("--no-mcp".to_string());
+        args.push("--no-extensions".to_string());
+        args.push("--no-skills".to_string());
+        args.push("--no-prompt-templates".to_string());
+        args.push("--no-context-files".to_string());
+        args.push("--no-session".to_string());
+        if let Some(tools) = translated.tools {
+            args.push("--tools".to_string());
+            args.push(tools.join(","));
+        }
+        if let Some(excluded) = translated.exclude_tools {
+            args.push("--exclude-tools".to_string());
+            args.push(excluded.join(","));
+        }
 
         if let Some(p) = self.provider.as_ref().filter(|s| !s.trim().is_empty()) {
             args.push("--provider".to_string());
@@ -83,7 +114,7 @@ impl AgentHarness for PiJsonHarness {
             supports_streaming: true,
             supports_conversation_resume: false,
             requires_api_key: false,
-            read_only_enforced: true,
+            read_only_enforced: self.policy.is_strict_read_only(),
         }
     }
 
@@ -94,12 +125,18 @@ impl AgentHarness for PiJsonHarness {
         cancel: CancellationToken,
     ) -> Result<StepUsage, HarnessError> {
         let args = self.build_args(&req);
-        let _ = std::fs::create_dir_all(&req.scratch_cwd);
+        if !args.iter().any(|a| a == "--no-mcp") {
+            return Err(HarnessError::Protocol(
+                "security invariant violation: --no-mcp is required for pi harness".to_string(),
+            ));
+        }
+        let effective_cwd = self.policy.effective_cwd(&req.scratch_cwd).to_path_buf();
+        let _ = std::fs::create_dir_all(&effective_cwd);
 
         let mut cmd = Command::new(&self.binary);
-        apply_isolated_env(&mut cmd);
+        apply_isolated_env_with_extra(&mut cmd, self.policy.extra_inherit_env());
         cmd.args(&args)
-            .current_dir(&req.scratch_cwd)
+            .current_dir(&effective_cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -218,13 +255,15 @@ impl AgentHarness for PiJsonHarness {
     }
 }
 
-/// Sprint 1 adapter over `pi --mode rpc --no-tools --no-mcp` (verified against `pi 1.10.0` RPC docs).
+/// Adapter over `pi --mode rpc --no-mcp` (verified against `pi 1.10.0` RPC docs).
+/// Tool flags are translated from `HarnessPolicy` while `--no-mcp` remains unconditional.
 #[derive(Clone)]
 pub struct PiRpcHarness {
     binary: String,
     provider: Option<String>,
     model: Option<String>,
     scrubber: Arc<SecretScrubber>,
+    policy: HarnessPolicy,
 }
 
 impl PiRpcHarness {
@@ -234,15 +273,37 @@ impl PiRpcHarness {
         model: Option<String>,
         scrubber: Arc<SecretScrubber>,
     ) -> Self {
+        Self::with_policy(binary, provider, model, scrubber, HarnessPolicy::strict())
+    }
+
+    pub fn with_policy(
+        binary: String,
+        provider: Option<String>,
+        model: Option<String>,
+        scrubber: Arc<SecretScrubber>,
+        policy: HarnessPolicy,
+    ) -> Self {
         Self {
             binary,
             provider,
             model,
             scrubber,
+            policy,
         }
     }
 
+    pub fn policy(&self) -> &HarnessPolicy {
+        &self.policy
+    }
+
     pub fn build_args(&self, req: &StepRequest) -> Vec<String> {
+        let translated = self
+            .policy
+            .translate_pi(PiAdapterKind::Rpc, req.capability_mask);
+        debug_assert!(
+            translated.no_mcp,
+            "SECURITY INVARIANT: pi harness-side MCP must stay disabled"
+        );
         let mut args = vec![
             "--mode".to_string(),
             "rpc".to_string(),
@@ -253,11 +314,15 @@ impl PiRpcHarness {
             "--no-context-files".to_string(),
             "--no-session".to_string(),
         ];
-        if req.capability_mask.allows_w1_local() {
-            args.push("--tools".to_string());
-            args.push("read,edit,write".to_string());
-        } else {
+        if translated.no_tools {
             args.push("--no-tools".to_string());
+        } else if let Some(tools) = translated.tools {
+            args.push("--tools".to_string());
+            args.push(tools.join(","));
+        }
+        if let Some(excluded) = translated.exclude_tools {
+            args.push("--exclude-tools".to_string());
+            args.push(excluded.join(","));
         }
         if let Some(p) = self.provider.as_ref().filter(|s| !s.trim().is_empty()) {
             args.push("--provider".to_string());
@@ -287,7 +352,7 @@ impl AgentHarness for PiRpcHarness {
             supports_streaming: true,
             supports_conversation_resume: false,
             requires_api_key: false,
-            read_only_enforced: true,
+            read_only_enforced: self.policy.is_strict_read_only(),
         }
     }
 
@@ -308,12 +373,18 @@ impl AgentHarness for PiRpcHarness {
         cancel: CancellationToken,
     ) -> Result<StepUsage, HarnessError> {
         let args = self.build_args(&req);
-        let _ = std::fs::create_dir_all(&req.scratch_cwd);
+        if !args.iter().any(|a| a == "--no-mcp") {
+            return Err(HarnessError::Protocol(
+                "security invariant violation: --no-mcp is required for pi harness".to_string(),
+            ));
+        }
+        let effective_cwd = self.policy.effective_cwd(&req.scratch_cwd).to_path_buf();
+        let _ = std::fs::create_dir_all(&effective_cwd);
 
         let mut cmd = Command::new(&self.binary);
-        apply_isolated_env(&mut cmd);
+        apply_isolated_env_with_extra(&mut cmd, self.policy.extra_inherit_env());
         cmd.args(&args)
-            .current_dir(&req.scratch_cwd)
+            .current_dir(&effective_cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

@@ -1,7 +1,9 @@
 use crate::{HarnessKind, ModelTier, NotificationPolicyConfig, WakeBudgetConfig};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use thiserror::Error;
 
 /// Permanently prohibited MCP server identifiers.
@@ -79,6 +81,263 @@ pub fn is_forbidden_server(raw: &str) -> bool {
         .any(|f| norm == *f || norm.contains(f) || compact == *f || compact.contains(f))
 }
 
+/// Returns true if a tool pattern attempts to enable harness-side MCP tools (which must stay
+/// disabled so Meridian's own MCP broker and 3-layer admitter exclusion cannot be bypassed).
+pub fn is_harness_mcp_tool_pattern(raw: &str) -> bool {
+    let norm = normalize_server_name(raw);
+    norm == "mcp"
+        || norm == "call_mcp_tool"
+        || norm == "list_resources"
+        || norm == "read_resource"
+        || norm.starts_with("mcp__")
+        || norm.starts_with("mcp(")
+        || norm.starts_with("mcp:")
+        || norm.starts_with("mcp.")
+}
+
+/// Returns true if an environment variable name is secret, credential-bearing, or otherwise
+/// prohibited from being forwarded into isolated harness subprocesses via `inherit_env`.
+pub fn is_forbidden_subprocess_env_var(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        || trimmed.chars().next().is_none_or(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+
+    if is_forbidden_server(trimmed) {
+        return true;
+    }
+
+    let upper = trimmed.to_ascii_uppercase();
+    const EXACT_DENY: &[&str] = &[
+        "MCP_MUX_TOKEN",
+        "MERIDIAN_MCP_TOKEN",
+        "MERIDIAN_MCP_TOKEN_PATH",
+        "MERIDIAN_ISOLATED_WORKER",
+        "QUARTERMASTER_TASK",
+        "DATABASE_URL",
+        "PGPASSWORD",
+        "REDIS_URL",
+        "SSH_AUTH_SOCK",
+        "SSH_AGENT_PID",
+        "GPG_AGENT_INFO",
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+    ];
+    if EXACT_DENY.contains(&upper.as_str()) {
+        return true;
+    }
+
+    const SUBSTRING_DENY: &[&str] = &[
+        "TOKEN",
+        "SECRET",
+        "KEY",
+        "PASS",
+        "AUTH",
+        "CRED",
+        "COOKIE",
+        "BEARER",
+        "PRIVATE",
+        "SIGNING",
+        "VAPID",
+        "MCP_MUX",
+        "MERIDIAN_MCP",
+        "ADMITTER",
+        "AWS_",
+        "AZURE_",
+        "GCP_",
+        "SSH_",
+        "GPG_",
+        "NETRC",
+        "OPENAI_",
+        "ANTHROPIC_",
+        "GEMINI_",
+        "META_API",
+        "GROQ_",
+        "MISTRAL_",
+        "OPENROUTER_",
+        "XAI_",
+        "DEEPSEEK_",
+        "CLOUDFLARE_",
+        "SLACK_",
+        "LINEAR_",
+        "NOTION_",
+        "GITHUB_",
+        "GH_",
+    ];
+    SUBSTRING_DENY.iter().any(|needle| upper.contains(needle))
+}
+
+/// Generic execution policy mode applied across all Meridian harness adapters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessExecutionMode {
+    /// Read-only / sandboxed default: `agy` runs with `--sandbox` and denies `command(*)` and
+    /// `mcp(*)`; `pi` disables tools (`--no-tools`, or `read,edit,write` on `pi_rpc` when W1 local
+    /// is granted).
+    #[default]
+    Strict,
+    /// Broad developer allowlist with `--sandbox` enabled for `agy` (`proceed-in-sandbox`) and
+    /// built-in tools enabled for `pi`, while destructive and secret-exfil patterns stay denied.
+    Liberal,
+    /// Full local tool access without `--sandbox` (`agy`: `always-proceed`, `agy acp`: omit
+    /// `--sandbox` and policy-approve permission prompts, `pi`: default tools enabled).
+    /// NEVER passes `--dangerously-skip-permissions`; admitter, harness-side MCP disable,
+    /// token isolation, and Meridian W2 approval invariants remain unconditionally enforced.
+    Unsandboxed,
+}
+
+impl HarnessExecutionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Liberal => "liberal",
+            Self::Unsandboxed => "unsandboxed",
+        }
+    }
+}
+
+impl fmt::Display for HarnessExecutionMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for HarnessExecutionMode {
+    type Err = ConfigError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "strict" => Ok(Self::Strict),
+            "liberal" => Ok(Self::Liberal),
+            "unsandboxed" => Ok(Self::Unsandboxed),
+            other => Err(ConfigError::Invalid(format!(
+                "unknown harness.execution_mode '{other}': expected one of \"strict\", \"liberal\", \"unsandboxed\""
+            ))),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for HarnessExecutionMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse::<Self>().map_err(serde::de::Error::custom)
+    }
+}
+
+/// Execution context role used to resolve `[harness]`, `[harness.background]`, and `[harness.roles.*]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessRole {
+    Chat,
+    Background,
+    Subagent,
+    LlmStep,
+    Critic,
+}
+
+impl HarnessRole {
+    pub const ALL: [Self; 5] = [
+        Self::Chat,
+        Self::Background,
+        Self::Subagent,
+        Self::LlmStep,
+        Self::Critic,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Background => "background",
+            Self::Subagent => "subagent",
+            Self::LlmStep => "llm_step",
+            Self::Critic => "critic",
+        }
+    }
+
+    pub fn is_background(self) -> bool {
+        !matches!(self, Self::Chat)
+    }
+}
+
+impl fmt::Display for HarnessRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for HarnessRole {
+    type Err = ConfigError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "chat" => Ok(Self::Chat),
+            "background" => Ok(Self::Background),
+            "subagent" => Ok(Self::Subagent),
+            "llm_step" => Ok(Self::LlmStep),
+            "critic" => Ok(Self::Critic),
+            other => Err(ConfigError::Invalid(format!(
+                "unknown harness role '{other}': expected one of \"chat\", \"background\", \"subagent\", \"llm_step\", \"critic\""
+            ))),
+        }
+    }
+}
+
+/// Optional override block for `[harness.background]` or `[harness.roles.<role>]`.
+/// Unset fields inherit from `[harness]` (and role overrides for background roles inherit from
+/// `[harness.background]`). Explicit `deny_tools` / `deny_commands` merge with parent deny lists.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessPolicyOverride {
+    #[serde(default)]
+    pub execution_mode: Option<HarnessExecutionMode>,
+    #[serde(default)]
+    pub allow_tools: Option<Vec<String>>,
+    #[serde(default)]
+    pub deny_tools: Option<Vec<String>>,
+    #[serde(default)]
+    pub allow_commands: Option<Vec<String>>,
+    #[serde(default)]
+    pub deny_commands: Option<Vec<String>>,
+    #[serde(default)]
+    pub working_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub inherit_env: Option<Vec<String>>,
+}
+
+/// Fully resolved generic harness execution policy for a specific execution role.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedHarnessPolicyConfig {
+    pub execution_mode: HarnessExecutionMode,
+    pub allow_tools: Vec<String>,
+    pub deny_tools: Vec<String>,
+    pub allow_commands: Vec<String>,
+    pub deny_commands: Vec<String>,
+    pub working_dir: Option<PathBuf>,
+    pub inherit_env: Vec<String>,
+}
+
+impl Default for ResolvedHarnessPolicyConfig {
+    fn default() -> Self {
+        Self {
+            execution_mode: HarnessExecutionMode::Strict,
+            allow_tools: Vec::new(),
+            deny_tools: Vec::new(),
+            allow_commands: Vec::new(),
+            deny_commands: Vec::new(),
+            working_dir: None,
+            inherit_env: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MeridianConfig {
     #[serde(default)]
@@ -122,9 +381,10 @@ impl Default for MeridianConfig {
 
 impl MeridianConfig {
     /// Layer-1 security gate: refuses to boot if `admitter` appears anywhere in config
-    /// or if server/MCP settings violate invariants.
+    /// or if server/harness/MCP settings violate invariants.
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.mcp.validate()?;
+        self.harness.validate()?;
         self.quartermaster.validate()?;
         if !self.server.listen_addr.starts_with("127.0.0.1:")
             && !self.server.listen_addr.starts_with("[::1]:")
@@ -137,6 +397,36 @@ impl MeridianConfig {
         }
         Ok(())
     }
+
+    /// Expands leading `~/` paths across config directory fields using `$HOME`.
+    pub fn expand_home_paths(&mut self) {
+        self.data_dir = expand_tilde_path(&self.data_dir);
+        self.mcp.token_path = expand_tilde_path(&self.mcp.token_path);
+        self.skills.skills_dir = expand_tilde_path(&self.skills.skills_dir);
+        if let Some(ref wd) = self.harness.working_dir {
+            self.harness.working_dir = Some(expand_tilde_path(wd));
+        }
+        if let Some(ref mut bg) = self.harness.background {
+            if let Some(ref wd) = bg.working_dir {
+                bg.working_dir = Some(expand_tilde_path(wd));
+            }
+        }
+        for ov in self.harness.roles.values_mut() {
+            if let Some(ref wd) = ov.working_dir {
+                ov.working_dir = Some(expand_tilde_path(wd));
+            }
+        }
+    }
+}
+
+fn expand_tilde_path(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    path.to_path_buf()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -218,6 +508,37 @@ pub struct HarnessConfig {
     /// Per-turn timeout in seconds.
     #[serde(default = "default_turn_timeout_secs")]
     pub turn_timeout_secs: u64,
+    /// Generic execution policy mode applied across all harness adapters:
+    /// `"strict"` (default), `"liberal"`, or `"unsandboxed"`.
+    #[serde(default)]
+    pub execution_mode: HarnessExecutionMode,
+    /// Additional allowed tool names/patterns (harness-side MCP and `admitter` remain forbidden).
+    #[serde(default)]
+    pub allow_tools: Vec<String>,
+    /// Explicitly denied tool names/patterns (takes precedence over `allow_tools`).
+    #[serde(default)]
+    pub deny_tools: Vec<String>,
+    /// Additional allowed shell command prefixes/patterns.
+    #[serde(default)]
+    pub allow_commands: Vec<String>,
+    /// Explicitly denied shell command prefixes/patterns (takes precedence over `allow_commands`).
+    #[serde(default)]
+    pub deny_commands: Vec<String>,
+    /// Optional working directory override for harness subprocesses (defaults to per-turn scratch_cwd).
+    #[serde(default)]
+    pub working_dir: Option<PathBuf>,
+    /// Optional extra non-secret environment variable names forwarded into harness subprocesses.
+    /// Secret/token/credential variables (including MCP_MUX_TOKEN, AWS_*, *_API_KEY) are rejected.
+    #[serde(default)]
+    pub inherit_env: Vec<String>,
+    /// Optional override for background DAG workers (`[harness.background]`).
+    /// Unset fields inherit from `[harness]`; deny lists merge with `[harness]`.
+    #[serde(default)]
+    pub background: Option<HarnessPolicyOverride>,
+    /// Optional per-role overrides (`[harness.roles.<role>]`, where `<role>` is one of
+    /// `chat`, `background`, `subagent`, `llm_step`, `critic`).
+    #[serde(default)]
+    pub roles: BTreeMap<String, HarnessPolicyOverride>,
 }
 
 impl Default for HarnessConfig {
@@ -233,8 +554,209 @@ impl Default for HarnessConfig {
             pi_provider: default_pi_provider(),
             pi_model: default_pi_model(),
             turn_timeout_secs: default_turn_timeout_secs(),
+            execution_mode: HarnessExecutionMode::Strict,
+            allow_tools: Vec::new(),
+            deny_tools: Vec::new(),
+            allow_commands: Vec::new(),
+            deny_commands: Vec::new(),
+            working_dir: None,
+            inherit_env: Vec::new(),
+            background: None,
+            roles: BTreeMap::new(),
         }
     }
+}
+
+impl HarnessConfig {
+    /// Validates `[harness]`, `[harness.background]`, and `[harness.roles.*]` against security
+    /// invariants (no `admitter`, no harness-side MCP allowlisting, no secret `inherit_env`, valid roles).
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        validate_policy_fields(
+            "harness",
+            &self.allow_tools,
+            &self.deny_tools,
+            &self.allow_commands,
+            &self.deny_commands,
+            self.working_dir.as_deref(),
+            &self.inherit_env,
+        )?;
+        if let Some(ref bg) = self.background {
+            validate_policy_override("harness.background", bg)?;
+        }
+        for (role_name, ov) in &self.roles {
+            let _ = HarnessRole::from_str(role_name)?;
+            validate_policy_override(&format!("harness.roles.{role_name}"), ov)?;
+        }
+        Ok(())
+    }
+
+    /// Returns the explicit `[harness.background]` execution mode override if configured.
+    pub fn background_execution_mode(&self) -> Option<HarnessExecutionMode> {
+        self.background.as_ref().and_then(|b| b.execution_mode)
+    }
+
+    /// Returns explicit per-role execution mode overrides from `[harness.roles.*]`.
+    pub fn role_execution_modes(&self) -> BTreeMap<String, HarnessExecutionMode> {
+        self.roles
+            .iter()
+            .filter_map(|(k, v)| v.execution_mode.map(|m| (k.clone(), m)))
+            .collect()
+    }
+
+    /// Resolves the effective generic harness policy for the given execution role.
+    ///
+    /// Precedence:
+    /// - `Chat`: `[harness]` -> `[harness.roles.chat]`
+    /// - Background roles (`Background`, `Subagent`, `LlmStep`, `Critic`):
+    ///   `[harness]` -> `[harness.background]` -> `[harness.roles.<role>]`
+    pub fn resolve_policy(&self, role: HarnessRole) -> ResolvedHarnessPolicyConfig {
+        let mut resolved = ResolvedHarnessPolicyConfig {
+            execution_mode: self.execution_mode,
+            allow_tools: self.allow_tools.clone(),
+            deny_tools: self.deny_tools.clone(),
+            allow_commands: self.allow_commands.clone(),
+            deny_commands: self.deny_commands.clone(),
+            working_dir: self.working_dir.clone(),
+            inherit_env: self.inherit_env.clone(),
+        };
+        if role.is_background() {
+            if let Some(ref bg) = self.background {
+                apply_policy_override(&mut resolved, bg);
+            }
+        }
+        if let Some(role_ov) = self.roles.get(role.as_str()) {
+            apply_policy_override(&mut resolved, role_ov);
+        }
+        resolved
+    }
+}
+
+fn apply_policy_override(target: &mut ResolvedHarnessPolicyConfig, ov: &HarnessPolicyOverride) {
+    if let Some(mode) = ov.execution_mode {
+        target.execution_mode = mode;
+    }
+    if let Some(ref allow_tools) = ov.allow_tools {
+        target.allow_tools = allow_tools.clone();
+    }
+    if let Some(ref deny_tools) = ov.deny_tools {
+        for item in deny_tools {
+            if !target.deny_tools.iter().any(|existing| existing == item) {
+                target.deny_tools.push(item.clone());
+            }
+        }
+    }
+    if let Some(ref allow_commands) = ov.allow_commands {
+        target.allow_commands = allow_commands.clone();
+    }
+    if let Some(ref deny_commands) = ov.deny_commands {
+        for item in deny_commands {
+            if !target.deny_commands.iter().any(|existing| existing == item) {
+                target.deny_commands.push(item.clone());
+            }
+        }
+    }
+    if let Some(ref working_dir) = ov.working_dir {
+        target.working_dir = Some(working_dir.clone());
+    }
+    if let Some(ref inherit_env) = ov.inherit_env {
+        target.inherit_env = inherit_env.clone();
+    }
+}
+
+fn validate_policy_override(scope: &str, ov: &HarnessPolicyOverride) -> Result<(), ConfigError> {
+    validate_policy_fields(
+        scope,
+        ov.allow_tools.as_deref().unwrap_or(&[]),
+        ov.deny_tools.as_deref().unwrap_or(&[]),
+        ov.allow_commands.as_deref().unwrap_or(&[]),
+        ov.deny_commands.as_deref().unwrap_or(&[]),
+        ov.working_dir.as_deref(),
+        ov.inherit_env.as_deref().unwrap_or(&[]),
+    )
+}
+
+fn validate_policy_fields(
+    scope: &str,
+    allow_tools: &[String],
+    deny_tools: &[String],
+    allow_commands: &[String],
+    deny_commands: &[String],
+    working_dir: Option<&Path>,
+    inherit_env: &[String],
+) -> Result<(), ConfigError> {
+    for entry in allow_tools {
+        validate_non_empty_policy_entry(scope, "allow_tools", entry)?;
+        if is_forbidden_server(entry) {
+            return Err(ConfigError::SecurityPolicyViolation {
+                server: entry.clone(),
+                rule: "admitter_hard_excluded_harness_allow_tools".to_string(),
+            });
+        }
+        if is_harness_mcp_tool_pattern(entry) {
+            return Err(ConfigError::Invalid(format!(
+                "{scope}.allow_tools entry '{entry}' is forbidden: harness-side MCP stays disabled; Meridian brokers MCP tools through mcp-mux"
+            )));
+        }
+    }
+    for entry in deny_tools {
+        validate_non_empty_policy_entry(scope, "deny_tools", entry)?;
+    }
+    for entry in allow_commands {
+        validate_non_empty_policy_entry(scope, "allow_commands", entry)?;
+        if is_forbidden_server(entry) {
+            return Err(ConfigError::SecurityPolicyViolation {
+                server: entry.clone(),
+                rule: "admitter_hard_excluded_harness_allow_commands".to_string(),
+            });
+        }
+    }
+    for entry in deny_commands {
+        validate_non_empty_policy_entry(scope, "deny_commands", entry)?;
+    }
+    if let Some(wd) = working_dir {
+        let s = wd.to_string_lossy();
+        if s.trim().is_empty() || s.chars().any(|c| c.is_control()) {
+            return Err(ConfigError::Invalid(format!(
+                "{scope}.working_dir '{}' must be a non-empty path without control characters",
+                s
+            )));
+        }
+    }
+    for var in inherit_env {
+        if is_forbidden_server(var) {
+            return Err(ConfigError::SecurityPolicyViolation {
+                server: var.clone(),
+                rule: "admitter_hard_excluded_harness_inherit_env".to_string(),
+            });
+        }
+        if is_forbidden_subprocess_env_var(var) {
+            return Err(ConfigError::Invalid(format!(
+                "{scope}.inherit_env cannot forward secret or sensitive environment variable '{var}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_non_empty_policy_entry(
+    scope: &str,
+    field: &str,
+    entry: &str,
+) -> Result<(), ConfigError> {
+    if entry.trim().is_empty() || entry.chars().any(|c| c.is_control()) {
+        return Err(ConfigError::Invalid(format!(
+            "{scope}.{field} entry '{entry}' must be non-empty and free of control characters"
+        )));
+    }
+    if entry
+        .to_ascii_lowercase()
+        .contains("dangerously-skip-permissions")
+    {
+        return Err(ConfigError::Invalid(format!(
+            "{scope}.{field} entry '{entry}' references forbidden --dangerously-skip-permissions flag"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -551,6 +1073,127 @@ mod tests {
     fn non_loopback_listen_addr_rejected() {
         let mut cfg = MeridianConfig::default();
         cfg.server.listen_addr = "0.0.0.0:8787".to_string();
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn harness_execution_mode_defaults_to_strict_and_rejects_unknown() {
+        let cfg: MeridianConfig = serde_json::from_str("{}").expect("empty config parses");
+        assert_eq!(cfg.harness.execution_mode, HarnessExecutionMode::Strict);
+        assert!(cfg.harness.allow_tools.is_empty());
+        assert!(cfg.harness.deny_tools.is_empty());
+        assert!(cfg.harness.allow_commands.is_empty());
+        assert!(cfg.harness.deny_commands.is_empty());
+        assert!(cfg.harness.background.is_none());
+        assert!(cfg.harness.roles.is_empty());
+        assert!(cfg.validate().is_ok());
+
+        for bad in ["yolo", "STRICT", "permissive", "unrestricted", ""] {
+            let err = serde_json::from_str::<HarnessExecutionMode>(&format!("\"{bad}\""))
+                .expect_err("must reject unknown execution_mode");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("unknown harness.execution_mode"),
+                "expected clear error for '{bad}', got: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn harness_policy_rejects_admitter_mcp_allowlist_and_secret_inherit_env() {
+        for bad in ["admitter", "ADMITTER", "mcp__admitter__*", "%61dmitter"] {
+            let mut cfg = MeridianConfig::default();
+            cfg.harness.allow_tools.push(bad.to_string());
+            let err = cfg
+                .validate()
+                .expect_err("must reject admitter allow_tools");
+            assert!(matches!(err, ConfigError::SecurityPolicyViolation { .. }));
+
+            let mut cfg2 = MeridianConfig::default();
+            cfg2.harness.allow_commands.push(bad.to_string());
+            let err2 = cfg2
+                .validate()
+                .expect_err("must reject admitter allow_commands");
+            assert!(matches!(err2, ConfigError::SecurityPolicyViolation { .. }));
+        }
+
+        for mcp_pat in ["mcp(*)", "mcp__slack__*", "call_mcp_tool", "mcp"] {
+            let mut cfg = MeridianConfig::default();
+            cfg.harness.allow_tools.push(mcp_pat.to_string());
+            assert!(
+                cfg.validate().is_err(),
+                "must reject harness-side MCP allowlist '{mcp_pat}'"
+            );
+        }
+
+        for secret_var in [
+            "MCP_MUX_TOKEN",
+            "MERIDIAN_MCP_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "ANTHROPIC_API_KEY",
+            "SSH_AUTH_SOCK",
+            "QUARTERMASTER_TASK",
+            "MY_CUSTOM_TOKEN",
+            "DB_PASSWORD",
+        ] {
+            let mut cfg = MeridianConfig::default();
+            cfg.harness.inherit_env.push(secret_var.to_string());
+            assert!(
+                cfg.validate().is_err(),
+                "must reject secret inherit_env '{secret_var}'"
+            );
+        }
+
+        // Safe developer env vars are accepted
+        let mut ok_cfg = MeridianConfig::default();
+        ok_cfg.harness.inherit_env = vec![
+            "CARGO_HOME".into(),
+            "RUSTUP_HOME".into(),
+            "PNPM_HOME".into(),
+            "TZ".into(),
+        ];
+        assert!(ok_cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn harness_background_and_role_overrides_inherit_and_merge_denies() {
+        let mut cfg = HarnessConfig::default();
+        cfg.execution_mode = HarnessExecutionMode::Liberal;
+        cfg.deny_commands = vec!["terraform apply".into()];
+        cfg.deny_tools = vec!["browser_subagent".into()];
+        cfg.background = Some(HarnessPolicyOverride {
+            execution_mode: Some(HarnessExecutionMode::Unsandboxed),
+            deny_commands: Some(vec!["kubectl delete".into()]),
+            ..Default::default()
+        });
+        cfg.roles.insert(
+            "critic".into(),
+            HarnessPolicyOverride {
+                execution_mode: Some(HarnessExecutionMode::Strict),
+                ..Default::default()
+            },
+        );
+        assert!(cfg.validate().is_ok());
+
+        let chat = cfg.resolve_policy(HarnessRole::Chat);
+        assert_eq!(chat.execution_mode, HarnessExecutionMode::Liberal);
+        assert_eq!(chat.deny_commands, vec!["terraform apply"]);
+
+        let sub = cfg.resolve_policy(HarnessRole::Subagent);
+        assert_eq!(sub.execution_mode, HarnessExecutionMode::Unsandboxed);
+        assert_eq!(sub.deny_commands, vec!["terraform apply", "kubectl delete"]);
+        assert_eq!(sub.deny_tools, vec!["browser_subagent"]);
+
+        let critic = cfg.resolve_policy(HarnessRole::Critic);
+        assert_eq!(critic.execution_mode, HarnessExecutionMode::Strict);
+        assert_eq!(
+            critic.deny_commands,
+            vec!["terraform apply", "kubectl delete"]
+        );
+
+        // Unknown role key rejected
+        cfg.roles
+            .insert("invalid_role".into(), HarnessPolicyOverride::default());
         assert!(cfg.validate().is_err());
     }
 }

@@ -156,6 +156,8 @@ async fn main() -> ExitCode {
         info!(
             listen = %config.server.listen_addr,
             harness = config.harness.primary.as_str(),
+            execution_mode = config.harness.execution_mode.as_str(),
+            background_execution_mode = config.harness.background_execution_mode().map(|m| m.as_str()),
             allowed_mcp_servers = config.mcp.allowed_servers.len(),
             "configuration valid"
         );
@@ -184,6 +186,8 @@ async fn main() -> ExitCode {
     let scrubber = Arc::new(SecretScrubber::new());
     let listen_addr = config.server.listen_addr.clone();
     let primary_harness = config.harness.primary;
+    let execution_mode = config.harness.execution_mode;
+    let background_execution_mode = config.harness.background_execution_mode();
     let read_only_mcp = config.mcp.read_only_mode;
 
     let runtime = match RuntimeHandle::spawn(config, storage, mcp, scrubber) {
@@ -211,6 +215,8 @@ async fn main() -> ExitCode {
     info!(
         listen = %bound_addr,
         primary_harness = primary_harness.as_str(),
+        execution_mode = execution_mode.as_str(),
+        background_execution_mode = background_execution_mode.map(|m| m.as_str()),
         read_only_mcp,
         "meridiand listening on loopback"
     );
@@ -256,23 +262,11 @@ fn load_config(explicit: Option<&std::path::Path>) -> Result<MeridianConfig, Str
                 std::fs::read_to_string(&p).map_err(|e| format!("reading {}: {e}", p.display()))?;
             let mut cfg = toml::from_str::<MeridianConfig>(&content)
                 .map_err(|e| format!("parsing {}: {e}", p.display()))?;
-            cfg.data_dir = expand_tilde(&cfg.data_dir);
-            cfg.mcp.token_path = expand_tilde(&cfg.mcp.token_path);
-            cfg.skills.skills_dir = expand_tilde(&cfg.skills.skills_dir);
+            cfg.expand_home_paths();
             Ok(cfg)
         }
         None => Ok(MeridianConfig::default()),
     }
-}
-
-fn expand_tilde(path: &std::path::Path) -> PathBuf {
-    let s = path.to_string_lossy();
-    if let Some(rest) = s.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
-    }
-    path.to_path_buf()
 }
 
 fn parse_harness_flag(raw: &str) -> Option<HarnessKind> {

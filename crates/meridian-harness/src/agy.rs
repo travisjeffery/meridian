@@ -1,4 +1,6 @@
-use crate::process::{apply_isolated_env, kill_process_group_and_reap};
+pub use crate::policy::AGY_READ_ONLY_SETTINGS_JSON;
+use crate::policy::HarnessPolicy;
+use crate::process::{apply_isolated_env_with_extra, kill_process_group_and_reap};
 use crate::{
     AgentHarness, HarnessCapabilities, HarnessError, HarnessEvent, StepRequest, StepUsage,
 };
@@ -13,17 +15,12 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-/// Strict read-only session settings passed via `--settings` to `agy`.
-/// Overrides any user-global `always-proceed` setting and blocks all MCP and shell command execution
-/// inside `agy` so chat turns cannot perform external writes or bypass Meridian's 3-layer admitter guard.
-pub const AGY_READ_ONLY_SETTINGS_JSON: &str = r#"{"toolPermission":"request-review","allowNonWorkspaceAccess":false,"permissions":{"allow":[],"deny":["mcp(*)","command(*)"],"ask":[]}}"#;
-
-/// Sprint 1 primary chat adapter using `agy --output-format stream-json`.
+/// Primary chat & worker adapter using `agy --output-format stream-json`.
 /// Verified flags against `agy 1.6.1 --help`:
 /// - `--output-format stream-json`
 /// - `--disable-slash-commands`
-/// - `--sandbox`
-/// - `--settings <AGY_READ_ONLY_SETTINGS_JSON>`
+/// - `--sandbox` (included in `strict` and `liberal` modes; omitted in `unsandboxed`)
+/// - `--settings <policy-derived JSON>` (always includes `"mcp(*)"` in `permissions.deny`)
 /// - `--print-timeout <N>s`
 /// - `--conversation <id>` (optional resume)
 /// - `--model <model>` / `--effort <effort>` (optional)
@@ -35,6 +32,7 @@ pub struct AgyStreamJsonHarness {
     default_model: Option<String>,
     default_effort: Option<String>,
     scrubber: Arc<SecretScrubber>,
+    policy: HarnessPolicy,
 }
 
 impl AgyStreamJsonHarness {
@@ -44,26 +42,50 @@ impl AgyStreamJsonHarness {
         default_effort: Option<String>,
         scrubber: Arc<SecretScrubber>,
     ) -> Self {
+        Self::with_policy(
+            binary,
+            default_model,
+            default_effort,
+            scrubber,
+            HarnessPolicy::strict(),
+        )
+    }
+
+    pub fn with_policy(
+        binary: String,
+        default_model: Option<String>,
+        default_effort: Option<String>,
+        scrubber: Arc<SecretScrubber>,
+        policy: HarnessPolicy,
+    ) -> Self {
         Self {
             binary,
             default_model,
             default_effort,
             scrubber,
+            policy,
         }
+    }
+
+    pub fn policy(&self) -> &HarnessPolicy {
+        &self.policy
     }
 
     /// Builds exact CLI args for `agy`. Exposed for invariant testing (verifies zero forbidden flags).
     pub fn build_args(&self, req: &StepRequest) -> Vec<String> {
+        let translated = self.policy.translate_agy_stream_json();
         let mut args = vec![
             "--output-format".to_string(),
             "stream-json".to_string(),
             "--disable-slash-commands".to_string(),
-            "--sandbox".to_string(),
-            "--settings".to_string(),
-            AGY_READ_ONLY_SETTINGS_JSON.to_string(),
-            "--print-timeout".to_string(),
-            format!("{}s", req.timeout_secs.max(10)),
         ];
+        if translated.sandbox {
+            args.push("--sandbox".to_string());
+        }
+        args.push("--settings".to_string());
+        args.push(translated.settings_json);
+        args.push("--print-timeout".to_string());
+        args.push(format!("{}s", req.timeout_secs.max(10)));
 
         let model = req.model_override.as_ref().or(self.default_model.as_ref());
         if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
@@ -117,7 +139,7 @@ impl AgentHarness for AgyStreamJsonHarness {
             supports_streaming: true,
             supports_conversation_resume: true,
             requires_api_key: false,
-            read_only_enforced: true,
+            read_only_enforced: self.policy.is_strict_read_only(),
         }
     }
 
@@ -137,11 +159,12 @@ impl AgentHarness for AgyStreamJsonHarness {
             ));
         }
 
-        let _ = std::fs::create_dir_all(&req.scratch_cwd);
+        let effective_cwd = self.policy.effective_cwd(&req.scratch_cwd).to_path_buf();
+        let _ = std::fs::create_dir_all(&effective_cwd);
         let mut cmd = Command::new(&self.binary);
-        apply_isolated_env(&mut cmd);
+        apply_isolated_env_with_extra(&mut cmd, self.policy.extra_inherit_env());
         cmd.args(&args)
-            .current_dir(&req.scratch_cwd)
+            .current_dir(&effective_cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -321,26 +344,43 @@ fn extract_agy_usage(u: &Value, usage: &mut StepUsage) {
     }
 }
 
-/// ACP stdio adapter over `agy acp --stdio --sandbox --disable-telemetry`.
+/// ACP stdio adapter over `agy acp --stdio [--sandbox] --disable-telemetry`.
 /// NEVER passes `--dangerously-skip-permissions`.
 #[derive(Clone)]
 pub struct AgyAcpHarness {
     binary: String,
     scrubber: Arc<SecretScrubber>,
+    policy: HarnessPolicy,
 }
 
 impl AgyAcpHarness {
     pub fn new(binary: String, scrubber: Arc<SecretScrubber>) -> Self {
-        Self { binary, scrubber }
+        Self::with_policy(binary, scrubber, HarnessPolicy::strict())
+    }
+
+    pub fn with_policy(
+        binary: String,
+        scrubber: Arc<SecretScrubber>,
+        policy: HarnessPolicy,
+    ) -> Self {
+        Self {
+            binary,
+            scrubber,
+            policy,
+        }
+    }
+
+    pub fn policy(&self) -> &HarnessPolicy {
+        &self.policy
     }
 
     pub fn build_args(&self) -> Vec<String> {
-        let args = vec![
-            "acp".to_string(),
-            "--stdio".to_string(),
-            "--sandbox".to_string(),
-            "--disable-telemetry".to_string(),
-        ];
+        let translated = self.policy.translate_agy_acp();
+        let mut args = vec!["acp".to_string(), "--stdio".to_string()];
+        if translated.sandbox {
+            args.push("--sandbox".to_string());
+        }
+        args.push("--disable-telemetry".to_string());
         debug_assert!(
             !args
                 .iter()
@@ -362,7 +402,7 @@ impl AgentHarness for AgyAcpHarness {
             supports_streaming: true,
             supports_conversation_resume: false,
             requires_api_key: false,
-            read_only_enforced: true,
+            read_only_enforced: self.policy.is_strict_read_only(),
         }
     }
 
@@ -373,12 +413,22 @@ impl AgentHarness for AgyAcpHarness {
         cancel: CancellationToken,
     ) -> Result<StepUsage, HarnessError> {
         let args = self.build_args();
-        let _ = std::fs::create_dir_all(&req.scratch_cwd);
+        if args
+            .iter()
+            .any(|a| a.contains("dangerously-skip-permissions"))
+        {
+            return Err(HarnessError::Protocol(
+                "forbidden flag --dangerously-skip-permissions blocked".to_string(),
+            ));
+        }
+
+        let effective_cwd = self.policy.effective_cwd(&req.scratch_cwd).to_path_buf();
+        let _ = std::fs::create_dir_all(&effective_cwd);
 
         let mut cmd = Command::new(&self.binary);
-        apply_isolated_env(&mut cmd);
+        apply_isolated_env_with_extra(&mut cmd, self.policy.extra_inherit_env());
         cmd.args(&args)
-            .current_dir(&req.scratch_cwd)
+            .current_dir(&effective_cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -448,14 +498,14 @@ impl AgentHarness for AgyAcpHarness {
                     if !trimmed.starts_with('{') { continue; }
                     let Ok(val) = serde_json::from_str::<Value>(trimmed) else { continue; };
 
-                    // Respond to initialize (id=1) by creating a session
+                    // Respond to initialize (id=1) by creating a session (always mcpServers: [])
                     if val.get("id").and_then(|v| v.as_i64()) == Some(1) {
                         let new_sess = json!({
                             "jsonrpc": "2.0",
                             "id": 2,
                             "method": "session/new",
                             "params": {
-                                "cwd": req.scratch_cwd.to_string_lossy(),
+                                "cwd": effective_cwd.to_string_lossy(),
                                 "mcpServers": []
                             }
                         });
@@ -488,15 +538,18 @@ impl AgentHarness for AgyAcpHarness {
                         continue;
                     }
 
-                    // Reject any permission requests from ACP (strict read-only Sprint 1)
+                    // Answer ACP permission requests according to HarnessPolicy (always blocking
+                    // admitter, harness-side MCP, secret paths, and configured denies).
                     if val.get("method").and_then(|m| m.as_str()) == Some("session/request_permission") {
                         if let Some(req_id) = val.get("id") {
-                            let deny = json!({
+                            let params = val.get("params").unwrap_or(&Value::Null);
+                            let decision = self.policy.decide_acp_permission(params);
+                            let resp = json!({
                                 "jsonrpc": "2.0",
                                 "id": req_id,
-                                "result": { "outcome": { "outcome": "cancelled" } }
+                                "result": decision.to_result_json()
                             });
-                            let _ = stdin.write_all(format!("{deny}\n").as_bytes()).await;
+                            let _ = stdin.write_all(format!("{resp}\n").as_bytes()).await;
                             let _ = stdin.flush().await;
                         }
                         continue;

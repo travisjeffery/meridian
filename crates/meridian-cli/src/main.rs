@@ -10,8 +10,8 @@ use meridian_kernel::{
 use meridian_mcp::{McpMuxClient, McpPolicyError};
 use meridian_storage::Storage;
 use meridian_types::{
-    BudgetEnvelope, CapabilityClass, HarnessKind, McpConfig, MeridianConfig, ModelTier,
-    SecurityLayer, ThreadId, TimestampMs, TurnId,
+    BudgetEnvelope, CapabilityClass, HarnessExecutionMode, HarnessKind, HarnessRole, McpConfig,
+    MeridianConfig, ModelTier, SecurityLayer, ThreadId, TimestampMs, TurnId,
 };
 use serde_json::{Value, json};
 use std::ffi::CString;
@@ -171,7 +171,7 @@ async fn main() -> ExitCode {
         .unwrap_or_else(|| loaded_cfg.data_dir.clone());
 
     match cli.command {
-        Commands::Status => run_status(&http, &base, &default_data_dir).await,
+        Commands::Status => run_status(&http, &base, &default_data_dir, &loaded_cfg).await,
 
         Commands::Doctor { json: as_json } => {
             run_doctor(&http, cli.config.as_deref(), &default_data_dir, as_json).await
@@ -340,7 +340,12 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run_status(http: &reqwest::Client, base: &str, data_dir: &Path) -> ExitCode {
+async fn run_status(
+    http: &reqwest::Client,
+    base: &str,
+    data_dir: &Path,
+    cfg: &MeridianConfig,
+) -> ExitCode {
     let daemon = match http.get(format!("{base}/api/v1/health")).send().await {
         Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
             Ok(v) => json!({ "reachable": true, "url": base, "health": v }),
@@ -348,6 +353,38 @@ async fn run_status(http: &reqwest::Client, base: &str, data_dir: &Path) -> Exit
         },
         Ok(resp) => json!({ "reachable": false, "url": base, "status": resp.status().as_u16() }),
         Err(e) => json!({ "reachable": false, "url": base, "error": e.to_string() }),
+    };
+
+    let harness_policy = if daemon["reachable"].as_bool() == Some(true) {
+        let health = &daemon["health"];
+        let mut obj = serde_json::Map::new();
+        obj.insert("source".into(), json!("daemon"));
+        obj.insert(
+            "execution_mode".into(),
+            health
+                .get("execution_mode")
+                .cloned()
+                .unwrap_or_else(|| json!(cfg.harness.execution_mode)),
+        );
+        if let Some(bg) = health.get("background_execution_mode") {
+            obj.insert("background_execution_mode".into(), bg.clone());
+        }
+        if let Some(roles) = health.get("role_execution_modes") {
+            obj.insert("role_execution_modes".into(), roles.clone());
+        }
+        Value::Object(obj)
+    } else {
+        let mut obj = serde_json::Map::new();
+        obj.insert("source".into(), json!("config"));
+        obj.insert("execution_mode".into(), json!(cfg.harness.execution_mode));
+        if let Some(bg) = cfg.harness.background_execution_mode() {
+            obj.insert("background_execution_mode".into(), json!(bg));
+        }
+        let roles = cfg.harness.role_execution_modes();
+        if !roles.is_empty() {
+            obj.insert("role_execution_modes".into(), json!(roles));
+        }
+        Value::Object(obj)
     };
 
     let db_path = data_dir.join("meridian.db");
@@ -378,6 +415,7 @@ async fn run_status(http: &reqwest::Client, base: &str, data_dir: &Path) -> Exit
     let tailscale = inspect_tailscale_serve();
     let summary = json!({
         "daemon": daemon,
+        "harness_policy": harness_policy,
         "storage": storage_summary,
         "tailscale_serve": tailscale,
     });
@@ -418,15 +456,18 @@ async fn run_doctor(
     };
 
     // 1. Config sanity check
+    let mut config_valid = false;
     let cfg = match load_config(config_path) {
         Ok(c) => match c.validate() {
             Ok(()) => {
+                config_valid = true;
                 record(
                     "config_sanity",
                     "ok",
                     format!(
-                        "loopback={}, allowed_mcp_servers={}, admitter_absent=true",
+                        "loopback={}, execution_mode={}, allowed_mcp_servers={}, admitter_absent=true",
                         c.server.listen_addr,
+                        c.harness.execution_mode,
                         c.mcp.allowed_servers.len()
                     ),
                 );
@@ -442,6 +483,60 @@ async fn run_doctor(
             MeridianConfig::default()
         }
     };
+
+    // 1b. Harness execution policy visibility & invariant summary (never leaks secrets/env values)
+    if config_valid {
+        let chat_mode = cfg.harness.resolve_policy(HarnessRole::Chat).execution_mode;
+        let bg_override = cfg.harness.background_execution_mode();
+        let bg_effective = cfg
+            .harness
+            .resolve_policy(HarnessRole::Background)
+            .execution_mode;
+        let bg_summary = match bg_override {
+            Some(m) => format!("override({m})"),
+            None => format!("inherited({bg_effective})"),
+        };
+        let role_overrides = cfg.harness.role_execution_modes();
+        let roles_summary = if role_overrides.is_empty() {
+            "none".to_string()
+        } else {
+            role_overrides
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let any_relaxed = chat_mode != HarnessExecutionMode::Strict
+            || bg_effective != HarnessExecutionMode::Strict
+            || role_overrides
+                .values()
+                .any(|m| *m != HarnessExecutionMode::Strict);
+        let status = if any_relaxed { "warn" } else { "ok" };
+        let caveat = if any_relaxed {
+            "; relaxed mode allows harness-internal local commands (MCP/admitter/W2 approvals remain enforced)"
+        } else {
+            ""
+        };
+        record(
+            "harness_execution_policy",
+            status,
+            format!(
+                "execution_mode={}, background_execution_mode={}, role_overrides={}, agy_sandbox={}, harness_mcp_disabled=true, dangerously_skip_permissions=never{}",
+                cfg.harness.execution_mode,
+                bg_summary,
+                roles_summary,
+                chat_mode != HarnessExecutionMode::Unsandboxed,
+                caveat
+            ),
+        );
+    } else {
+        record(
+            "harness_execution_policy",
+            "fail",
+            "unable to evaluate harness execution policy because configuration failed validation"
+                .to_string(),
+        );
+    }
 
     // 2. Three-layer admitter exclusion verification (Layers 1, 2, 3)
     let mut bad_cfg = McpConfig::default();
@@ -1155,23 +1250,11 @@ fn load_config(explicit: Option<&Path>) -> Result<MeridianConfig, String> {
                 std::fs::read_to_string(&p).map_err(|e| format!("reading {}: {e}", p.display()))?;
             let mut cfg = toml::from_str::<MeridianConfig>(&content)
                 .map_err(|e| format!("parsing {}: {e}", p.display()))?;
-            cfg.data_dir = expand_tilde(&cfg.data_dir);
-            cfg.mcp.token_path = expand_tilde(&cfg.mcp.token_path);
-            cfg.skills.skills_dir = expand_tilde(&cfg.skills.skills_dir);
+            cfg.expand_home_paths();
             Ok(cfg)
         }
         None => Ok(MeridianConfig::default()),
     }
-}
-
-fn expand_tilde(path: &Path) -> PathBuf {
-    let s = path.to_string_lossy();
-    if let Some(rest) = s.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
-    }
-    path.to_path_buf()
 }
 
 fn now_ms() -> TimestampMs {

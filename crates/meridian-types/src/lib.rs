@@ -27,9 +27,11 @@ pub use canonical::{
     is_high_risk_action, supports_remote_idempotency_key,
 };
 pub use config::{
-    AuthConfig, ConfigError, DEFAULT_ALLOWED_SERVERS, FORBIDDEN_SERVERS, HarnessConfig, McpConfig,
-    MemoryConfig, MeridianConfig, ProactiveConfig, QuartermasterConfig, ServerConfig, SkillsConfig,
-    is_forbidden_server, normalize_server_name,
+    AuthConfig, ConfigError, DEFAULT_ALLOWED_SERVERS, FORBIDDEN_SERVERS, HarnessConfig,
+    HarnessExecutionMode, HarnessPolicyOverride, HarnessRole, McpConfig, MemoryConfig,
+    MeridianConfig, ProactiveConfig, QuartermasterConfig, ResolvedHarnessPolicyConfig,
+    ServerConfig, SkillsConfig, is_forbidden_server, is_forbidden_subprocess_env_var,
+    is_harness_mcp_tool_pattern, normalize_server_name,
 };
 pub use context::{
     CasPointerStub, CompactionNode, KvCacheTelemetry, RecallCasMode, RecallCasRequest,

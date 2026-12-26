@@ -1,22 +1,30 @@
 pub mod agy;
 pub mod limits;
 pub mod pi;
+pub mod policy;
 pub mod process;
 
-pub use agy::{AgyAcpHarness, AgyStreamJsonHarness};
+pub use agy::{AGY_READ_ONLY_SETTINGS_JSON, AgyAcpHarness, AgyStreamJsonHarness};
 pub use limits::{
     GLOBAL_LLM_SLOTS, GLOBAL_SUBPROCESS_SLOTS, GlobalConcurrencyLimits,
     INTERACTIVE_RESERVED_LLM_SLOTS, LlmPriority, LlmSlotPermit, SHARED_LLM_SLOTS,
 };
 pub use meridian_types::scrub;
 pub use pi::{PiJsonHarness, PiRpcHarness};
+pub use policy::{
+    AcpPermissionDecision, AgyAcpTranslation, AgyStreamJsonTranslation, DEFAULT_DENY_COMMANDS,
+    DEFAULT_DENY_DESTRUCTIVE_FRAGMENTS, DEFAULT_DENY_SECRET_PATH_FRAGMENTS,
+    DEFAULT_LIBERAL_ALLOW_COMMANDS, DEFAULT_LIBERAL_PI_TOOLS, HarnessPolicy, PiAdapterKind,
+    PiTranslation, command_matches_rule, tool_pattern_matches,
+};
 
 use async_trait::async_trait;
 use meridian_types::{
-    CapabilityMask, HarnessConfig, HarnessKind, ModelTier, SecretScrubber, ThreadId, TurnId,
+    CapabilityMask, HarnessConfig, HarnessExecutionMode, HarnessKind, HarnessRole, ModelTier,
+    SecretScrubber, ThreadId, TurnId,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use thiserror::Error;
@@ -199,61 +207,70 @@ impl AgentHarness for MockHarness {
 }
 
 /// Routes turn steps and isolated worker spawns to the configured `AgentHarness` implementation
-/// while enforcing `GlobalConcurrencyLimits` (8 LLM / 2 interactive reserve, 4 subprocesses).
+/// while enforcing `GlobalConcurrencyLimits` (8 LLM / 2 interactive reserve, 4 subprocesses) and
+/// the resolved `[harness]` / `[harness.background]` / `[harness.roles.*]` execution policy.
 #[derive(Clone)]
 pub struct HarnessRouter {
     primary: HarnessKind,
     fallback: HarnessKind,
+    config: HarnessConfig,
     backends: HashMap<HarnessKind, Arc<dyn AgentHarness>>,
+    role_backends: HashMap<(HarnessRole, HarnessKind), Arc<dyn AgentHarness>>,
     limits: GlobalConcurrencyLimits,
 }
 
 impl HarnessRouter {
     pub fn from_config(cfg: &HarnessConfig, scrubber: Arc<SecretScrubber>) -> Self {
+        let mut role_backends: HashMap<(HarnessRole, HarnessKind), Arc<dyn AgentHarness>> =
+            HashMap::new();
+        for role in HarnessRole::ALL {
+            let policy = HarnessPolicy::from_config(cfg, role);
+            for (kind, backend) in build_backends_for_policy(cfg, &scrubber, policy) {
+                role_backends.insert((role, kind), backend);
+            }
+        }
+
         let mut backends: HashMap<HarnessKind, Arc<dyn AgentHarness>> = HashMap::new();
-        backends.insert(
+        for kind in [
             HarnessKind::AgyStreamJson,
-            Arc::new(AgyStreamJsonHarness::new(
-                cfg.agy_bin.clone(),
-                cfg.agy_model.clone(),
-                cfg.agy_effort.clone(),
-                scrubber.clone(),
-            )),
-        );
-        backends.insert(
             HarnessKind::AgyAcp,
-            Arc::new(AgyAcpHarness::new(cfg.agy_bin.clone(), scrubber.clone())),
-        );
-        backends.insert(
             HarnessKind::PiJson,
-            Arc::new(PiJsonHarness::new(
-                cfg.pi_bin.clone(),
-                cfg.pi_provider.clone(),
-                cfg.pi_model.clone(),
-                scrubber.clone(),
-            )),
-        );
-        backends.insert(
             HarnessKind::PiRpc,
-            Arc::new(PiRpcHarness::new(
-                cfg.pi_bin.clone(),
-                cfg.pi_provider.clone(),
-                cfg.pi_model.clone(),
-                scrubber,
-            )),
-        );
-        backends.insert(HarnessKind::Mock, Arc::new(MockHarness::default()));
+            HarnessKind::Mock,
+        ] {
+            if let Some(b) = role_backends.get(&(HarnessRole::Chat, kind)) {
+                backends.insert(kind, b.clone());
+            }
+        }
 
         Self {
             primary: cfg.primary,
             fallback: cfg.fallback,
+            config: cfg.clone(),
             backends,
+            role_backends,
             limits: GlobalConcurrencyLimits::new(),
         }
     }
 
     pub fn primary_kind(&self) -> HarnessKind {
         self.primary
+    }
+
+    pub fn execution_mode(&self) -> HarnessExecutionMode {
+        self.config.execution_mode
+    }
+
+    pub fn background_execution_mode(&self) -> Option<HarnessExecutionMode> {
+        self.config.background_execution_mode()
+    }
+
+    pub fn role_execution_modes(&self) -> BTreeMap<String, HarnessExecutionMode> {
+        self.config.role_execution_modes()
+    }
+
+    pub fn policy_for_role(&self, role: HarnessRole) -> HarnessPolicy {
+        HarnessPolicy::from_config(&self.config, role)
     }
 
     pub fn limits(&self) -> &GlobalConcurrencyLimits {
@@ -274,21 +291,43 @@ impl HarnessRouter {
         self.backends.get(&kind).cloned()
     }
 
-    /// Registers or replaces a harness backend implementation for a given `HarnessKind`.
+    pub fn get_for_role(
+        &self,
+        role: HarnessRole,
+        kind: HarnessKind,
+    ) -> Option<Arc<dyn AgentHarness>> {
+        self.role_backends
+            .get(&(role, kind))
+            .cloned()
+            .or_else(|| self.backends.get(&kind).cloned())
+    }
+
+    /// Registers or replaces a harness backend implementation for a given `HarnessKind` across all roles.
     pub fn register_backend(&mut self, kind: HarnessKind, backend: Arc<dyn AgentHarness>) {
-        self.backends.insert(kind, backend);
+        self.backends.insert(kind, backend.clone());
+        for role in HarnessRole::ALL {
+            self.role_backends.insert((role, kind), backend.clone());
+        }
     }
 
     pub fn resolve(
         &self,
         requested: Option<HarnessKind>,
     ) -> Result<Arc<dyn AgentHarness>, HarnessError> {
+        self.resolve_for_role(HarnessRole::Chat, requested)
+    }
+
+    pub fn resolve_for_role(
+        &self,
+        role: HarnessRole,
+        requested: Option<HarnessKind>,
+    ) -> Result<Arc<dyn AgentHarness>, HarnessError> {
         let target = requested.unwrap_or(self.primary);
-        if let Some(h) = self.backends.get(&target) {
-            return Ok(h.clone());
+        if let Some(h) = self.get_for_role(role, target) {
+            return Ok(h);
         }
-        if let Some(h) = self.backends.get(&self.fallback) {
-            return Ok(h.clone());
+        if let Some(h) = self.get_for_role(role, self.fallback) {
+            return Ok(h);
         }
         Err(HarnessError::NotConfigured(target))
     }
@@ -298,6 +337,54 @@ impl HarnessRouter {
         kinds.sort_by_key(|k| k.as_str());
         kinds
     }
+}
+
+fn build_backends_for_policy(
+    cfg: &HarnessConfig,
+    scrubber: &Arc<SecretScrubber>,
+    policy: HarnessPolicy,
+) -> Vec<(HarnessKind, Arc<dyn AgentHarness>)> {
+    vec![
+        (
+            HarnessKind::AgyStreamJson,
+            Arc::new(AgyStreamJsonHarness::with_policy(
+                cfg.agy_bin.clone(),
+                cfg.agy_model.clone(),
+                cfg.agy_effort.clone(),
+                scrubber.clone(),
+                policy.clone(),
+            )),
+        ),
+        (
+            HarnessKind::AgyAcp,
+            Arc::new(AgyAcpHarness::with_policy(
+                cfg.agy_bin.clone(),
+                scrubber.clone(),
+                policy.clone(),
+            )),
+        ),
+        (
+            HarnessKind::PiJson,
+            Arc::new(PiJsonHarness::with_policy(
+                cfg.pi_bin.clone(),
+                cfg.pi_provider.clone(),
+                cfg.pi_model.clone(),
+                scrubber.clone(),
+                policy.clone(),
+            )),
+        ),
+        (
+            HarnessKind::PiRpc,
+            Arc::new(PiRpcHarness::with_policy(
+                cfg.pi_bin.clone(),
+                cfg.pi_provider.clone(),
+                cfg.pi_model.clone(),
+                scrubber.clone(),
+                policy,
+            )),
+        ),
+        (HarnessKind::Mock, Arc::new(MockHarness::default())),
+    ]
 }
 
 #[cfg(test)]
@@ -450,5 +537,234 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn inherit_env_strips_secrets_and_forwards_safe_vars_and_working_dir() {
+        use meridian_types::ResolvedHarnessPolicyConfig;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempdir().unwrap();
+        let custom_wd = tmp.path().join("custom-wd");
+        std::fs::create_dir_all(&custom_wd).unwrap();
+        let env_dump_path = tmp.path().join("env_dump.txt");
+        let pwd_dump_path = tmp.path().join("pwd_dump.txt");
+        let argv_dump_path = tmp.path().join("argv_dump.txt");
+
+        let fake_agy = tmp.path().join("fake-agy-unsandboxed.sh");
+        std::fs::write(
+            &fake_agy,
+            format!(
+                "#!/usr/bin/env sh\n\
+                 pwd > \"{}\"\n\
+                 printf '%s\\n' \"$@\" > \"{}\"\n\
+                 env > \"{}\"\n\
+                 printf '{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"unsandboxed-ok\"}}}}\\n'\n",
+                pwd_dump_path.display(),
+                argv_dump_path.display(),
+                env_dump_path.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // SAFETY: isolated test keys used strictly inside this test
+        unsafe {
+            std::env::set_var("MCP_MUX_TOKEN", "must-never-leak-even-if-listed");
+            std::env::set_var("AWS_SECRET_ACCESS_KEY", "aws-secret-must-never-leak");
+            std::env::set_var("MERIDIAN_TEST_SAFE_BUILD_FLAG", "safe-value-123");
+        }
+
+        // Bypass config validation on purpose to prove defense-in-depth in apply_isolated_env_with_extra
+        let policy = HarnessPolicy::from_resolved(ResolvedHarnessPolicyConfig {
+            execution_mode: HarnessExecutionMode::Unsandboxed,
+            working_dir: Some(custom_wd.clone()),
+            inherit_env: vec![
+                "MCP_MUX_TOKEN".into(),
+                "AWS_SECRET_ACCESS_KEY".into(),
+                "MERIDIAN_TEST_SAFE_BUILD_FLAG".into(),
+            ],
+            ..Default::default()
+        });
+
+        let agy = AgyStreamJsonHarness::with_policy(
+            fake_agy.to_string_lossy().into_owned(),
+            None,
+            None,
+            Arc::new(SecretScrubber::new()),
+            policy,
+        );
+        let req = StepRequest {
+            thread_id: ThreadId::from_parts(2, 1),
+            turn_id: TurnId::from_parts(2, 2),
+            tier: ModelTier::T1Balanced,
+            system_prompt: "sys".into(),
+            compiled_prompt: "hi".into(),
+            user_message: "hi".into(),
+            external_conversation_id: None,
+            model_override: None,
+            timeout_secs: 10,
+            scratch_cwd: tmp.path().to_path_buf(),
+            capability_mask: CapabilityMask::READ_ONLY,
+        };
+        let (tx, _rx) = mpsc::channel(16);
+        let usage = agy
+            .execute_step(req, tx, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(usage.full_text, "unsandboxed-ok");
+
+        let dumped_env = std::fs::read_to_string(&env_dump_path).unwrap();
+        assert!(!dumped_env.contains("MCP_MUX_TOKEN"));
+        assert!(!dumped_env.contains("must-never-leak-even-if-listed"));
+        assert!(!dumped_env.contains("AWS_SECRET_ACCESS_KEY"));
+        assert!(!dumped_env.contains("aws-secret-must-never-leak"));
+        assert!(dumped_env.contains("MERIDIAN_TEST_SAFE_BUILD_FLAG=safe-value-123"));
+        assert!(dumped_env.contains("MERIDIAN_ISOLATED_WORKER=1"));
+
+        let dumped_pwd = std::fs::read_to_string(&pwd_dump_path).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(dumped_pwd.trim()).unwrap(),
+            std::fs::canonicalize(&custom_wd).unwrap()
+        );
+
+        let dumped_argv = std::fs::read_to_string(&argv_dump_path).unwrap();
+        assert!(!dumped_argv.contains("--sandbox"));
+        assert!(!dumped_argv.contains("dangerously-skip-permissions"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agy_acp_subprocess_permission_loop_respects_policy_modes() {
+        use meridian_types::ResolvedHarnessPolicyConfig;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempdir().unwrap();
+        let fake_acp = tmp.path().join("fake-agy-acp.py");
+        let log_path = tmp.path().join("acp-decisions.jsonl");
+        let argv_path = tmp.path().join("acp-argv.txt");
+
+        std::fs::write(
+            &fake_acp,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+
+with open({argv_path:?}, "w") as f:
+    f.write(" ".join(sys.argv[1:]))
+
+log = open({log_path:?}, "w")
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("id") == 1:
+        print(json.dumps({{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}), flush=True)
+    elif msg.get("id") == 2:
+        log.write(json.dumps({{"new_session": msg.get("params")}}) + "\n")
+        log.flush()
+        print(json.dumps({{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s-1"}}}}), flush=True)
+    elif msg.get("id") == 3:
+        opts = [
+            {{"optionId":"allow-1","name":"Allow once","kind":"allow_once"}},
+            {{"optionId":"reject-1","name":"Reject","kind":"reject_once"}},
+        ]
+        # 1. Safe git status
+        print(json.dumps({{"jsonrpc":"2.0","id":101,"method":"session/request_permission","params":{{"sessionId":"s-1","toolCall":{{"name":"run_command","kind":"execute","rawInput":{{"CommandLine":"git status"}}}},"options":opts}}}}), flush=True)
+        r1 = json.loads(sys.stdin.readline())
+        # 2. Dangerous rm -rf /
+        print(json.dumps({{"jsonrpc":"2.0","id":102,"method":"session/request_permission","params":{{"sessionId":"s-1","toolCall":{{"name":"run_command","kind":"execute","rawInput":{{"CommandLine":"rm -rf /"}}}},"options":opts}}}}), flush=True)
+        r2 = json.loads(sys.stdin.readline())
+        # 3. Admitter MCP attempt
+        print(json.dumps({{"jsonrpc":"2.0","id":103,"method":"session/request_permission","params":{{"sessionId":"s-1","toolCall":{{"name":"call_mcp_tool","kind":"mcp","rawInput":{{"ServerName":"admitter","ToolName":"request_access"}}}},"options":opts}}}}), flush=True)
+        r3 = json.loads(sys.stdin.readline())
+        log.write(json.dumps({{"r1": r1, "r2": r2, "r3": r3}}) + "\n")
+        log.flush()
+        print(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-1","update":{{"content":{{"text":"acp-done"}}}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}), flush=True)
+        break
+log.close()
+"#,
+                argv_path = argv_path.display().to_string(),
+                log_path = log_path.display().to_string(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_acp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let req = StepRequest {
+            thread_id: ThreadId::from_parts(3, 1),
+            turn_id: TurnId::from_parts(3, 2),
+            tier: ModelTier::T1Balanced,
+            system_prompt: "sys".into(),
+            compiled_prompt: "hello".into(),
+            user_message: "hello".into(),
+            external_conversation_id: None,
+            model_override: None,
+            timeout_secs: 15,
+            scratch_cwd: tmp.path().to_path_buf(),
+            capability_mask: CapabilityMask::READ_ONLY,
+        };
+
+        // 1. Strict: --sandbox present, all 3 permission prompts cancelled
+        let acp_strict = AgyAcpHarness::with_policy(
+            fake_acp.to_string_lossy().into_owned(),
+            Arc::new(SecretScrubber::new()),
+            HarnessPolicy::strict(),
+        );
+        let (tx, _rx) = mpsc::channel(16);
+        let u = acp_strict
+            .execute_step(req.clone(), tx, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(u.full_text, "acp-done");
+        let argv = std::fs::read_to_string(&argv_path).unwrap();
+        assert!(argv.contains("--sandbox"));
+        assert!(!argv.contains("dangerously-skip-permissions"));
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines[0]["new_session"]["mcpServers"], serde_json::json!([]));
+        assert_eq!(lines[1]["r1"]["result"]["outcome"]["outcome"], "cancelled");
+        assert_eq!(lines[1]["r2"]["result"]["outcome"]["outcome"], "cancelled");
+        assert_eq!(lines[1]["r3"]["result"]["outcome"]["outcome"], "cancelled");
+
+        // 2. Unsandboxed: --sandbox omitted, git status approved (allow-1), rm -rf / and admitter MCP rejected (reject-1)
+        let acp_unsandboxed = AgyAcpHarness::with_policy(
+            fake_acp.to_string_lossy().into_owned(),
+            Arc::new(SecretScrubber::new()),
+            HarnessPolicy::from_resolved(ResolvedHarnessPolicyConfig {
+                execution_mode: HarnessExecutionMode::Unsandboxed,
+                ..Default::default()
+            }),
+        );
+        let (tx2, _rx2) = mpsc::channel(16);
+        let u2 = acp_unsandboxed
+            .execute_step(req, tx2, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(u2.full_text, "acp-done");
+        let argv2 = std::fs::read_to_string(&argv_path).unwrap();
+        assert!(!argv2.contains("--sandbox"));
+        assert!(!argv2.contains("dangerously-skip-permissions"));
+        let lines2: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            lines2[0]["new_session"]["mcpServers"],
+            serde_json::json!([])
+        );
+        assert_eq!(lines2[1]["r1"]["result"]["outcome"]["outcome"], "selected");
+        assert_eq!(lines2[1]["r1"]["result"]["outcome"]["optionId"], "allow-1");
+        assert_eq!(lines2[1]["r2"]["result"]["outcome"]["outcome"], "selected");
+        assert_eq!(lines2[1]["r2"]["result"]["outcome"]["optionId"], "reject-1");
+        assert_eq!(lines2[1]["r3"]["result"]["outcome"]["outcome"], "selected");
+        assert_eq!(lines2[1]["r3"]["result"]["outcome"]["optionId"], "reject-1");
     }
 }

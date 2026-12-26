@@ -36,10 +36,32 @@ pub const STRIPPED_ENV_VARS: &[&str] = &[
 
 /// Clears the child process environment completely and forwards ONLY safe non-secret allowlisted vars.
 pub fn apply_isolated_env(cmd: &mut Command) {
+    apply_isolated_env_with_extra(cmd, &[]);
+}
+
+/// Clears the child process environment completely and forwards ONLY safe non-secret allowlisted vars
+/// plus any explicitly configured `inherit_env` vars that pass the secret/credential filter.
+///
+/// Hard invariant: `MCP_MUX_TOKEN`, `MERIDIAN_MCP_TOKEN`, `AWS_*`, LLM API keys, `VAPID_*`,
+/// `SSH_*`, `admitter*`, and any secret/token/key/password variable are NEVER forwarded, even if
+/// present in `extra_vars`.
+pub fn apply_isolated_env_with_extra(cmd: &mut Command, extra_vars: &[String]) {
     cmd.env_clear();
     for key in ALLOWED_SUBPROCESS_ENV_VARS {
         if let Ok(val) = std::env::var(key) {
             cmd.env(key, val);
+        }
+    }
+    for key in extra_vars {
+        let trimmed = key.trim();
+        if trimmed.is_empty()
+            || ALLOWED_SUBPROCESS_ENV_VARS.contains(&trimmed)
+            || meridian_types::is_forbidden_subprocess_env_var(trimmed)
+        {
+            continue;
+        }
+        if let Ok(val) = std::env::var(trimmed) {
+            cmd.env(trimmed, val);
         }
     }
     cmd.env("MERIDIAN_ISOLATED_WORKER", "1");
