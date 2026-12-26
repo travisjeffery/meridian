@@ -25,6 +25,26 @@ The full architecture and 4-sprint plan live in [docs/DESIGN.md](docs/DESIGN.md)
 - `config/meridian.example.toml` — Reference configuration
 - `deploy/systemd/` — Hardened `systemd --user` templates (`meridiand.service`, `meridian-backup.service`, `meridian-backup.timer`; not enabled automatically)
 
+## Harness Execution Policy (`[harness]`)
+
+Meridian configures a single generic execution policy under `[harness]` in `meridian.toml` that translates consistently across `agy_stream_json`, `agy_acp`, `pi_json`, `pi_rpc`, and background DAG workers (`[harness.background]` and optional `[harness.roles.<role>]` overrides inherit unset fields from `[harness]` and merge deny lists).
+
+### Modes & Verified Adapter Translation
+
+All CLI flags below are verified against `agy 1.6.1` and `pi 1.10.0`. Meridian **never** passes `--dangerously-skip-permissions` in any mode.
+
+| Mode | `agy_stream_json` (`agy 1.6.1`) | `agy_acp` (`agy acp 1.6.1`) | `pi_json` / `pi_rpc` (`pi 1.10.0`) |
+| --- | --- | --- | --- |
+| `strict` *(default)* | `--sandbox` + `--settings` with `toolPermission="request-review"`, `allowNonWorkspaceAccess=false`, `deny=["mcp(*)","command(*)"]` | `acp --stdio --sandbox --disable-telemetry`; `mcpServers: []`; denies `session/request_permission` (`cancelled`) | `--no-mcp`; `pi_json`: `--no-tools`; `pi_rpc`: `--tools read,edit,write` only if `W1_LOCAL` is set, else `--no-tools` |
+| `liberal` | `--sandbox` + `--settings` with `toolPermission="proceed-in-sandbox"`, `allowNonWorkspaceAccess=false`, broad developer `allow` (`git`, `rg`, `cargo`, `pnpm`, `quartermaster-rs`, etc.), `deny=["mcp(*)", <destructive & secret-exfil defaults>, <custom denies>]` | `acp --stdio --sandbox --disable-telemetry`; `mcpServers: []`; approves workspace tools and allowlisted commands via `allow_once`, denies MCP/admitter/secret paths/destructive & configured denies | `--no-mcp --tools read,bash,edit,write,grep,find,ls[,<allow_tools>] --exclude-tools mcp__*[,<deny_tools>]` |
+| `unsandboxed` | Omits `--sandbox`; `--settings` with `toolPermission="always-proceed"`, `allowNonWorkspaceAccess=true`, `deny=["mcp(*)", <destructive & secret-exfil defaults>, <custom denies>]` | `acp --stdio --disable-telemetry` (omits `--sandbox`); `mcpServers: []`; approves local tool calls via `allow_once` while still denying MCP/admitter/secret paths/destructive & configured denies | `--no-mcp` (omits `--no-tools`, enabling default `read,bash,edit,write`, plus optional `--tools +<extra>`) + `--exclude-tools mcp__*[,<deny_tools>]` |
+
+> **Notes & Security Caveats:**
+> - **Prompt-injection risk:** Enabling `liberal` or `unsandboxed` lets prompt-injected content inside a turn or background worker run local commands (`liberal` inside the `agy` terminal sandbox with command allowlist/denylist; `unsandboxed` without `--sandbox`). Keep `strict` unless you explicitly accept local command execution risk.
+> - **`pi 1.10.0` granularity:** `pi` has no `--sandbox` flag and only supports tool-level allow/deny (`--tools`, `--exclude-tools`); `allow_commands` / `deny_commands` apply to `agy_stream_json` and `agy_acp`, while `deny_tools = ["bash"]` disables shell execution in `pi`.
+> - **What stays approval-gated and invariant-protected:** `liberal` and `unsandboxed` only govern **harness-internal local tools and shell commands**. Meridian's 3-layer `admitter` exclusion, harness-side MCP disable (`--no-mcp` / `deny: ["mcp(*)"]`), `mcp-mux` 0600 bearer-token isolation (`apply_isolated_env` rejects secrets even in `inherit_env`), Meridian-brokered W2 external MCP writes (Slack, Linear, etc. Draft-Before-Send + WebAuthn step-up), and Quartermaster `require_approval_for_dispatch` remain unconditionally enforced in every mode.
+> - **Observability:** Active `execution_mode` (and `background_execution_mode` / `role_execution_modes` when overridden) are reported by `GET /api/v1/health`, `mrd status`, and `mrd doctor` without exposing secrets or environment values.
+
 ## Build & Verify
 
 ```bash

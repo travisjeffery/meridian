@@ -77,11 +77,16 @@ export type CapabilityClass =
   | 'w2_write_external'
   | 'x_forbidden';
 
+export type HarnessExecutionMode = 'strict' | 'liberal' | 'unsandboxed';
+
 export interface HealthResponse {
   status: string;
   version: string;
   primary_harness: HarnessKind;
   available_harnesses: HarnessKind[];
+  execution_mode?: HarnessExecutionMode;
+  background_execution_mode?: HarnessExecutionMode;
+  role_execution_modes?: Record<string, HarnessExecutionMode>;
   mcp_read_only: boolean;
   mcp_server_count: number;
   pending_approvals?: number;

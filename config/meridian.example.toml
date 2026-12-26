@@ -27,6 +27,50 @@ pi_provider = "meta"
 pi_model = "muse-spark-1.2"
 turn_timeout_secs = 120
 
+# Generic execution policy applied across all harness adapters (agy_stream_json, agy_acp,
+# pi_json, pi_rpc) and background DAG workers.
+#
+# execution_mode: "strict" (default) | "liberal" | "unsandboxed"
+#   - "strict":      Read-only / sandboxed default. agy runs with --sandbox and denies
+#                    command(*) and mcp(*); pi disables tools (--no-tools; pi_rpc gets
+#                    read,edit,write only when W1 local is granted).
+#   - "liberal":     Broad developer allowlist (git, rg, cargo, pnpm, quartermaster-rs, etc.)
+#                    with agy --sandbox + toolPermission="proceed-in-sandbox" and pi built-in
+#                    tools enabled, while destructive/secret-exfil commands stay denied.
+#   - "unsandboxed": Full local tool access without --sandbox (agy toolPermission="always-proceed",
+#                    agy acp omits --sandbox and policy-approves prompts, pi enables default tools).
+#
+# SECURITY CAVEAT: "liberal" and "unsandboxed" allow prompt-injected content processed by a
+# harness to execute local commands (in "unsandboxed", outside the agy terminal sandbox).
+#
+# HARD INVARIANTS (NEVER weakened in any mode):
+#   - 3-layer admitter exclusion and harness-side MCP disable (--no-mcp / deny "mcp(*)")
+#   - mcp-mux bearer token stays 0600 and is never forwarded into subprocess env or logs
+#   - --dangerously-skip-permissions is NEVER passed to agy or agy acp
+#   - Meridian-brokered W2 external MCP writes (Slack, Linear, etc.) and Quartermaster
+#     dispatch (require_approval_for_dispatch) remain approval-gated.
+#
+# execution_mode = "strict"
+# allow_tools = []
+# deny_tools = []
+# allow_commands = []
+# deny_commands = []
+# working_dir = "~/src"
+# # Optional extra non-secret env vars forwarded to harness subprocesses
+# # (secret/token/key/credential vars such as MCP_MUX_TOKEN and AWS_* are always rejected):
+# inherit_env = []
+#
+# # Optional override for background DAG workers (subagent, llm_step, critic).
+# # Unset fields inherit from [harness]; deny lists merge with [harness].
+# [harness.background]
+# execution_mode = "liberal"
+# allow_commands = []
+# deny_commands = []
+#
+# # Optional per-role overrides (valid roles: chat, background, subagent, llm_step, critic).
+# [harness.roles.critic]
+# execution_mode = "strict"
+
 [mcp]
 base_url = "http://127.0.0.1:9444"
 # Bearer token file verified 0600, never logged or passed to subprocesses
