@@ -3,16 +3,18 @@ pub mod cas;
 pub use cas::{CasBlobMeta, CasError, CasStore};
 
 use meridian_kernel::{
-    Kernel, KernelError, KernelState, MessageRecord, SecurityViolationRecord, ThreadRecord,
+    CapabilityLeaseRecord, Kernel, KernelError, KernelState, MessageRecord, NotificationRecord,
+    OutboxIntentRecord, SecurityViolationRecord, TaskEdgeRecord, TaskNodeRecord, ThreadRecord,
     ToolCallRecord, TurnRecord,
 };
 use meridian_types::{
-    BudgetEnvelope, BudgetUsage, CallId, CasHash, EventActor, EventEnvelope, EventId, EventPayload,
-    HarnessKind, MessageId, ModelTier, SecurityLayer, ThreadId, TimestampMs, ToolState, TraceId,
-    TurnId, TurnState,
+    ApprovalState, BudgetEnvelope, BudgetUsage, CallId, CasHash, EdgeCondition, EventActor,
+    EventEnvelope, EventId, EventPayload, HarnessKind, LeaseId, MessageId, ModelTier, NodeId,
+    NodeKind, NotificationId, NotificationUrgency, OutboxIntentId, OutboxState, SecurityLayer,
+    ThreadId, TimestampMs, ToolState, TraceId, TurnId, TurnState, WorkerState,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -21,6 +23,7 @@ use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
 const INITIAL_SCHEMA_SQL: &str = include_str!("../../../migrations/0001_initial.sql");
+const SPRINT2_SCHEMA_SQL: &str = include_str!("../../../migrations/0002_sprint2.sql");
 const READER_POOL_SIZE: usize = 8;
 
 #[derive(Debug, Error)]
@@ -37,6 +40,28 @@ pub enum StorageError {
     Io(#[from] std::io::Error),
     #[error("corrupt database row: {0}")]
     CorruptRow(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebAuthnCredentialRecord {
+    pub credential_id: String,
+    pub device_label: String,
+    pub rp_id: String,
+    pub public_key_sec1_b64: String,
+    pub sign_count: u32,
+    pub created_at_ms: TimestampMs,
+    pub last_used_at_ms: Option<TimestampMs>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushSubscriptionRecord {
+    pub sub_id: String,
+    pub device_label: String,
+    pub endpoint: String,
+    pub p256dh_b64: String,
+    pub auth_b64: String,
+    pub created_at_ms: TimestampMs,
+    pub last_success_ms: Option<TimestampMs>,
 }
 
 /// Thread-safe Storage Engine combining:
@@ -62,7 +87,7 @@ impl Storage {
 
         let writer = Connection::open(&db_path)?;
         configure_writer_connection(&writer)?;
-        writer.execute_batch(INITIAL_SCHEMA_SQL)?;
+        run_migrations(&writer)?;
 
         let mut readers = Vec::with_capacity(READER_POOL_SIZE);
         for _ in 0..READER_POOL_SIZE {
@@ -92,7 +117,7 @@ impl Storage {
              PRAGMA temp_store = MEMORY;
              PRAGMA busy_timeout = 5000;",
         )?;
-        writer.execute_batch(INITIAL_SCHEMA_SQL)?;
+        run_migrations(&writer)?;
 
         Ok(Self {
             db_path: None,
@@ -111,7 +136,6 @@ impl Storage {
         &self.cas
     }
 
-    /// Executes a read closure against the MVCC reader pool (or writer for in-memory DBs).
     fn with_reader<T>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T, StorageError>,
@@ -182,12 +206,10 @@ impl Storage {
         Ok(())
     }
 
-    /// Loads every committed event in strict `global_seq` ascending order.
     pub fn load_all_events(&self) -> Result<Vec<EventEnvelope>, StorageError> {
         self.events_after(0, None)
     }
 
-    /// Cursor-resumable event query for SSE reconnects and replay.
     pub fn events_after(
         &self,
         after_global_seq: u64,
@@ -284,7 +306,6 @@ impl Storage {
         })
     }
 
-    /// Replays all persisted events into a fresh `KernelState`.
     pub fn hydrate_kernel(&self, state: &mut KernelState) -> Result<usize, StorageError> {
         let events = self.load_all_events()?;
         for ev in &events {
@@ -299,7 +320,12 @@ impl Storage {
         let mut conn = self.writer.lock().expect("writer mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute_batch(
-            "DELETE FROM security_violations;
+            "DELETE FROM notifications_log;
+             DELETE FROM capability_leases;
+             DELETE FROM outbox_intents;
+             DELETE FROM task_edges;
+             DELETE FROM task_nodes;
+             DELETE FROM security_violations;
              DELETE FROM tool_calls;
              DELETE FROM messages;
              DELETE FROM turns;
@@ -324,6 +350,11 @@ impl Storage {
             all_tool_calls.extend(self.list_tool_calls_for_thread(th.thread_id)?);
         }
         let violations = self.list_security_violations()?;
+        let outbox_intents = self.list_outbox_intents(None)?;
+        let capability_leases = self.list_capability_leases()?;
+        let task_nodes = self.list_task_nodes(None)?;
+        let task_edges = self.list_task_edges(None)?;
+        let notifications = self.list_notifications(10_000)?;
 
         #[derive(Serialize)]
         struct DbProjectionSnapshot {
@@ -331,6 +362,11 @@ impl Storage {
             turns: Vec<TurnRecord>,
             messages: Vec<MessageRecord>,
             tool_calls: Vec<ToolCallRecord>,
+            outbox_intents: Vec<OutboxIntentRecord>,
+            capability_leases: Vec<CapabilityLeaseRecord>,
+            task_nodes: Vec<TaskNodeRecord>,
+            task_edges: Vec<TaskEdgeRecord>,
+            notifications: Vec<NotificationRecord>,
             violations: Vec<SecurityViolationRecord>,
         }
         let snap = DbProjectionSnapshot {
@@ -338,6 +374,11 @@ impl Storage {
             turns: all_turns,
             messages: all_messages,
             tool_calls: all_tool_calls,
+            outbox_intents,
+            capability_leases,
+            task_nodes,
+            task_edges,
+            notifications,
             violations,
         };
         let bytes = serde_json::to_vec(&snap)?;
@@ -423,7 +464,7 @@ impl Storage {
     pub fn list_turns(&self, thread_id: ThreadId) -> Result<Vec<TurnRecord>, StorageError> {
         self.with_reader(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT turn_id, thread_id, trace_id, state, budget_json, spent_json,
+                "SELECT turn_id, thread_id, trace_id, state, budget_json, spent_json, revision_count,
                         prefix_hash_t0, prefix_hash_t1, prefix_hash_t2, reason, started_at_ms, updated_at_ms
                  FROM turns WHERE thread_id = ?1 ORDER BY started_at_ms ASC, turn_id ASC",
             )?;
@@ -436,12 +477,13 @@ impl Storage {
                         row.get::<_, String>(3)?,
                         row.get::<_, String>(4)?,
                         row.get::<_, String>(5)?,
-                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, i64>(6)?,
                         row.get::<_, Option<String>>(7)?,
                         row.get::<_, Option<String>>(8)?,
                         row.get::<_, Option<String>>(9)?,
-                        row.get::<_, i64>(10)?,
+                        row.get::<_, Option<String>>(10)?,
                         row.get::<_, i64>(11)?,
+                        row.get::<_, i64>(12)?,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -454,6 +496,7 @@ impl Storage {
                 state_s,
                 budget_json,
                 spent_json,
+                revision_count,
                 h0,
                 h1,
                 h2,
@@ -478,6 +521,7 @@ impl Storage {
                     state,
                     budget,
                     usage,
+                    revision_count: revision_count.max(0) as u8,
                     prefix_hash_t0: parse_opt_hash(h0)?,
                     prefix_hash_t1: parse_opt_hash(h1)?,
                     prefix_hash_t2: parse_opt_hash(h2)?,
@@ -626,6 +670,332 @@ impl Storage {
         })
     }
 
+    pub fn list_outbox_intents(
+        &self,
+        approval_filter: Option<ApprovalState>,
+    ) -> Result<Vec<OutboxIntentRecord>, StorageError> {
+        self.with_reader(|conn| {
+            let sql = if approval_filter.is_some() {
+                "SELECT intent_id, idempotency_key_hex, thread_id, turn_id, call_id, origin_event_id,
+                        server, tool_name, revision, payload_cas_hash, payload_json, preview_card_cas_hash,
+                        preview_json, high_risk, approval_state, outbox_state, stepup_verified,
+                        lease_owner, lease_expires_at_ms, retry_after_ms, attempts, remote_ref,
+                        last_error, expires_at_ms, created_at_ms, updated_at_ms
+                 FROM outbox_intents WHERE approval_state = ?1
+                 ORDER BY created_at_ms DESC, intent_id DESC"
+            } else {
+                "SELECT intent_id, idempotency_key_hex, thread_id, turn_id, call_id, origin_event_id,
+                        server, tool_name, revision, payload_cas_hash, payload_json, preview_card_cas_hash,
+                        preview_json, high_risk, approval_state, outbox_state, stepup_verified,
+                        lease_owner, lease_expires_at_ms, retry_after_ms, attempts, remote_ref,
+                        last_error, expires_at_ms, created_at_ms, updated_at_ms
+                 FROM outbox_intents
+                 ORDER BY created_at_ms ASC, intent_id ASC"
+            };
+            let mut stmt = conn.prepare(sql)?;
+            let rows = if let Some(filter) = approval_filter {
+                stmt.query_map(params![filter.as_str()], map_outbox_row)?
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                stmt.query_map([], map_outbox_row)?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                out.push(decode_outbox_row(row)?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn get_outbox_intent(
+        &self,
+        intent_id: OutboxIntentId,
+    ) -> Result<Option<OutboxIntentRecord>, StorageError> {
+        self.with_reader(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT intent_id, idempotency_key_hex, thread_id, turn_id, call_id, origin_event_id,
+                            server, tool_name, revision, payload_cas_hash, payload_json, preview_card_cas_hash,
+                            preview_json, high_risk, approval_state, outbox_state, stepup_verified,
+                            lease_owner, lease_expires_at_ms, retry_after_ms, attempts, remote_ref,
+                            last_error, expires_at_ms, created_at_ms, updated_at_ms
+                     FROM outbox_intents WHERE intent_id = ?1",
+                    params![intent_id.to_string()],
+                    map_outbox_row,
+                )
+                .optional()?;
+            match row {
+                Some(r) => Ok(Some(decode_outbox_row(r)?)),
+                None => Ok(None),
+            }
+        })
+    }
+
+    pub fn list_capability_leases(&self) -> Result<Vec<CapabilityLeaseRecord>, StorageError> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT lease_id, server, tool_pattern, scope_json, max_uses, used_count,
+                        expires_at_ms, revoked, created_at_ms
+                 FROM capability_leases ORDER BY created_at_ms ASC, lease_id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, i64>(6)?,
+                        row.get::<_, i64>(7)?,
+                        row.get::<_, i64>(8)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut out = Vec::with_capacity(rows.len());
+            for (id_s, server, tool_pattern, scope_json, max_uses, used_count, exp, rev, created) in
+                rows
+            {
+                out.push(CapabilityLeaseRecord {
+                    lease_id: LeaseId::from_str(&id_s)
+                        .map_err(|e| StorageError::CorruptRow(format!("lease_id: {e}")))?,
+                    server,
+                    tool_pattern,
+                    scope_json,
+                    max_uses: max_uses.max(0) as u32,
+                    used_count: used_count.max(0) as u32,
+                    expires_at_ms: exp,
+                    revoked: rev != 0,
+                    created_at_ms: created,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn list_task_nodes(
+        &self,
+        turn_id: Option<TurnId>,
+    ) -> Result<Vec<TaskNodeRecord>, StorageError> {
+        self.with_reader(|conn| {
+            let sql = if turn_id.is_some() {
+                "SELECT node_id, turn_id, parent_node_id, depth, priority, group_id, kind_json,
+                        state, speculative, promoted, require_verification, revision_count,
+                        budget_lease_json, budget_spent_json, worker_epoch, worker_pgid,
+                        output_cas_hash, output_preview, error_text, steering_json, updated_at_ms
+                 FROM task_nodes WHERE turn_id = ?1 ORDER BY depth ASC, node_id ASC"
+            } else {
+                "SELECT node_id, turn_id, parent_node_id, depth, priority, group_id, kind_json,
+                        state, speculative, promoted, require_verification, revision_count,
+                        budget_lease_json, budget_spent_json, worker_epoch, worker_pgid,
+                        output_cas_hash, output_preview, error_text, steering_json, updated_at_ms
+                 FROM task_nodes ORDER BY node_id ASC"
+            };
+            let mut stmt = conn.prepare(sql)?;
+            let map_fn = |row: &rusqlite::Row<'_>| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, i64>(9)?,
+                    row.get::<_, i64>(10)?,
+                    row.get::<_, i64>(11)?,
+                    row.get::<_, String>(12)?,
+                    row.get::<_, String>(13)?,
+                    row.get::<_, Option<String>>(14)?,
+                    row.get::<_, Option<i64>>(15)?,
+                    row.get::<_, Option<String>>(16)?,
+                    row.get::<_, Option<String>>(17)?,
+                    row.get::<_, Option<String>>(18)?,
+                    row.get::<_, String>(19)?,
+                    row.get::<_, i64>(20)?,
+                ))
+            };
+            let rows = if let Some(tid) = turn_id {
+                stmt.query_map(params![tid.to_string()], map_fn)?
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                stmt.query_map([], map_fn)?.collect::<Result<Vec<_>, _>>()?
+            };
+            let mut out = Vec::with_capacity(rows.len());
+            for (
+                nid_s,
+                tid_s,
+                pid_s,
+                depth,
+                priority,
+                group_id,
+                kind_json,
+                state_s,
+                spec,
+                prom,
+                req_ver,
+                rev_cnt,
+                lease_json,
+                spent_json,
+                epoch,
+                pgid,
+                out_cas,
+                out_prev,
+                err_txt,
+                steer_json,
+                updated_at_ms,
+            ) in rows
+            {
+                let state: WorkerState = serde_json::from_str(&format!("\"{state_s}\""))?;
+                let node_kind: NodeKind = serde_json::from_str(&kind_json)?;
+                let budget_lease: BudgetEnvelope = serde_json::from_str(&lease_json)?;
+                let budget_spent: BudgetUsage = if spent_json.trim() == "{}" {
+                    BudgetUsage::default()
+                } else {
+                    serde_json::from_str(&spent_json).unwrap_or_default()
+                };
+                let steering_directives: Vec<String> =
+                    serde_json::from_str(&steer_json).unwrap_or_default();
+                let parent_node_id =
+                    match pid_s {
+                        Some(s) => Some(NodeId::from_str(&s).map_err(|e| {
+                            StorageError::CorruptRow(format!("parent_node_id: {e}"))
+                        })?),
+                        None => None,
+                    };
+                out.push(TaskNodeRecord {
+                    node_id: NodeId::from_str(&nid_s)
+                        .map_err(|e| StorageError::CorruptRow(format!("node_id: {e}")))?,
+                    turn_id: TurnId::from_str(&tid_s)
+                        .map_err(|e| StorageError::CorruptRow(format!("turn_id: {e}")))?,
+                    parent_node_id,
+                    depth: depth.max(0) as u8,
+                    priority: priority.clamp(0, 255) as u8,
+                    group_id,
+                    node_kind,
+                    state,
+                    outcome_state: None,
+                    speculative: spec != 0,
+                    promoted: prom != 0,
+                    require_verification: req_ver != 0,
+                    revision_count: rev_cnt.max(0) as u8,
+                    budget_lease,
+                    budget_spent,
+                    lease_carved: false,
+                    worker_epoch: epoch,
+                    worker_pgid: pgid,
+                    output_cas_hash: parse_opt_hash(out_cas)?,
+                    output_preview: out_prev,
+                    error_text: err_txt,
+                    steering_directives,
+                    updated_at_ms,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn list_task_edges(
+        &self,
+        turn_id: Option<TurnId>,
+    ) -> Result<Vec<TaskEdgeRecord>, StorageError> {
+        self.with_reader(|conn| {
+            let sql = if turn_id.is_some() {
+                "SELECT e.from_node_id, e.to_node_id, e.condition_json, e.satisfied, n.turn_id
+                 FROM task_edges e
+                 JOIN task_nodes n ON n.node_id = e.from_node_id
+                 WHERE n.turn_id = ?1
+                 ORDER BY e.from_node_id ASC, e.to_node_id ASC"
+            } else {
+                "SELECT e.from_node_id, e.to_node_id, e.condition_json, e.satisfied, n.turn_id
+                 FROM task_edges e
+                 JOIN task_nodes n ON n.node_id = e.from_node_id
+                 ORDER BY e.from_node_id ASC, e.to_node_id ASC"
+            };
+            let mut stmt = conn.prepare(sql)?;
+            let map_fn = |row: &rusqlite::Row<'_>| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            };
+            let rows = if let Some(tid) = turn_id {
+                stmt.query_map(params![tid.to_string()], map_fn)?
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                stmt.query_map([], map_fn)?.collect::<Result<Vec<_>, _>>()?
+            };
+            let mut out = Vec::with_capacity(rows.len());
+            for (from_s, to_s, cond_json, sat, tid_s) in rows {
+                let condition: EdgeCondition = serde_json::from_str(&cond_json)?;
+                out.push(TaskEdgeRecord {
+                    turn_id: TurnId::from_str(&tid_s)
+                        .map_err(|e| StorageError::CorruptRow(format!("turn_id: {e}")))?,
+                    from_node_id: NodeId::from_str(&from_s)
+                        .map_err(|e| StorageError::CorruptRow(format!("from_node_id: {e}")))?,
+                    to_node_id: NodeId::from_str(&to_s)
+                        .map_err(|e| StorageError::CorruptRow(format!("to_node_id: {e}")))?,
+                    condition,
+                    satisfied: sat != 0,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn list_notifications(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<NotificationRecord>, StorageError> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT notification_id, urgency, channel, title, body, route, dedup_key, status, created_at_ms
+                 FROM notifications_log
+                 ORDER BY created_at_ms ASC, notification_id ASC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![limit as i64], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, i64>(8)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut out = Vec::with_capacity(rows.len());
+            for (id_s, urg_s, ch, title, body, route, dedup_key, status, created_at_ms) in rows {
+                let urgency: NotificationUrgency = serde_json::from_str(&format!("\"{urg_s}\""))?;
+                out.push(NotificationRecord {
+                    notification_id: NotificationId::from_str(&id_s)
+                        .map_err(|e| StorageError::CorruptRow(format!("notification_id: {e}")))?,
+                    urgency,
+                    channel: ch,
+                    title,
+                    body,
+                    route,
+                    dedup_key,
+                    status,
+                    created_at_ms,
+                });
+            }
+            Ok(out)
+        })
+    }
+
     pub fn list_security_violations(&self) -> Result<Vec<SecurityViolationRecord>, StorageError> {
         self.with_reader(|conn| {
             let mut stmt = conn.prepare(
@@ -662,6 +1032,176 @@ impl Storage {
         })
     }
 
+    // =========================================================================
+    // WebAuthn Credentials & Push Subscriptions Persistence
+    // =========================================================================
+
+    pub fn insert_webauthn_credential(
+        &self,
+        cred: &WebAuthnCredentialRecord,
+    ) -> Result<(), StorageError> {
+        let conn = self.writer.lock().expect("writer mutex poisoned");
+        conn.execute(
+            "INSERT OR REPLACE INTO webauthn_credentials
+             (credential_id, device_label, rp_id, public_key_sec1_b64, sign_count, created_at_ms, last_used_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                cred.credential_id,
+                cred.device_label,
+                cred.rp_id,
+                cred.public_key_sec1_b64,
+                cred.sign_count as i64,
+                cred.created_at_ms,
+                cred.last_used_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_webauthn_credentials(&self) -> Result<Vec<WebAuthnCredentialRecord>, StorageError> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT credential_id, device_label, rp_id, public_key_sec1_b64, sign_count, created_at_ms, last_used_at_ms
+                 FROM webauthn_credentials ORDER BY created_at_ms DESC",
+            )?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(WebAuthnCredentialRecord {
+                        credential_id: row.get(0)?,
+                        device_label: row.get(1)?,
+                        rp_id: row.get(2)?,
+                        public_key_sec1_b64: row.get(3)?,
+                        sign_count: row.get::<_, i64>(4)?.max(0) as u32,
+                        created_at_ms: row.get(5)?,
+                        last_used_at_ms: row.get(6)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn get_webauthn_credential(
+        &self,
+        credential_id: &str,
+    ) -> Result<Option<WebAuthnCredentialRecord>, StorageError> {
+        self.with_reader(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT credential_id, device_label, rp_id, public_key_sec1_b64, sign_count, created_at_ms, last_used_at_ms
+                     FROM webauthn_credentials WHERE credential_id = ?1",
+                    params![credential_id],
+                    |row| {
+                        Ok(WebAuthnCredentialRecord {
+                            credential_id: row.get(0)?,
+                            device_label: row.get(1)?,
+                            rp_id: row.get(2)?,
+                            public_key_sec1_b64: row.get(3)?,
+                            sign_count: row.get::<_, i64>(4)?.max(0) as u32,
+                            created_at_ms: row.get(5)?,
+                            last_used_at_ms: row.get(6)?,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(row)
+        })
+    }
+
+    pub fn update_webauthn_sign_count(
+        &self,
+        credential_id: &str,
+        sign_count: u32,
+        now_ms: TimestampMs,
+    ) -> Result<(), StorageError> {
+        let conn = self.writer.lock().expect("writer mutex poisoned");
+        conn.execute(
+            "UPDATE webauthn_credentials SET sign_count = ?1, last_used_at_ms = ?2 WHERE credential_id = ?3",
+            params![sign_count as i64, now_ms, credential_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_webauthn_credential(&self, credential_id: &str) -> Result<bool, StorageError> {
+        let conn = self.writer.lock().expect("writer mutex poisoned");
+        let n = conn.execute(
+            "DELETE FROM webauthn_credentials WHERE credential_id = ?1",
+            params![credential_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn upsert_push_subscription(
+        &self,
+        sub: &PushSubscriptionRecord,
+    ) -> Result<(), StorageError> {
+        let conn = self.writer.lock().expect("writer mutex poisoned");
+        conn.execute(
+            "INSERT INTO push_subscriptions
+             (sub_id, device_label, endpoint, p256dh_b64, auth_b64, created_at_ms, last_success_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(endpoint) DO UPDATE SET
+               device_label = excluded.device_label,
+               p256dh_b64 = excluded.p256dh_b64,
+               auth_b64 = excluded.auth_b64",
+            params![
+                sub.sub_id,
+                sub.device_label,
+                sub.endpoint,
+                sub.p256dh_b64,
+                sub.auth_b64,
+                sub.created_at_ms,
+                sub.last_success_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_push_subscriptions(&self) -> Result<Vec<PushSubscriptionRecord>, StorageError> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT sub_id, device_label, endpoint, p256dh_b64, auth_b64, created_at_ms, last_success_ms
+                 FROM push_subscriptions ORDER BY created_at_ms DESC",
+            )?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(PushSubscriptionRecord {
+                        sub_id: row.get(0)?,
+                        device_label: row.get(1)?,
+                        endpoint: row.get(2)?,
+                        p256dh_b64: row.get(3)?,
+                        auth_b64: row.get(4)?,
+                        created_at_ms: row.get(5)?,
+                        last_success_ms: row.get(6)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn mark_push_subscription_success(
+        &self,
+        sub_id: &str,
+        now_ms: TimestampMs,
+    ) -> Result<(), StorageError> {
+        let conn = self.writer.lock().expect("writer mutex poisoned");
+        conn.execute(
+            "UPDATE push_subscriptions SET last_success_ms = ?1 WHERE sub_id = ?2",
+            params![now_ms, sub_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_push_subscription(&self, sub_id: &str) -> Result<bool, StorageError> {
+        let conn = self.writer.lock().expect("writer mutex poisoned");
+        let n = conn.execute(
+            "DELETE FROM push_subscriptions WHERE sub_id = ?1",
+            params![sub_id],
+        )?;
+        Ok(n > 0)
+    }
+
     pub fn checkpoint_wal(&self) -> Result<(), StorageError> {
         let conn = self.writer.lock().expect("writer mutex poisoned");
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
@@ -670,8 +1210,7 @@ impl Storage {
 
     pub fn verify_integrity(&self) -> Result<String, StorageError> {
         self.with_reader(|conn| {
-            let status: String =
-                conn.query_row("PRAGMA integrity_check;", [], |row| row.get(0))?;
+            let status: String = conn.query_row("PRAGMA integrity_check;", [], |row| row.get(0))?;
             Ok(status)
         })
     }
@@ -681,6 +1220,190 @@ impl Storage {
         let mode: String = conn.query_row("PRAGMA journal_mode;", [], |row| row.get(0))?;
         Ok(mode)
     }
+}
+
+fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+             version       INTEGER PRIMARY KEY,
+             applied_at_ms INTEGER NOT NULL
+         ) STRICT;",
+    )?;
+    let has_v1: bool = conn
+        .query_row(
+            "SELECT 1 FROM schema_migrations WHERE version = 1",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if !has_v1 {
+        conn.execute_batch(INITIAL_SCHEMA_SQL)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (1, 0)",
+            [],
+        )?;
+    }
+    let has_v2: bool = conn
+        .query_row(
+            "SELECT 1 FROM schema_migrations WHERE version = 2",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if !has_v2 {
+        conn.execute_batch(SPRINT2_SCHEMA_SQL)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (2, 0)",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+type OutboxRawRow = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    String,
+    String,
+    i64,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    String,
+    String,
+    i64,
+    Option<String>,
+    Option<i64>,
+    Option<i64>,
+    i64,
+    Option<String>,
+    Option<String>,
+    i64,
+    i64,
+    i64,
+);
+
+fn map_outbox_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxRawRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+        row.get(11)?,
+        row.get(12)?,
+        row.get(13)?,
+        row.get(14)?,
+        row.get(15)?,
+        row.get(16)?,
+        row.get(17)?,
+        row.get(18)?,
+        row.get(19)?,
+        row.get(20)?,
+        row.get(21)?,
+        row.get(22)?,
+        row.get(23)?,
+        row.get(24)?,
+        row.get(25)?,
+    ))
+}
+
+fn decode_outbox_row(r: OutboxRawRow) -> Result<OutboxIntentRecord, StorageError> {
+    let (
+        intent_s,
+        idem_hex,
+        tid_s,
+        turn_s,
+        call_s,
+        origin_s,
+        server,
+        tool_name,
+        revision,
+        payload_cas_s,
+        payload_json,
+        preview_cas_s,
+        preview_json,
+        high_risk,
+        appr_s,
+        outbox_s,
+        stepup_verified,
+        lease_owner,
+        lease_exp,
+        retry_after,
+        attempts,
+        remote_ref,
+        last_error,
+        expires_at_ms,
+        created_at_ms,
+        updated_at_ms,
+    ) = r;
+    let payload_cas_hash = CasHash::from_hex(&payload_cas_s)
+        .map_err(|e| StorageError::CorruptRow(format!("payload_cas_hash: {e}")))?;
+    let preview_card_cas_hash = CasHash::from_hex(&preview_cas_s)
+        .map_err(|e| StorageError::CorruptRow(format!("preview_card_cas_hash: {e}")))?;
+    Ok(OutboxIntentRecord {
+        intent_id: OutboxIntentId::from_str(&intent_s)
+            .map_err(|e| StorageError::CorruptRow(format!("intent_id: {e}")))?,
+        idempotency_key_hex: idem_hex,
+        thread_id: match tid_s {
+            Some(s) => Some(
+                ThreadId::from_str(&s)
+                    .map_err(|e| StorageError::CorruptRow(format!("thread_id: {e}")))?,
+            ),
+            None => None,
+        },
+        turn_id: match turn_s {
+            Some(s) => Some(
+                TurnId::from_str(&s)
+                    .map_err(|e| StorageError::CorruptRow(format!("turn_id: {e}")))?,
+            ),
+            None => None,
+        },
+        call_id: match call_s {
+            Some(s) => Some(
+                CallId::from_str(&s)
+                    .map_err(|e| StorageError::CorruptRow(format!("call_id: {e}")))?,
+            ),
+            None => None,
+        },
+        origin_event_id: EventId::from_str(&origin_s)
+            .map_err(|e| StorageError::CorruptRow(format!("origin_event_id: {e}")))?,
+        server,
+        tool_name,
+        revision: revision.max(1) as u32,
+        payload_blake3: payload_cas_hash,
+        payload_json,
+        payload_cas_hash,
+        preview_json,
+        preview_card_cas_hash,
+        high_risk: high_risk != 0,
+        approval_state: serde_json::from_str(&format!("\"{appr_s}\""))?,
+        outbox_state: serde_json::from_str(&format!("\"{outbox_s}\""))?,
+        stepup_verified: stepup_verified != 0,
+        lease_owner,
+        lease_expires_at_ms: lease_exp,
+        retry_after_ms: retry_after,
+        attempts: attempts.max(0) as u32,
+        remote_ref,
+        last_error,
+        expires_at_ms,
+        created_at_ms,
+        updated_at_ms,
+    })
 }
 
 fn configure_writer_connection(conn: &Connection) -> Result<(), StorageError> {
@@ -710,12 +1433,33 @@ fn configure_reader_connection(conn: &Connection) -> Result<(), StorageError> {
 
 fn parse_opt_hash(s: Option<String>) -> Result<Option<CasHash>, StorageError> {
     match s {
-        Some(hex_str) => Ok(Some(
-            CasHash::from_hex(&hex_str)
-                .map_err(|e| StorageError::CorruptRow(format!("cas hash '{hex_str}': {e}")))?,
-        )),
+        Some(hex_str) => Ok(Some(CasHash::from_hex(&hex_str).map_err(|e| {
+            StorageError::CorruptRow(format!("cas hash '{hex_str}': {e}"))
+        })?)),
         None => Ok(None),
     }
+}
+
+fn ensure_cas_meta_tx(
+    tx: &Transaction<'_>,
+    hash: &CasHash,
+    media_type: &str,
+    raw_bytes: usize,
+    now_ms: TimestampMs,
+) -> Result<(), StorageError> {
+    tx.execute(
+        "INSERT OR IGNORE INTO cas_blobs
+         (blake3_hex, media_type, raw_bytes, stored_bytes, encoding, created_at_ms, pinned)
+         VALUES (?1, ?2, ?3, ?4, 'raw', ?5, 0)",
+        params![
+            hash.to_hex(),
+            media_type,
+            raw_bytes as i64,
+            raw_bytes as i64,
+            now_ms,
+        ],
+    )?;
+    Ok(())
 }
 
 fn insert_event_tx(tx: &Transaction<'_>, ev: &EventEnvelope) -> Result<(), StorageError> {
@@ -765,9 +1509,9 @@ fn apply_projection_tx(tx: &Transaction<'_>, ev: &EventEnvelope) -> Result<(), S
             default_tier,
             harness_kind,
         } => {
-            let tid = ev
-                .thread_id
-                .ok_or_else(|| StorageError::CorruptRow("ThreadCreated missing thread_id".into()))?;
+            let tid = ev.thread_id.ok_or_else(|| {
+                StorageError::CorruptRow("ThreadCreated missing thread_id".into())
+            })?;
             tx.execute(
                 "INSERT INTO threads
                  (thread_id, title, default_tier, harness_kind, mounted_tools_json, mounted_skills_json,
@@ -857,19 +1601,37 @@ fn apply_projection_tx(tx: &Transaction<'_>, ev: &EventEnvelope) -> Result<(), S
                      title = CASE WHEN title = 'New conversation' AND length(?2) > 0 THEN ?2 ELSE title END,
                      updated_at_ms = ?3
                  WHERE thread_id = ?4",
-                params![turn_id.to_string(), snippet, ev.occurred_at_ms, tid.to_string()],
+                params![
+                    turn_id.to_string(),
+                    snippet,
+                    ev.occurred_at_ms,
+                    tid.to_string()
+                ],
             )?;
         }
 
         EventPayload::TurnStateChanged {
             turn_id,
+            from,
             to,
             reason,
-            ..
         } => {
+            let bump_rev = if *from == TurnState::Verifying && *to == TurnState::Running {
+                1i64
+            } else {
+                0i64
+            };
             tx.execute(
-                "UPDATE turns SET state = ?1, reason = ?2, updated_at_ms = ?3 WHERE turn_id = ?4",
-                params![to.as_str(), reason, ev.occurred_at_ms, turn_id.to_string()],
+                "UPDATE turns
+                 SET state = ?1, reason = ?2, revision_count = revision_count + ?3, updated_at_ms = ?4
+                 WHERE turn_id = ?5",
+                params![
+                    to.as_str(),
+                    reason,
+                    bump_rev,
+                    ev.occurred_at_ms,
+                    turn_id.to_string()
+                ],
             )?;
             if to.is_terminal() {
                 tx.execute(
@@ -984,7 +1746,6 @@ fn apply_projection_tx(tx: &Transaction<'_>, ev: &EventEnvelope) -> Result<(), S
             let tid = ev.thread_id.ok_or_else(|| {
                 StorageError::CorruptRow("ToolCallRequested missing thread_id".into())
             })?;
-            // Reserve tool call in turn spent_json
             if let Some((spent_json, budget_json)) = tx
                 .query_row(
                     "SELECT spent_json, budget_json FROM turns WHERE turn_id = ?1",
@@ -1076,6 +1837,459 @@ fn apply_projection_tx(tx: &Transaction<'_>, ev: &EventEnvelope) -> Result<(), S
             }
         }
 
+        // =====================================================================
+        // Sprint 2 Synchronous Transactional Projections
+        // =====================================================================
+        EventPayload::OutboxIntentStaged {
+            intent_id,
+            turn_id,
+            call_id,
+            idempotency_key,
+            server,
+            tool,
+            payload_json,
+            payload_cas_hash,
+            preview_json,
+            preview_card_cas_hash,
+            high_risk,
+            expires_at_ms,
+        } => {
+            ensure_cas_meta_tx(
+                tx,
+                payload_cas_hash,
+                "application/json",
+                payload_json.len(),
+                ev.occurred_at_ms,
+            )?;
+            ensure_cas_meta_tx(
+                tx,
+                preview_card_cas_hash,
+                "application/vnd.meridian.card+json",
+                preview_json.len(),
+                ev.occurred_at_ms,
+            )?;
+            tx.execute(
+                "INSERT INTO outbox_intents
+                 (intent_id, idempotency_key_hex, thread_id, turn_id, call_id, origin_event_id,
+                  server, tool_name, revision, payload_cas_hash, payload_json, preview_card_cas_hash,
+                  preview_json, high_risk, approval_state, outbox_state, stepup_verified,
+                  lease_owner, lease_expires_at_ms, retry_after_ms, attempts, remote_ref,
+                  last_error, expires_at_ms, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0,
+                         NULL, NULL, NULL, 0, NULL, NULL, ?16, ?17, ?17)",
+                params![
+                    intent_id.to_string(),
+                    hex::encode(idempotency_key),
+                    ev.thread_id.map(|t| t.to_string()),
+                    turn_id.map(|t| t.to_string()),
+                    call_id.map(|c| c.to_string()),
+                    ev.event_id.to_string(),
+                    server,
+                    tool,
+                    payload_cas_hash.to_hex(),
+                    payload_json,
+                    preview_card_cas_hash.to_hex(),
+                    preview_json,
+                    if *high_risk { 1i64 } else { 0i64 },
+                    ApprovalState::Drafted.as_str(),
+                    OutboxState::Staged.as_str(),
+                    *expires_at_ms,
+                    ev.occurred_at_ms,
+                ],
+            )?;
+        }
+
+        EventPayload::ApprovalTransition {
+            intent_id,
+            revision,
+            payload_json,
+            payload_cas_hash,
+            preview_json,
+            preview_card_cas_hash,
+            to,
+            stepup_verified,
+            ..
+        } => {
+            if let Some(ph) = payload_cas_hash {
+                ensure_cas_meta_tx(
+                    tx,
+                    ph,
+                    "application/json",
+                    payload_json.as_ref().map(|s| s.len()).unwrap_or(0),
+                    ev.occurred_at_ms,
+                )?;
+            }
+            if let Some(pvh) = preview_card_cas_hash {
+                ensure_cas_meta_tx(
+                    tx,
+                    pvh,
+                    "application/vnd.meridian.card+json",
+                    preview_json.as_ref().map(|s| s.len()).unwrap_or(0),
+                    ev.occurred_at_ms,
+                )?;
+            }
+            tx.execute(
+                "UPDATE outbox_intents
+                 SET approval_state = ?1,
+                     revision = ?2,
+                     payload_cas_hash = COALESCE(?3, payload_cas_hash),
+                     payload_json = COALESCE(?4, payload_json),
+                     preview_card_cas_hash = COALESCE(?5, preview_card_cas_hash),
+                     preview_json = COALESCE(?6, preview_json),
+                     stepup_verified = CASE WHEN ?7 != 0 THEN 1 ELSE stepup_verified END,
+                     updated_at_ms = ?8
+                 WHERE intent_id = ?9",
+                params![
+                    to.as_str(),
+                    *revision as i64,
+                    payload_cas_hash.map(|h| h.to_hex()),
+                    payload_json,
+                    preview_card_cas_hash.map(|h| h.to_hex()),
+                    preview_json,
+                    if *stepup_verified { 1i64 } else { 0i64 },
+                    ev.occurred_at_ms,
+                    intent_id.to_string(),
+                ],
+            )?;
+        }
+
+        EventPayload::OutboxTransition {
+            intent_id,
+            to,
+            lease_owner,
+            lease_expires_at_ms,
+            retry_after_ms,
+            remote_ref,
+            error,
+            ..
+        } => {
+            let inc_attempts = if *to == OutboxState::LeaseAcquired {
+                1i64
+            } else {
+                0i64
+            };
+            tx.execute(
+                "UPDATE outbox_intents
+                 SET outbox_state = ?1,
+                     lease_owner = ?2,
+                     lease_expires_at_ms = ?3,
+                     retry_after_ms = ?4,
+                     attempts = attempts + ?5,
+                     remote_ref = COALESCE(?6, remote_ref),
+                     last_error = COALESCE(?7, last_error),
+                     updated_at_ms = ?8
+                 WHERE intent_id = ?9",
+                params![
+                    to.as_str(),
+                    lease_owner,
+                    lease_expires_at_ms,
+                    retry_after_ms,
+                    inc_attempts,
+                    remote_ref,
+                    error,
+                    ev.occurred_at_ms,
+                    intent_id.to_string(),
+                ],
+            )?;
+        }
+
+        EventPayload::CapabilityLeaseGranted {
+            lease_id,
+            server,
+            tool_pattern,
+            scope_json,
+            max_uses,
+            expires_at_ms,
+        } => {
+            tx.execute(
+                "INSERT INTO capability_leases
+                 (lease_id, server, tool_pattern, scope_json, max_uses, used_count, expires_at_ms, revoked, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, 0, ?7)",
+                params![
+                    lease_id.to_string(),
+                    server,
+                    tool_pattern,
+                    scope_json,
+                    *max_uses as i64,
+                    *expires_at_ms,
+                    ev.occurred_at_ms,
+                ],
+            )?;
+        }
+
+        EventPayload::CapabilityLeaseUsed { lease_id, .. } => {
+            tx.execute(
+                "UPDATE capability_leases SET used_count = used_count + 1 WHERE lease_id = ?1",
+                params![lease_id.to_string()],
+            )?;
+        }
+
+        EventPayload::CapabilityLeaseRevoked { lease_id } => match lease_id {
+            Some(lid) => {
+                tx.execute(
+                    "UPDATE capability_leases SET revoked = 1 WHERE lease_id = ?1",
+                    params![lid.to_string()],
+                )?;
+            }
+            None => {
+                tx.execute("UPDATE capability_leases SET revoked = 1", [])?;
+            }
+        },
+
+        EventPayload::WorkGraphNodeAdded {
+            turn_id,
+            node_id,
+            parent_node_id,
+            depth,
+            priority,
+            group_id,
+            node_kind,
+            speculative,
+            require_verification,
+            budget_lease,
+        } => {
+            let kind_json = serde_json::to_string(node_kind)?;
+            let lease_json = serde_json::to_string(budget_lease)?;
+            let spent_json = serde_json::to_string(&BudgetUsage::default())?;
+            tx.execute(
+                "INSERT INTO task_nodes
+                 (node_id, turn_id, parent_node_id, depth, priority, group_id, kind_json, state,
+                  speculative, promoted, require_verification, revision_count, budget_lease_json,
+                  budget_spent_json, worker_epoch, worker_pgid, output_cas_hash, output_preview,
+                  error_text, steering_json, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, 0, ?11, ?12, NULL, NULL,
+                         NULL, NULL, NULL, '[]', ?13)",
+                params![
+                    node_id.to_string(),
+                    turn_id.to_string(),
+                    parent_node_id.map(|p| p.to_string()),
+                    *depth as i64,
+                    *priority as i64,
+                    group_id,
+                    kind_json,
+                    WorkerState::Pending.as_str(),
+                    if *speculative { 1i64 } else { 0i64 },
+                    if *require_verification { 1i64 } else { 0i64 },
+                    lease_json,
+                    spent_json,
+                    ev.occurred_at_ms,
+                ],
+            )?;
+        }
+
+        EventPayload::WorkGraphEdgeAdded {
+            from,
+            to,
+            condition,
+            ..
+        } => {
+            let cond_json = serde_json::to_string(condition)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO task_edges (from_node_id, to_node_id, condition_json, satisfied)
+                 VALUES (?1, ?2, ?3, 0)",
+                params![from.to_string(), to.to_string(), cond_json],
+            )?;
+        }
+
+        EventPayload::WorkGraphEdgeSatisfied { from, to, .. } => {
+            tx.execute(
+                "UPDATE task_edges SET satisfied = 1 WHERE from_node_id = ?1 AND to_node_id = ?2",
+                params![from.to_string(), to.to_string()],
+            )?;
+        }
+
+        EventPayload::WorkGraphNodeTransition {
+            turn_id,
+            node_id,
+            from,
+            to,
+            worker_epoch,
+            worker_pgid,
+            output_cas_hash,
+            output_preview,
+            budget_spent,
+            error,
+        } => {
+            if let Some(och) = output_cas_hash {
+                ensure_cas_meta_tx(
+                    tx,
+                    och,
+                    "text/plain",
+                    output_preview.as_ref().map(|s| s.len()).unwrap_or(0),
+                    ev.occurred_at_ms,
+                )?;
+            }
+            let bump_rev = if *from == WorkerState::Verifying && *to == WorkerState::Running {
+                1i64
+            } else {
+                0i64
+            };
+            let spent_json_opt = match budget_spent {
+                Some(sp) => Some(serde_json::to_string(sp)?),
+                None => None,
+            };
+
+            // Read node's lease + current spent BEFORE updating so we can mirror carve/settle on turn
+            let node_budget_row: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT budget_lease_json, budget_spent_json FROM task_nodes WHERE node_id = ?1",
+                    params![node_id.to_string()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+
+            tx.execute(
+                "UPDATE task_nodes
+                 SET state = ?1,
+                     revision_count = revision_count + ?2,
+                     worker_epoch = COALESCE(?3, worker_epoch),
+                     worker_pgid = COALESCE(?4, worker_pgid),
+                     output_cas_hash = COALESCE(?5, output_cas_hash),
+                     output_preview = COALESCE(?6, output_preview),
+                     budget_spent_json = COALESCE(?7, budget_spent_json),
+                     error_text = COALESCE(?8, error_text),
+                     updated_at_ms = ?9
+                 WHERE node_id = ?10",
+                params![
+                    to.as_str(),
+                    bump_rev,
+                    worker_epoch,
+                    worker_pgid,
+                    output_cas_hash.map(|h| h.to_hex()),
+                    output_preview,
+                    spent_json_opt,
+                    error,
+                    ev.occurred_at_ms,
+                    node_id.to_string(),
+                ],
+            )?;
+
+            // Mirror budget lease carve (Provisioning) & settle/refund (Reaped after execution)
+            if let Some((lease_json, prev_spent_json)) = node_budget_row {
+                let lease: BudgetEnvelope = serde_json::from_str(&lease_json)?;
+                if *to == WorkerState::Provisioning {
+                    if let Some((t_spent_json, t_budget_json)) = tx
+                        .query_row(
+                            "SELECT spent_json, budget_json FROM turns WHERE turn_id = ?1",
+                            params![turn_id.to_string()],
+                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                        )
+                        .optional()?
+                    {
+                        let mut usage: BudgetUsage = serde_json::from_str(&t_spent_json)?;
+                        let budget: BudgetEnvelope = serde_json::from_str(&t_budget_json)?;
+                        let _ = usage.carve_lease(&budget, &lease);
+                        tx.execute(
+                            "UPDATE turns SET spent_json = ?1, updated_at_ms = ?2 WHERE turn_id = ?3",
+                            params![
+                                serde_json::to_string(&usage)?,
+                                ev.occurred_at_ms,
+                                turn_id.to_string()
+                            ],
+                        )?;
+                    }
+                } else if *to == WorkerState::Reaped && *from != WorkerState::Skipped {
+                    // Only settle if the node actually entered Provisioning before reaping!
+                    let was_provisioned: bool = tx
+                        .query_row(
+                            "SELECT EXISTS(
+                                SELECT 1 FROM events
+                                WHERE kind = 'work_graph_node_transition'
+                                  AND payload_json LIKE ?1
+                                  AND payload_json LIKE '%\"to\":\"provisioning\"%'
+                            )",
+                            params![format!("%\"{}\"%", node_id)],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .unwrap_or(0)
+                        != 0;
+                    if was_provisioned {
+                        if let Some(t_spent_json) = tx
+                            .query_row(
+                                "SELECT spent_json FROM turns WHERE turn_id = ?1",
+                                params![turn_id.to_string()],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .optional()?
+                        {
+                            let mut usage: BudgetUsage = serde_json::from_str(&t_spent_json)?;
+                            let actual: BudgetUsage = budget_spent.unwrap_or_else(|| {
+                                serde_json::from_str(&prev_spent_json).unwrap_or_default()
+                            });
+                            usage.settle_lease(&lease, &actual);
+                            tx.execute(
+                                "UPDATE turns SET spent_json = ?1, updated_at_ms = ?2 WHERE turn_id = ?3",
+                                params![
+                                    serde_json::to_string(&usage)?,
+                                    ev.occurred_at_ms,
+                                    turn_id.to_string()
+                                ],
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+
+        EventPayload::WorkGraphNodePromoted { node_id, .. } => {
+            tx.execute(
+                "UPDATE task_nodes SET promoted = 1, updated_at_ms = ?1 WHERE node_id = ?2",
+                params![ev.occurred_at_ms, node_id.to_string()],
+            )?;
+        }
+
+        EventPayload::WorkGraphNodeSteered {
+            node_id, directive, ..
+        } => {
+            if let Some(cur_json) = tx
+                .query_row(
+                    "SELECT steering_json FROM task_nodes WHERE node_id = ?1",
+                    params![node_id.to_string()],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                let mut list: Vec<String> = serde_json::from_str(&cur_json).unwrap_or_default();
+                list.push(directive.clone());
+                tx.execute(
+                    "UPDATE task_nodes SET steering_json = ?1, updated_at_ms = ?2 WHERE node_id = ?3",
+                    params![
+                        serde_json::to_string(&list)?,
+                        ev.occurred_at_ms,
+                        node_id.to_string()
+                    ],
+                )?;
+            }
+        }
+
+        EventPayload::NotificationDispatched {
+            notification_id,
+            urgency,
+            channel,
+            title,
+            body,
+            route,
+            dedup_key,
+            status,
+        } => {
+            tx.execute(
+                "INSERT INTO notifications_log
+                 (notification_id, urgency, channel, title, body, route, dedup_key, status, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    notification_id.to_string(),
+                    urgency.as_str(),
+                    channel,
+                    title,
+                    body,
+                    route,
+                    dedup_key,
+                    status,
+                    ev.occurred_at_ms,
+                ],
+            )?;
+        }
+
         EventPayload::SecurityPolicyViolation {
             attempted_server,
             attempted_tool,
@@ -1098,11 +2312,7 @@ fn apply_projection_tx(tx: &Transaction<'_>, ev: &EventEnvelope) -> Result<(), S
             )?;
         }
 
-        EventPayload::SteeringInjected { .. }
-        | EventPayload::WorkGraphNodeTransition { .. }
-        | EventPayload::OutboxIntentStaged { .. }
-        | EventPayload::ApprovalTransition { .. }
-        | EventPayload::OutboxTransition { .. } => {}
+        EventPayload::SteeringInjected { .. } | EventPayload::CriticVerdictRecorded { .. } => {}
     }
 
     Ok(())
@@ -1111,8 +2321,8 @@ fn apply_projection_tx(tx: &Transaction<'_>, ev: &EventEnvelope) -> Result<(), S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use meridian_kernel::{Effect, KernelInput};
-    use meridian_types::CapabilityClass;
+    use meridian_kernel::{Effect, KernelInput, WorkGraphEdgeSpec, WorkGraphNodeSpec};
+    use meridian_types::{CapabilityClass, CapabilityMask, ModelFamily};
     use tempfile::tempdir;
 
     #[test]
@@ -1140,7 +2350,7 @@ mod tests {
             &mut state,
             KernelInput::SubmitUserMessage {
                 thread_id,
-                text: "List pods in prod".into(),
+                text: "List pods in prod and draft slack update".into(),
                 attachment_hashes: vec![],
                 budget: BudgetEnvelope::default(),
                 device_id: "iphone".into(),
@@ -1152,7 +2362,7 @@ mod tests {
         storage.commit_events(&o2.events).unwrap();
         let turn_id = state.threads[&thread_id].active_turn_id.unwrap();
 
-        // Trigger a read-only tool call and an admitter denial
+        // Trigger a read-only tool call, an admitter denial, a W2 draft approval, and a DAG node!
         let o3 = Kernel::step(
             &mut state,
             KernelInput::RequestToolCall {
@@ -1205,36 +2415,107 @@ mod tests {
         .unwrap();
         storage.commit_events(&o5.events).unwrap();
 
-        let resp_meta = storage
-            .put_cas_blob("text/markdown", b"Found pod `api-1` healthy.", 11_400)
-            .unwrap();
-        let o6 = Kernel::step(
+        // Stage W2 Slack draft, edit, approve, lease, confirm
+        let o_w2 = Kernel::step(
             &mut state,
-            KernelInput::LlmStepFinished {
+            KernelInput::RequestToolCall {
                 thread_id,
                 turn_id,
-                harness: HarnessKind::AgyStreamJson,
-                model: "agy".into(),
-                response_text: "Found pod `api-1` healthy.".into(),
-                response_cas_hash: resp_meta.hash,
-                input_tokens: 500,
-                cached_input_tokens: 450,
-                output_tokens: 15,
-                cost_microdollars: 42,
-                needs_continuation: false,
+                server: "slack".into(),
+                tool: "conversations_add_message".into(),
+                cap: CapabilityClass::W2WriteExternal,
+                args_json: r##"{"channel":"#team-infra","text":"all green"}"##.into(),
             },
-            11_400,
+            11_350,
         )
         .unwrap();
-        storage.commit_events(&o6.events).unwrap();
+        storage.commit_events(&o_w2.events).unwrap();
+        let intent = state.outbox_intents.values().next().unwrap().clone();
+
+        let o_ap = Kernel::step(
+            &mut state,
+            KernelInput::ApproveIntent {
+                intent_id: intent.intent_id,
+                expected_payload_blake3: intent.payload_blake3,
+                expected_revision: 1,
+                stepup_verified: false,
+                note: None,
+            },
+            11_360,
+        )
+        .unwrap();
+        storage.commit_events(&o_ap.events).unwrap();
+
+        // Add a small 2-node DAG
+        let o_dag = Kernel::step(
+            &mut state,
+            KernelInput::CreateWorkGraph {
+                thread_id,
+                turn_id,
+                nodes: vec![
+                    WorkGraphNodeSpec {
+                        key: "n1".into(),
+                        parent_key: None,
+                        priority: 120,
+                        group_id: None,
+                        node_kind: NodeKind::Subagent {
+                            harness: HarnessKind::AgyAcp,
+                            objective: "inspect".into(),
+                            caps: CapabilityMask::READ_ONLY,
+                            model_family: Some(ModelFamily::Gemini),
+                        },
+                        speculative: true,
+                        require_verification: false,
+                        budget_lease: BudgetEnvelope {
+                            max_input_tokens: 5_000,
+                            max_output_tokens: 1_000,
+                            max_cost_microdollars: 10_000,
+                            max_wall_clock_ms: 15_000,
+                            max_tool_calls: 2,
+                            max_recursion_depth: 2,
+                            max_concurrent_workers: 1,
+                        },
+                    },
+                    WorkGraphNodeSpec {
+                        key: "n2".into(),
+                        parent_key: None,
+                        priority: 100,
+                        group_id: None,
+                        node_kind: NodeKind::LlmStep {
+                            tier: ModelTier::T1Balanced,
+                            prompt: "summarize".into(),
+                            model_family: Some(ModelFamily::Claude),
+                        },
+                        speculative: false,
+                        require_verification: false,
+                        budget_lease: BudgetEnvelope {
+                            max_input_tokens: 5_000,
+                            max_output_tokens: 1_000,
+                            max_cost_microdollars: 10_000,
+                            max_wall_clock_ms: 15_000,
+                            max_tool_calls: 2,
+                            max_recursion_depth: 2,
+                            max_concurrent_workers: 1,
+                        },
+                    },
+                ],
+                edges: vec![WorkGraphEdgeSpec {
+                    from_key: "n1".into(),
+                    to_key: "n2".into(),
+                    condition: EdgeCondition::OnSuccess,
+                }],
+            },
+            11_380,
+        )
+        .unwrap();
+        storage.commit_events(&o_dag.events).unwrap();
 
         let hash_before = storage.compute_projection_hash().unwrap();
         let replayed_count = storage.rebuild_projections().unwrap();
-        assert!(replayed_count >= 9);
+        assert!(replayed_count >= 15);
         let hash_after = storage.compute_projection_hash().unwrap();
         assert_eq!(hash_before, hash_after);
 
-        // Hydrate fresh KernelState from DB and assert identical canonical state hash
         let mut hydrated = KernelState::with_defaults(999);
         storage.hydrate_kernel(&mut hydrated).unwrap();
         assert_eq!(state.canonical_hash(), hydrated.canonical_hash());
@@ -1274,10 +2555,8 @@ mod tests {
             )
             .unwrap();
             storage.commit_events(&o2.events).unwrap();
-            // Drop storage abruptly without checkpoint_wal (simulating crash mid-turn)
         }
 
-        // Reboot fresh instance
         let recovered_storage = Storage::open(dir.path()).unwrap();
         let mut recovered_state = KernelState::with_defaults(88);
         let count = recovered_storage
@@ -1287,13 +2566,9 @@ mod tests {
         assert_eq!(recovered_state.messages[&thread_id].len(), 1);
         assert!(recovered_state.threads[&thread_id].active_turn_id.is_some());
 
-        // Run CrashRecover -> active turn transitions cleanly to Interrupted, user message intact
         let rec = Kernel::step(&mut recovered_state, KernelInput::CrashRecover, 5_000).unwrap();
         recovered_storage.commit_events(&rec.events).unwrap();
         assert!(recovered_state.threads[&thread_id].active_turn_id.is_none());
-        assert_eq!(
-            recovered_storage.list_messages(thread_id).unwrap().len(),
-            1
-        );
+        assert_eq!(recovered_storage.list_messages(thread_id).unwrap().len(), 1);
     }
 }

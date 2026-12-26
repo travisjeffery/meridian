@@ -1,6 +1,6 @@
-# Meridian Reference Configuration (Sprint 1)
+# Meridian Reference Configuration (Sprint 2)
 # Copy to ~/.config/meridian/meridian.toml to customize.
-# No LLM API keys are required in Sprint 1 (routes primary chat via agy / pi).
+# No LLM API keys are required (routes chat & isolated workers via agy / pi).
 
 data_dir = "~/.local/share/meridian"
 
@@ -12,9 +12,12 @@ listen_addr = "127.0.0.1:8787"
 # Set to your Tailscale login email when proxying through `tailscale serve`
 # allowed_tailscale_login = "user@example.com"
 require_csrf = true
+require_session_cookie = false
+require_webauthn_stepup = true
+webauthn_rp_id = "localhost"
 
 [harness]
-# Sprint 1 primary backend: agy_stream_json (also supports pi_json, pi_rpc, agy_acp)
+# Primary backend: agy_stream_json (also supports agy_acp, pi_json, pi_rpc)
 primary = "agy_stream_json"
 fallback = "pi_json"
 default_tier = "t1_balanced"
@@ -28,7 +31,9 @@ turn_timeout_secs = 120
 base_url = "http://127.0.0.1:9444"
 # Bearer token file verified 0600, never logged or passed to subprocesses
 token_path = "~/.local/state/mcp-mux/token"
-read_only_mode = true
+# Sprint 2 default: false = Draft-Before-Send for all W2 external writes.
+# Set true for emergency read-only lockdown.
+read_only_mode = false
 enforce_token_permissions = true
 # Hard security invariant: "admitter" is permanently excluded across 3 layers.
 # Adding "admitter" here will cause meridiand to refuse to boot.
@@ -48,3 +53,16 @@ allowed_servers = [
   "victoriametrics",
   "victoriatraces",
 ]
+
+[notifications]
+quiet_hours_enabled = true
+quiet_start_hour = 22
+quiet_start_minute = 30
+quiet_end_hour = 7
+quiet_end_minute = 30
+timezone_offset_minutes = -300
+desktop_idle_threshold_secs = 60
+escalation_delay_secs = 90
+max_pushes_per_source_per_hour = 3
+vapid_subject = "mailto:meridian@localhost"
+enable_dbus = true

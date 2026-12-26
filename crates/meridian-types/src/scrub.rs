@@ -16,7 +16,10 @@ fn builtin_patterns() -> &'static BuiltinPatterns {
             ("anthropic_key", r"\bsk-ant-[A-Za-z0-9_\-]{12,}\b"),
             ("openai_key", r"\bsk-(?:proj-)?[A-Za-z0-9_\-]{20,}\b"),
             ("slack_token", r"\bxox[bpas]-[A-Za-z0-9\-]{10,}\b"),
-            ("github_token", r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),
+            (
+                "github_token",
+                r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b",
+            ),
             ("aws_access_key", r"\bAKIA[0-9A-Z]{16}\b"),
             ("bearer_token", r"(?i)\bBearer\s+[A-Za-z0-9_\-\.=+/]{16,}"),
         ];

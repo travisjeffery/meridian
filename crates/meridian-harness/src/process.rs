@@ -1,14 +1,49 @@
 use std::time::Duration;
-use tokio::process::Child;
+use tokio::process::{Child, Command};
 
-/// Env variables stripped from every chat subprocess so workers can never access raw mcp-mux
-/// tokens or unrelated API credentials directly.
+/// Explicit allowlist of non-secret environment variables forwarded to isolated `agy`/`pi` workers.
+/// Everything else (including `MCP_MUX_TOKEN`, `MERIDIAN_MCP_TOKEN`, `AWS_*`, LLM API keys, VAPID keys)
+/// is cleared via `env_clear()` so subagents can NEVER access raw credentials or `mcp-mux` tokens
+/// (docs/DESIGN.md §8.4, §9.2 Layer 3).
+pub const ALLOWED_SUBPROCESS_ENV_VARS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "TERM",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
+
+/// Retained for explicit documentation & assertions of forbidden env vars.
 pub const STRIPPED_ENV_VARS: &[&str] = &[
     "MCP_MUX_TOKEN",
     "MERIDIAN_MCP_TOKEN",
+    "MERIDIAN_MCP_TOKEN_PATH",
+    "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
     "AWS_SESSION_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "VAPID_PRIVATE_KEY",
 ];
+
+/// Clears the child process environment completely and forwards ONLY safe non-secret allowlisted vars.
+pub fn apply_isolated_env(cmd: &mut Command) {
+    cmd.env_clear();
+    for key in ALLOWED_SUBPROCESS_ENV_VARS {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd.env("MERIDIAN_ISOLATED_WORKER", "1");
+}
 
 /// Terminates a child process group cleanly: SIGINT -> wait up to 2000ms -> SIGKILL on `-pgid`,
 /// then awaits the child so zero orphan or zombie processes ever remain.
@@ -20,17 +55,30 @@ pub async fn kill_process_group_and_reap(child: &mut Child) {
         unsafe {
             libc::kill(pgid, libc::SIGINT);
         }
-        if tokio::time::timeout(Duration::from_millis(2000), child.wait())
-            .await
-            .is_ok()
-        {
-            return;
-        }
+        let waited = tokio::time::timeout(Duration::from_millis(2000), child.wait()).await;
+        // Always SIGKILL the entire process group afterwards so grandchildren that ignore SIGINT
+        // (e.g. POSIX background jobs) can never survive as orphans.
         unsafe {
             libc::kill(pgid, libc::SIGKILL);
+        }
+        if waited.is_ok() {
+            return;
         }
     }
 
     let _ = child.kill().await;
     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+}
+
+/// Best-effort reaping of a lingering process group recorded in SQLite prior to a daemon crash.
+pub fn kill_recorded_pgid(pgid: i64) {
+    #[cfg(unix)]
+    if pgid > 1 {
+        let target = -(pgid as libc::pid_t);
+        unsafe {
+            libc::kill(target, libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pgid;
 }

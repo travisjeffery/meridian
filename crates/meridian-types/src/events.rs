@@ -1,9 +1,11 @@
-use crate::budget::BudgetEnvelope;
+use crate::budget::{BudgetEnvelope, BudgetUsage};
+use crate::dag::{CriticVerdict, EdgeCondition, ModelFamily, NodeKind};
 use crate::fsm::{ApprovalState, OutboxState, ToolState, TurnState, WorkerState};
 use crate::ids::{
-    CallId, CasHash, EventId, MessageId, NodeId, OutboxIntentId, ThreadId, TimestampMs, TraceId,
-    TurnId,
+    CallId, CasHash, EventId, LeaseId, MessageId, NodeId, NotificationId, OutboxIntentId, ThreadId,
+    TimestampMs, TraceId, TurnId,
 };
+use crate::notify::NotificationUrgency;
 use crate::{CapabilityClass, HarnessKind, ModelTier};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
@@ -24,11 +26,22 @@ pub struct EventEnvelope {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventActor {
-    User { device_id: String },
-    Orchestrator { turn_id: TurnId },
-    Worker { node_id: NodeId, harness: HarnessKind },
-    Verifier { node_id: NodeId },
-    Proactive { source_id: String },
+    User {
+        device_id: String,
+    },
+    Orchestrator {
+        turn_id: TurnId,
+    },
+    Worker {
+        node_id: NodeId,
+        harness: HarnessKind,
+    },
+    Verifier {
+        node_id: NodeId,
+    },
+    Proactive {
+        source_id: String,
+    },
     System,
 }
 
@@ -130,18 +143,74 @@ pub enum EventPayload {
         output_cas_hash: Option<CasHash>,
         error: Option<String>,
     },
+    // =========================================================================
+    // Sprint 2: Dynamic Task DAG, Isolated Workers & Cross-Family Critic
+    // =========================================================================
+    WorkGraphNodeAdded {
+        turn_id: TurnId,
+        node_id: NodeId,
+        parent_node_id: Option<NodeId>,
+        depth: u8,
+        priority: u8,
+        group_id: Option<String>,
+        node_kind: NodeKind,
+        speculative: bool,
+        require_verification: bool,
+        budget_lease: BudgetEnvelope,
+    },
+    WorkGraphEdgeAdded {
+        turn_id: TurnId,
+        from: NodeId,
+        to: NodeId,
+        condition: EdgeCondition,
+    },
+    WorkGraphEdgeSatisfied {
+        turn_id: TurnId,
+        from: NodeId,
+        to: NodeId,
+    },
     WorkGraphNodeTransition {
+        turn_id: TurnId,
         node_id: NodeId,
         from: WorkerState,
         to: WorkerState,
+        worker_epoch: Option<String>,
+        worker_pgid: Option<i64>,
         output_cas_hash: Option<CasHash>,
+        output_preview: Option<String>,
+        budget_spent: Option<BudgetUsage>,
+        error: Option<String>,
     },
+    WorkGraphNodePromoted {
+        turn_id: TurnId,
+        node_id: NodeId,
+    },
+    WorkGraphNodeSteered {
+        turn_id: TurnId,
+        node_id: NodeId,
+        directive: String,
+    },
+    CriticVerdictRecorded {
+        turn_id: TurnId,
+        node_id: Option<NodeId>,
+        generator_family: ModelFamily,
+        critic_family: ModelFamily,
+        revision_round: u8,
+        verdict: CriticVerdict,
+    },
+    // =========================================================================
+    // Sprint 2: Approvals, Outbox FSM & Standing Capability Leases
+    // =========================================================================
     OutboxIntentStaged {
         intent_id: OutboxIntentId,
+        turn_id: Option<TurnId>,
+        call_id: Option<CallId>,
         idempotency_key: [u8; 32],
         server: String,
         tool: String,
+        payload_json: String,
         payload_cas_hash: CasHash,
+        preview_json: String,
         preview_card_cas_hash: CasHash,
         high_risk: bool,
         expires_at_ms: TimestampMs,
@@ -150,6 +219,10 @@ pub enum EventPayload {
         intent_id: OutboxIntentId,
         revision: u32,
         payload_blake3: CasHash,
+        payload_json: Option<String>,
+        payload_cas_hash: Option<CasHash>,
+        preview_json: Option<String>,
+        preview_card_cas_hash: Option<CasHash>,
         from: ApprovalState,
         to: ApprovalState,
         stepup_verified: bool,
@@ -161,8 +234,35 @@ pub enum EventPayload {
         to: OutboxState,
         lease_owner: Option<String>,
         lease_expires_at_ms: Option<TimestampMs>,
+        retry_after_ms: Option<TimestampMs>,
         remote_ref: Option<String>,
         error: Option<String>,
+    },
+    CapabilityLeaseGranted {
+        lease_id: LeaseId,
+        server: String,
+        tool_pattern: String,
+        scope_json: String,
+        max_uses: u32,
+        expires_at_ms: TimestampMs,
+    },
+    CapabilityLeaseUsed {
+        lease_id: LeaseId,
+        intent_id: OutboxIntentId,
+    },
+    CapabilityLeaseRevoked {
+        /// None = Panic Freeze All Leases
+        lease_id: Option<LeaseId>,
+    },
+    NotificationDispatched {
+        notification_id: NotificationId,
+        urgency: NotificationUrgency,
+        channel: String,
+        title: String,
+        body: String,
+        route: Option<String>,
+        dedup_key: String,
+        status: String,
     },
     SecurityPolicyViolation {
         attempted_server: String,
@@ -186,10 +286,20 @@ impl EventPayload {
             Self::LlmStepCompleted { .. } => "llm_step_completed",
             Self::ToolCallRequested { .. } => "tool_call_requested",
             Self::ToolCallTransition { .. } => "tool_call_transition",
+            Self::WorkGraphNodeAdded { .. } => "work_graph_node_added",
+            Self::WorkGraphEdgeAdded { .. } => "work_graph_edge_added",
+            Self::WorkGraphEdgeSatisfied { .. } => "work_graph_edge_satisfied",
             Self::WorkGraphNodeTransition { .. } => "work_graph_node_transition",
+            Self::WorkGraphNodePromoted { .. } => "work_graph_node_promoted",
+            Self::WorkGraphNodeSteered { .. } => "work_graph_node_steered",
+            Self::CriticVerdictRecorded { .. } => "critic_verdict_recorded",
             Self::OutboxIntentStaged { .. } => "outbox_intent_staged",
             Self::ApprovalTransition { .. } => "approval_transition",
             Self::OutboxTransition { .. } => "outbox_transition",
+            Self::CapabilityLeaseGranted { .. } => "capability_lease_granted",
+            Self::CapabilityLeaseUsed { .. } => "capability_lease_used",
+            Self::CapabilityLeaseRevoked { .. } => "capability_lease_revoked",
+            Self::NotificationDispatched { .. } => "notification_dispatched",
             Self::SecurityPolicyViolation { .. } => "security_policy_violation",
         }
     }

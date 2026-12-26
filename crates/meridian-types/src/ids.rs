@@ -7,7 +7,9 @@ pub type TimestampMs = i64;
 
 macro_rules! define_ulid_id {
     ($name:ident) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[derive(
+            Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+        )]
         #[serde(transparent)]
         pub struct $name(pub Ulid);
 
@@ -49,6 +51,8 @@ define_ulid_id!(CallId);
 define_ulid_id!(MessageId);
 define_ulid_id!(OutboxIntentId);
 define_ulid_id!(TraceId);
+define_ulid_id!(LeaseId);
+define_ulid_id!(NotificationId);
 
 /// Content-addressed BLAKE3-256 digest.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -254,22 +254,60 @@ body {
   border-bottom: none;
 }
 
-/* Composer bar & safe-area handoff when iOS keyboard opens */
+/* Bottom dock (composer + mobile bottom tab bar) & safe-area handoff when iOS keyboard opens */
+.bottom-dock {
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  z-index: 20;
+}
+
 .composer-bar {
   width: 100%;
   min-width: 0;
   padding-top: 8px;
   padding-left: max(12px, env(safe-area-inset-left));
   padding-right: max(12px, env(safe-area-inset-right));
-  padding-bottom: max(10px, env(safe-area-inset-bottom));
+  padding-bottom: 8px;
   background: rgba(11, 14, 19, 0.96);
   border-top: 1px solid var(--border-subtle);
   backdrop-filter: blur(12px);
-  z-index: 20;
+}
+
+@media (min-width: 768px) {
+  .composer-bar {
+    padding-bottom: max(10px, env(safe-area-inset-bottom));
+  }
 }
 
 :root[data-kb-open="1"] .composer-bar {
   padding-bottom: 8px;
+}
+
+.bottom-tabs {
+  width: 100%;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  padding-top: 6px;
+  padding-left: max(10px, env(safe-area-inset-left));
+  padding-right: max(10px, env(safe-area-inset-right));
+  padding-bottom: max(8px, env(safe-area-inset-bottom));
+  background: rgba(11, 14, 19, 0.98);
+  border-top: 1px solid var(--border-subtle);
+  backdrop-filter: blur(12px);
+}
+
+@media (min-width: 768px) {
+  .bottom-tabs {
+    display: none;
+  }
+}
+
+:root[data-kb-open="1"] .bottom-tabs {
+  display: none !important;
 }
 
 /* CRITICAL: >= 16px prevents iOS Safari automatic zoom on input focus */

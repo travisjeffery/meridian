@@ -1,10 +1,21 @@
-use meridian_harness::{HarnessEvent, HarnessRouter, StepRequest};
-use meridian_kernel::{Effect, Kernel, KernelError, KernelInput, KernelState, StepOutcome};
-use meridian_mcp::{McpMuxClient, McpPolicyError, classify_tool_capability};
+use meridian_harness::{HarnessEvent, HarnessRouter, LlmPriority, StepRequest};
+use meridian_kernel::{
+    CriticVerdictRecord, DEFAULT_OUTBOX_LEASE_TTL_MS, Effect, Kernel, KernelError, KernelInput,
+    KernelState, MAX_OUTBOX_ATTEMPTS, OutboxIntentRecord, StepOutcome, TaskEdgeRecord,
+    TaskNodeRecord, WorkGraphEdgeSpec, WorkGraphNodeSpec,
+};
+use meridian_mcp::{
+    ApprovedOutboxDispatch, McpMuxClient, McpPolicyError, ReconcileProbeRequest,
+    classify_tool_capability,
+};
+use meridian_notify::{NotificationRequest, NotificationRouter, PushSubscriptionTarget};
 use meridian_storage::Storage;
 use meridian_types::{
-    BudgetEnvelope, CallId, CasHash, EventEnvelope, EventPayload, HarnessKind, MeridianConfig,
-    ModelTier, SecretScrubber, SecurityLayer, ThreadId, TimestampMs, TurnId, TurnState,
+    ApprovalState, BudgetEnvelope, BudgetUsage, CallId, CapabilityMask, CasHash, CriticVerdict,
+    DeadLetterResolution, EventEnvelope, EventPayload, HarnessKind, LeaseId, MeridianConfig,
+    ModelFamily, ModelTier, NodeId, NodeKind, OutboxIntentId, OutboxState, ReconcileOutcome,
+    SecretScrubber, SecurityLayer, ThreadId, TimestampMs, TurnId, TurnState,
+    supports_remote_idempotency_key,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -17,6 +28,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
+use ulid::Ulid;
 
 /// Typed SSE frame broadcast to connected Desktop & iPhone Safari PWA clients.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,11 +51,42 @@ pub struct StreamFrame {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work_node: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work_edge: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notification: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
+}
+
+impl StreamFrame {
+    pub fn empty(kind: impl Into<String>) -> Self {
+        Self {
+            kind: kind.into(),
+            global_seq: None,
+            thread_id: None,
+            turn_id: None,
+            delta: None,
+            state: None,
+            reason: None,
+            message: None,
+            tool_call: None,
+            approval: None,
+            work_node: None,
+            work_edge: None,
+            notification: None,
+            server: None,
+            tool: None,
+            rule: None,
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -52,6 +95,8 @@ pub enum RuntimeError {
     Kernel(#[from] KernelError),
     #[error("storage error: {0}")]
     Storage(#[from] meridian_storage::StorageError),
+    #[error("notification init error: {0}")]
+    Notify(#[from] meridian_notify::WebPushError),
     #[error("runtime reactor closed")]
     Closed,
 }
@@ -68,6 +113,24 @@ enum ControlCommand {
         directive: String,
         preemptive: bool,
         reply: oneshot::Sender<Result<(), RuntimeError>>,
+    },
+    CancelWorkNode {
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        node_id: NodeId,
+        reason: String,
+        reply: oneshot::Sender<Result<(), RuntimeError>>,
+    },
+    SteerWorkNode {
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        node_id: NodeId,
+        directive: String,
+        reply: oneshot::Sender<Result<(), RuntimeError>>,
+    },
+    ControlStep {
+        input: KernelInput,
+        reply: oneshot::Sender<Result<Vec<EventEnvelope>, RuntimeError>>,
     },
     Shutdown {
         reply: oneshot::Sender<()>,
@@ -88,10 +151,18 @@ enum DataCommand {
         args_json: String,
         reply: oneshot::Sender<Result<StandaloneToolOutcome, RuntimeError>>,
     },
-    #[cfg(test)]
-    SnapshotKernelState {
-        reply: oneshot::Sender<KernelState>,
+    SnapshotWork {
+        reply: oneshot::Sender<WorkSnapshot>,
     },
+    #[cfg(test)]
+    SnapshotKernelState { reply: oneshot::Sender<KernelState> },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkSnapshot {
+    pub nodes: Vec<TaskNodeRecord>,
+    pub edges: Vec<TaskEdgeRecord>,
+    pub critic_verdicts: Vec<CriticVerdictRecord>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +177,16 @@ pub enum StandaloneToolErrorKind {
 pub struct StandaloneToolOutcome {
     pub ok: bool,
     pub call_id: Option<CallId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub staged_for_approval: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub intent_id: Option<OutboxIntentId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload_blake3: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub high_risk: Option<bool>,
     pub output: Option<String>,
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -115,6 +196,8 @@ pub struct StandaloneToolOutcome {
 /// Structured concurrency scope owning every async effect spawned for a single turn.
 struct TurnScope {
     cancel: CancellationToken,
+    node_cancels: HashMap<NodeId, CancellationToken>,
+    node_steers: HashMap<NodeId, mpsc::Sender<String>>,
     tasks: JoinSet<()>,
 }
 
@@ -122,12 +205,16 @@ impl TurnScope {
     fn new(parent: &CancellationToken) -> Self {
         Self {
             cancel: parent.child_token(),
+            node_cancels: HashMap::new(),
+            node_steers: HashMap::new(),
             tasks: JoinSet::new(),
         }
     }
 
     async fn cancel_and_reap(mut self) {
         self.cancel.cancel();
+        self.node_cancels.clear();
+        self.node_steers.clear();
         let _ = tokio::time::timeout(Duration::from_secs(5), async {
             while self.tasks.join_next().await.is_some() {}
         })
@@ -146,6 +233,7 @@ pub struct RuntimeHandle {
     storage: Storage,
     mcp: McpMuxClient,
     harness_router: HarnessRouter,
+    notifier: NotificationRouter,
     config: Arc<MeridianConfig>,
 }
 
@@ -156,6 +244,7 @@ impl RuntimeHandle {
         mcp: McpMuxClient,
         scrubber: Arc<SecretScrubber>,
     ) -> Result<Self, RuntimeError> {
+        let notifier = NotificationRouter::open(&config.data_dir, config.notifications.clone())?;
         let harness_router = HarnessRouter::from_config(&config.harness, scrubber.clone());
         let mut kernel_state = KernelState::new(
             now_ms() as u64,
@@ -163,14 +252,21 @@ impl RuntimeHandle {
             config.mcp.read_only_mode,
         );
         let replayed = storage.hydrate_kernel(&mut kernel_state)?;
-        info!(replayed_events = replayed, "hydrated deterministic kernel from SQLite WAL");
+        info!(
+            replayed_events = replayed,
+            "hydrated deterministic kernel from SQLite WAL"
+        );
 
-        // Crash recovery: cleanly interrupt any in-flight turns left from a prior crash
-        let rec = step_and_commit(&mut kernel_state, &storage, KernelInput::CrashRecover, now_ms())?;
+        let rec = step_and_commit(
+            &mut kernel_state,
+            &storage,
+            KernelInput::CrashRecover,
+            now_ms(),
+        )?;
         if !rec.events.is_empty() {
             info!(
                 recovered_events = rec.events.len(),
-                "recovered in-flight turns after restart"
+                "recovered in-flight turns, workers, and outbox intents after restart"
             );
         }
 
@@ -182,6 +278,8 @@ impl RuntimeHandle {
         let scratch_dir = config_arc.data_dir.join("scratch");
         let _ = std::fs::create_dir_all(&scratch_dir);
 
+        let boot_epoch = Ulid::new().to_string();
+
         let handle = Self {
             control_tx: control_tx.clone(),
             data_tx: data_tx.clone(),
@@ -189,6 +287,7 @@ impl RuntimeHandle {
             storage: storage.clone(),
             mcp: mcp.clone(),
             harness_router: harness_router.clone(),
+            notifier: notifier.clone(),
             config: config_arc.clone(),
         };
 
@@ -197,9 +296,11 @@ impl RuntimeHandle {
             storage,
             mcp,
             harness_router,
+            notifier,
             scrubber,
             config: config_arc,
             scratch_dir,
+            boot_epoch,
             control_rx,
             data_rx,
             data_tx,
@@ -207,6 +308,7 @@ impl RuntimeHandle {
             root_cancel: CancellationToken::new(),
             scopes: HashMap::new(),
             pending_standalone_tools: HashMap::new(),
+            boot_effects: rec.effects,
         };
 
         tokio::spawn(actor.run());
@@ -223,6 +325,10 @@ impl RuntimeHandle {
 
     pub fn harness_router(&self) -> &HarnessRouter {
         &self.harness_router
+    }
+
+    pub fn notifier(&self) -> &NotificationRouter {
+        &self.notifier
     }
 
     pub fn config(&self) -> &MeridianConfig {
@@ -243,6 +349,15 @@ impl RuntimeHandle {
         let (tx, rx) = oneshot::channel();
         self.data_tx
             .send(DataCommand::SnapshotKernelState { reply: tx })
+            .await
+            .map_err(|_| RuntimeError::Closed)?;
+        rx.await.map_err(|_| RuntimeError::Closed)
+    }
+
+    pub async fn work_snapshot(&self) -> Result<WorkSnapshot, RuntimeError> {
+        let (tx, rx) = oneshot::channel();
+        self.data_tx
+            .send(DataCommand::SnapshotWork { reply: tx })
             .await
             .map_err(|_| RuntimeError::Closed)?;
         rx.await.map_err(|_| RuntimeError::Closed)
@@ -334,6 +449,233 @@ impl RuntimeHandle {
         rx.await.map_err(|_| RuntimeError::Closed)?
     }
 
+    // =========================================================================
+    // Sprint 2 Approvals, Outbox & Standing Leases
+    // =========================================================================
+
+    pub async fn stage_outbox_intent(
+        &self,
+        thread_id: ThreadId,
+        turn_id: Option<TurnId>,
+        server: String,
+        tool: String,
+        args_json: String,
+        ttl_ms: Option<i64>,
+    ) -> Result<OutboxIntentRecord, RuntimeError> {
+        let events = self
+            .send_data(KernelInput::StageOutboxIntent {
+                thread_id,
+                turn_id,
+                call_id: None,
+                server,
+                tool,
+                args_json,
+                ttl_ms,
+            })
+            .await?;
+        let intent_id = events
+            .iter()
+            .find_map(|e| match &e.payload {
+                EventPayload::OutboxIntentStaged { intent_id, .. } => Some(*intent_id),
+                _ => None,
+            })
+            .ok_or(RuntimeError::Closed)?;
+        self.storage
+            .get_outbox_intent(intent_id)?
+            .ok_or(RuntimeError::Kernel(KernelError::IntentNotFound(intent_id)))
+    }
+
+    pub async fn edit_approval_draft(
+        &self,
+        intent_id: OutboxIntentId,
+        new_args_json: String,
+        note: Option<String>,
+    ) -> Result<OutboxIntentRecord, RuntimeError> {
+        self.send_control_step(KernelInput::EditApprovalDraft {
+            intent_id,
+            new_args_json,
+            note,
+        })
+        .await?;
+        self.storage
+            .get_outbox_intent(intent_id)?
+            .ok_or(RuntimeError::Kernel(KernelError::IntentNotFound(intent_id)))
+    }
+
+    pub async fn approve_intent(
+        &self,
+        intent_id: OutboxIntentId,
+        expected_payload_blake3: CasHash,
+        expected_revision: u32,
+        stepup_verified: bool,
+        note: Option<String>,
+    ) -> Result<OutboxIntentRecord, RuntimeError> {
+        self.send_control_step(KernelInput::ApproveIntent {
+            intent_id,
+            expected_payload_blake3,
+            expected_revision,
+            stepup_verified,
+            note,
+        })
+        .await?;
+        self.storage
+            .get_outbox_intent(intent_id)?
+            .ok_or(RuntimeError::Kernel(KernelError::IntentNotFound(intent_id)))
+    }
+
+    pub async fn reject_intent(
+        &self,
+        intent_id: OutboxIntentId,
+        reason: Option<String>,
+    ) -> Result<OutboxIntentRecord, RuntimeError> {
+        self.send_control_step(KernelInput::RejectIntent { intent_id, reason })
+            .await?;
+        self.storage
+            .get_outbox_intent(intent_id)?
+            .ok_or(RuntimeError::Kernel(KernelError::IntentNotFound(intent_id)))
+    }
+
+    pub async fn resolve_dead_lettered(
+        &self,
+        intent_id: OutboxIntentId,
+        resolution: DeadLetterResolution,
+    ) -> Result<OutboxIntentRecord, RuntimeError> {
+        self.send_control_step(KernelInput::ResolveDeadLettered {
+            intent_id,
+            resolution,
+        })
+        .await?;
+        self.storage
+            .get_outbox_intent(intent_id)?
+            .ok_or(RuntimeError::Kernel(KernelError::IntentNotFound(intent_id)))
+    }
+
+    pub async fn grant_capability_lease(
+        &self,
+        server: String,
+        tool_pattern: String,
+        scope_json: String,
+        max_uses: u32,
+        expires_at_ms: TimestampMs,
+        stepup_verified: bool,
+    ) -> Result<LeaseId, RuntimeError> {
+        let events = self
+            .send_control_step(KernelInput::GrantCapabilityLease {
+                server,
+                tool_pattern,
+                scope_json,
+                max_uses,
+                expires_at_ms,
+                stepup_verified,
+            })
+            .await?;
+        events
+            .iter()
+            .find_map(|e| match &e.payload {
+                EventPayload::CapabilityLeaseGranted { lease_id, .. } => Some(*lease_id),
+                _ => None,
+            })
+            .ok_or(RuntimeError::Closed)
+    }
+
+    pub async fn revoke_capability_lease(&self, lease_id: LeaseId) -> Result<(), RuntimeError> {
+        self.send_control_step(KernelInput::RevokeCapabilityLease { lease_id })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn panic_freeze_all_leases(&self) -> Result<(), RuntimeError> {
+        self.send_control_step(KernelInput::PanicFreezeAllLeases)
+            .await?;
+        Ok(())
+    }
+
+    // =========================================================================
+    // Sprint 2 Dynamic Task DAG & Isolated Workers
+    // =========================================================================
+
+    pub async fn create_work_graph(
+        &self,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        nodes: Vec<WorkGraphNodeSpec>,
+        edges: Vec<WorkGraphEdgeSpec>,
+    ) -> Result<Vec<NodeId>, RuntimeError> {
+        let events = self
+            .send_data(KernelInput::CreateWorkGraph {
+                thread_id,
+                turn_id,
+                nodes,
+                edges,
+            })
+            .await?;
+        let ids = events
+            .iter()
+            .filter_map(|e| match &e.payload {
+                EventPayload::WorkGraphNodeAdded { node_id, .. } => Some(*node_id),
+                _ => None,
+            })
+            .collect();
+        Ok(ids)
+    }
+
+    pub async fn cancel_work_node(
+        &self,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        node_id: NodeId,
+        reason: String,
+    ) -> Result<(), RuntimeError> {
+        let (tx, rx) = oneshot::channel();
+        self.control_tx
+            .send(ControlCommand::CancelWorkNode {
+                thread_id,
+                turn_id,
+                node_id,
+                reason,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| RuntimeError::Closed)?;
+        rx.await.map_err(|_| RuntimeError::Closed)?
+    }
+
+    pub async fn steer_work_node(
+        &self,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        node_id: NodeId,
+        directive: String,
+    ) -> Result<(), RuntimeError> {
+        let (tx, rx) = oneshot::channel();
+        self.control_tx
+            .send(ControlCommand::SteerWorkNode {
+                thread_id,
+                turn_id,
+                node_id,
+                directive,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| RuntimeError::Closed)?;
+        rx.await.map_err(|_| RuntimeError::Closed)?
+    }
+
+    pub async fn promote_speculative_node(
+        &self,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        node_id: NodeId,
+    ) -> Result<(), RuntimeError> {
+        self.send_data(KernelInput::PromoteSpeculativeNode {
+            thread_id,
+            turn_id,
+            node_id,
+        })
+        .await?;
+        Ok(())
+    }
+
     pub async fn record_security_violation(
         &self,
         thread_id: Option<ThreadId>,
@@ -401,6 +743,18 @@ impl RuntimeHandle {
             .map_err(|_| RuntimeError::Closed)?;
         rx.await.map_err(|_| RuntimeError::Closed)?
     }
+
+    async fn send_control_step(
+        &self,
+        input: KernelInput,
+    ) -> Result<Vec<EventEnvelope>, RuntimeError> {
+        let (tx, rx) = oneshot::channel();
+        self.control_tx
+            .send(ControlCommand::ControlStep { input, reply: tx })
+            .await
+            .map_err(|_| RuntimeError::Closed)?;
+        rx.await.map_err(|_| RuntimeError::Closed)?
+    }
 }
 
 struct RuntimeActor {
@@ -408,25 +762,52 @@ struct RuntimeActor {
     storage: Storage,
     mcp: McpMuxClient,
     harness_router: HarnessRouter,
+    notifier: NotificationRouter,
     scrubber: Arc<SecretScrubber>,
     config: Arc<MeridianConfig>,
     scratch_dir: PathBuf,
+    boot_epoch: String,
     control_rx: mpsc::Receiver<ControlCommand>,
     data_rx: mpsc::Receiver<DataCommand>,
     data_tx: mpsc::Sender<DataCommand>,
     stream_tx: broadcast::Sender<StreamFrame>,
     root_cancel: CancellationToken,
     scopes: HashMap<TurnId, TurnScope>,
-    pending_standalone_tools: HashMap<CallId, oneshot::Sender<Result<StandaloneToolOutcome, RuntimeError>>>,
+    pending_standalone_tools:
+        HashMap<CallId, oneshot::Sender<Result<StandaloneToolOutcome, RuntimeError>>>,
+    boot_effects: Vec<Effect>,
 }
+
+const MAINTENANCE_TICK_INTERVAL: Duration = Duration::from_secs(1);
 
 impl RuntimeActor {
     async fn run(mut self) {
+        // Dispatch any CrashRecover effects (e.g. pending Approved / due RetryBackoff / Uncertain outbox intents)
+        let initial_effects = std::mem::take(&mut self.boot_effects);
+        for eff in initial_effects {
+            self.dispatch_effect(eff, false).await;
+        }
+
+        let mut maintenance_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + MAINTENANCE_TICK_INTERVAL,
+            MAINTENANCE_TICK_INTERVAL,
+        );
+        maintenance_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
         loop {
-            // Dual-Lane Mailbox: `biased;` guarantees control signals ALWAYS preempt data streams.
+            // Dual-Lane Mailbox: `biased;` guarantees control signals ALWAYS preempt periodic
+            // maintenance ticks and data streams.
             tokio::select! {
                 biased;
-                Some(ctrl) = self.control_rx.recv() => {
+                ctrl = self.control_rx.recv() => {
+                    let Some(ctrl) = ctrl else {
+                        self.root_cancel.cancel();
+                        let scopes: Vec<_> = self.scopes.drain().collect();
+                        for (_, scope) in scopes {
+                            scope.cancel_and_reap().await;
+                        }
+                        break;
+                    };
                     match ctrl {
                         ControlCommand::CancelTurn { thread_id, reason, reply } => {
                             let res = self.handle_cancel(thread_id, reason).await;
@@ -434,6 +815,24 @@ impl RuntimeActor {
                         }
                         ControlCommand::SteerTurn { thread_id, directive, preemptive, reply } => {
                             let res = self.handle_steer(thread_id, directive, preemptive).await;
+                            let _ = reply.send(res);
+                        }
+                        ControlCommand::CancelWorkNode { thread_id, turn_id, node_id, reason, reply } => {
+                            let res = self.apply_step(
+                                KernelInput::CancelWorkGraphNode { thread_id, turn_id, node_id, reason },
+                                None,
+                            ).await.map(|_| ());
+                            let _ = reply.send(res);
+                        }
+                        ControlCommand::SteerWorkNode { thread_id, turn_id, node_id, directive, reply } => {
+                            let res = self.apply_step(
+                                KernelInput::SteerWorkGraphNode { thread_id, turn_id, node_id, directive },
+                                None,
+                            ).await.map(|_| ());
+                            let _ = reply.send(res);
+                        }
+                        ControlCommand::ControlStep { input, reply } => {
+                            let res = self.apply_step(input, None).await;
                             let _ = reply.send(res);
                         }
                         ControlCommand::Shutdown { reply } => {
@@ -448,6 +847,9 @@ impl RuntimeActor {
                         }
                     }
                 }
+                _ = maintenance_tick.tick() => {
+                    self.handle_periodic_tick().await;
+                }
                 Some(data) = self.data_rx.recv() => {
                     match data {
                         DataCommand::Step { input, tool_error_kind, reply } => {
@@ -461,18 +863,75 @@ impl RuntimeActor {
                         DataCommand::RunStandaloneTool { thread_id, server, tool, args_json, reply } => {
                             self.handle_standalone_tool(thread_id, server, tool, args_json, reply).await;
                         }
+                        DataCommand::SnapshotWork { reply } => {
+                            let snap = WorkSnapshot {
+                                nodes: self.kernel_state.task_nodes.values().cloned().collect(),
+                                edges: self.kernel_state.task_edges.values().cloned().collect(),
+                                critic_verdicts: self.kernel_state.critic_verdicts.clone(),
+                            };
+                            let _ = reply.send(snap);
+                        }
                         #[cfg(test)]
                         DataCommand::SnapshotKernelState { reply } => {
                             let _ = reply.send(self.kernel_state.clone());
                         }
                     }
                 }
-                else => break,
             }
         }
     }
 
-    async fn handle_cancel(&mut self, thread_id: ThreadId, reason: String) -> Result<(), RuntimeError> {
+    async fn handle_periodic_tick(&mut self) {
+        let now = now_ms();
+
+        let has_expired_approvals =
+            self.kernel_state.outbox_intents.values().any(|i| {
+                i.approval_state == ApprovalState::PendingReview && now >= i.expires_at_ms
+            });
+        if has_expired_approvals {
+            if let Err(err) = self.apply_step(KernelInput::ExpireApprovals, None).await {
+                warn!(%err, "periodic ExpireApprovals step failed");
+            }
+        }
+
+        let due_retries: Vec<OutboxIntentId> = self
+            .kernel_state
+            .outbox_intents
+            .values()
+            .filter(|i| {
+                i.outbox_state == OutboxState::RetryBackoff
+                    && i.approval_state == ApprovalState::Approved
+                    && (i.attempts >= MAX_OUTBOX_ATTEMPTS
+                        || i.retry_after_ms.map(|after| now >= after).unwrap_or(true))
+            })
+            .map(|i| i.intent_id)
+            .collect();
+
+        if !due_retries.is_empty() {
+            let lease_owner = format!("meridiand-{}", self.boot_epoch);
+            for intent_id in due_retries {
+                if let Err(err) = self
+                    .apply_step(
+                        KernelInput::ClaimOutboxLease {
+                            intent_id,
+                            lease_owner: lease_owner.clone(),
+                            lease_ttl_ms: DEFAULT_OUTBOX_LEASE_TTL_MS,
+                        },
+                        None,
+                    )
+                    .await
+                {
+                    warn!(%err, %intent_id, "periodic RetryBackoff lease claim failed");
+                }
+            }
+        }
+    }
+
+    async fn handle_cancel(
+        &mut self,
+        thread_id: ThreadId,
+        reason: String,
+    ) -> Result<(), RuntimeError> {
         let Some(turn_id) = self
             .kernel_state
             .threads
@@ -522,8 +981,6 @@ impl RuntimeActor {
         Ok(())
     }
 
-    /// Executes a direct read-only MCP tool call through the Kernel Tool Call FSM so policy checks,
-    /// admitter exclusion, W2 blocking, and audit events are identical to agent-initiated tool calls.
     async fn handle_standalone_tool(
         &mut self,
         thread_id: ThreadId,
@@ -532,7 +989,6 @@ impl RuntimeActor {
         args_json: String,
         reply: oneshot::Sender<Result<StandaloneToolOutcome, RuntimeError>>,
     ) {
-        // Use active turn if one is running, otherwise open a lightweight tool turn on this thread
         let mut created_ephemeral_turn: Option<TurnId> = None;
         let turn_id = match self
             .kernel_state
@@ -542,7 +998,6 @@ impl RuntimeActor {
         {
             Some(tid) => tid,
             None => {
-                // Start a short tool-only turn via commit-safe Kernel::step without invoking LLM harness
                 let now = now_ms();
                 let res = step_and_commit(
                     &mut self.kernel_state,
@@ -602,21 +1057,26 @@ impl RuntimeActor {
         };
         self.broadcast_events(&outcome.events);
 
-        // If denied (admitter or Sprint 1 W2 block), close ephemeral turn and return policy denial immediately
         let mut dispatched_call: Option<CallId> = None;
+        let mut staged_intent: Option<OutboxIntentId> = None;
         let mut denial_reason: Option<String> = None;
         let mut call_id_opt: Option<CallId> = None;
         for ev in &outcome.events {
-            if let EventPayload::ToolCallTransition {
-                call_id, to, error, ..
-            } = &ev.payload
-            {
-                call_id_opt = Some(*call_id);
-                if *to == meridian_types::ToolState::Dispatched {
-                    dispatched_call = Some(*call_id);
-                } else if *to == meridian_types::ToolState::Denied {
-                    denial_reason = error.clone();
+            match &ev.payload {
+                EventPayload::ToolCallTransition {
+                    call_id, to, error, ..
+                } => {
+                    call_id_opt = Some(*call_id);
+                    if *to == meridian_types::ToolState::Dispatched {
+                        dispatched_call = Some(*call_id);
+                    } else if *to == meridian_types::ToolState::Denied {
+                        denial_reason = error.clone();
+                    }
                 }
+                EventPayload::OutboxIntentStaged { intent_id, .. } => {
+                    staged_intent = Some(*intent_id);
+                }
+                _ => {}
             }
         }
 
@@ -626,12 +1086,41 @@ impl RuntimeActor {
                 self.dispatch_effect(eff, created_ephemeral_turn.is_some())
                     .await;
             }
+        } else if let Some(intent_id) = staged_intent {
+            // Sprint 2 Draft-Before-Send: dispatch Notify / Standing-Lease Outbox effects,
+            // return staged_for_approval stub cleanly!
+            for eff in outcome.effects {
+                self.dispatch_effect(eff, false).await;
+            }
+            let intent = self.kernel_state.outbox_intents.get(&intent_id).cloned();
+            let (hash_hex, rev, high_risk) = match intent {
+                Some(ref i) => (
+                    Some(i.payload_blake3.to_hex()),
+                    Some(i.revision),
+                    Some(i.high_risk),
+                ),
+                None => (None, None, None),
+            };
+            let summary = format!(
+                "Draft staged for approval (`{server}.{tool}`, intent `{intent_id}`). Review in Inbox."
+            );
+            let _ = reply.send(Ok(StandaloneToolOutcome {
+                ok: true,
+                call_id: call_id_opt,
+                staged_for_approval: Some(true),
+                intent_id: Some(intent_id),
+                payload_blake3: hash_hex,
+                revision: rev,
+                high_risk,
+                output: Some(summary),
+                error: None,
+                error_kind: None,
+            }));
         } else {
-            // Policy denied (e.g. admitter or W2 write blocked cleanly in Sprint 1)
             if let Some(etid) = created_ephemeral_turn {
                 let msg = denial_reason
                     .clone()
-                    .unwrap_or_else(|| "Tool blocked by Meridian Sprint 1 read-only policy.".into());
+                    .unwrap_or_else(|| "Tool blocked by Meridian policy.".into());
                 let resp_hash = CasHash::from_bytes(msg.as_bytes());
                 let _ = self
                     .apply_step(
@@ -655,6 +1144,11 @@ impl RuntimeActor {
             let _ = reply.send(Ok(StandaloneToolOutcome {
                 ok: false,
                 call_id: call_id_opt,
+                staged_for_approval: None,
+                intent_id: None,
+                payload_blake3: None,
+                revision: None,
+                high_risk: None,
                 output: None,
                 error: denial_reason,
                 error_kind: Some(StandaloneToolErrorKind::PolicyDenied),
@@ -670,7 +1164,6 @@ impl RuntimeActor {
         let outcome = step_and_commit(&mut self.kernel_state, &self.storage, input, now_ms())?;
         self.broadcast_events(&outcome.events);
 
-        // Complete any waiting standalone tool caller
         for ev in &outcome.events {
             if let EventPayload::ToolCallTransition {
                 call_id,
@@ -699,6 +1192,11 @@ impl RuntimeActor {
                         let _ = tx.send(Ok(StandaloneToolOutcome {
                             ok,
                             call_id: Some(*call_id),
+                            staged_for_approval: None,
+                            intent_id: None,
+                            payload_blake3: None,
+                            revision: None,
+                            high_risk: None,
                             output: output_preview.clone(),
                             error: error.clone(),
                             error_kind,
@@ -723,18 +1221,786 @@ impl RuntimeActor {
 
     async fn dispatch_effect(&mut self, effect: Effect, finish_turn_on_tool_done: bool) {
         match effect {
-            Effect::PersistCasBlob {
-                media_type, bytes, ..
-            } => {
-                if let Err(e) = self.storage.put_cas_blob(&media_type, &bytes, now_ms()) {
-                    warn!(%e, "failed to persist CAS blob");
-                }
+            Effect::PersistCasBlob { .. } => {
+                // Already persisted atomically inside `step_and_commit` before SQLite event commit
             }
 
             Effect::CancelScope { turn_id, .. } => {
                 if let Some(scope) = self.scopes.remove(&turn_id) {
                     scope.cancel_and_reap().await;
                 }
+            }
+
+            Effect::DispatchOutbox { intent_id } => {
+                let data_tx = self.data_tx.clone();
+                let lease_owner = format!("meridiand-{}", self.boot_epoch);
+                tokio::spawn(async move {
+                    let _ = data_tx
+                        .send(DataCommand::Step {
+                            input: KernelInput::ClaimOutboxLease {
+                                intent_id,
+                                lease_owner,
+                                lease_ttl_ms: DEFAULT_OUTBOX_LEASE_TTL_MS,
+                            },
+                            tool_error_kind: None,
+                            reply: None,
+                        })
+                        .await;
+                });
+            }
+
+            Effect::ExecuteOutboxIntent {
+                intent_id,
+                idempotency_key_hex,
+                server,
+                tool,
+                payload_json,
+                payload_blake3,
+                lease_owner,
+            } => {
+                let mcp = self.mcp.clone();
+                let data_tx = self.data_tx.clone();
+                let storage = self.storage.clone();
+                tokio::spawn(async move {
+                    let _ = data_tx
+                        .send(DataCommand::Step {
+                            input: KernelInput::OutboxDispatchStarted {
+                                intent_id,
+                                lease_owner: lease_owner.clone(),
+                            },
+                            tool_error_kind: None,
+                            reply: None,
+                        })
+                        .await;
+
+                    let dispatch = ApprovedOutboxDispatch {
+                        idempotency_key_hex,
+                        server: server.clone(),
+                        tool: tool.clone(),
+                        payload_json,
+                        expected_payload_blake3: payload_blake3,
+                        lease_owner,
+                    };
+                    match mcp.call_approved_w2_tool(&dispatch).await {
+                        Ok(res) if !res.is_error => {
+                            let cas_hash = storage
+                                .put_cas_blob(
+                                    "text/plain; charset=utf-8",
+                                    res.content_text.as_bytes(),
+                                    now_ms(),
+                                )
+                                .ok()
+                                .map(|m| m.hash);
+                            let preview: String = res.content_text.chars().take(4000).collect();
+                            let _ = data_tx
+                                .send(DataCommand::Step {
+                                    input: KernelInput::OutboxConfirmed {
+                                        intent_id,
+                                        remote_ref: Some(preview.chars().take(120).collect()),
+                                        output_preview: Some(preview),
+                                        output_cas_hash: cas_hash,
+                                    },
+                                    tool_error_kind: None,
+                                    reply: None,
+                                })
+                                .await;
+                        }
+                        Ok(res) => {
+                            let _ = data_tx
+                                .send(DataCommand::Step {
+                                    input: KernelInput::OutboxTransientFailure {
+                                        intent_id,
+                                        error: res.content_text,
+                                        supports_idempotency_key: supports_remote_idempotency_key(
+                                            &server, &tool,
+                                        ),
+                                        backoff_ms: 2_000,
+                                    },
+                                    tool_error_kind: None,
+                                    reply: None,
+                                })
+                                .await;
+                        }
+                        Err(McpPolicyError::SecurityPolicyViolation {
+                            server,
+                            tool,
+                            rule,
+                            layer,
+                        }) => {
+                            let _ = data_tx
+                                .send(DataCommand::Step {
+                                    input: KernelInput::RecordSecurityViolation {
+                                        thread_id: None,
+                                        turn_id: None,
+                                        server,
+                                        tool,
+                                        rule: rule.clone(),
+                                        layer,
+                                    },
+                                    tool_error_kind: None,
+                                    reply: None,
+                                })
+                                .await;
+                            let _ = data_tx
+                                .send(DataCommand::Step {
+                                    input: KernelInput::OutboxUncertain {
+                                        intent_id,
+                                        reason: rule,
+                                    },
+                                    tool_error_kind: None,
+                                    reply: None,
+                                })
+                                .await;
+                        }
+                        Err(err) => {
+                            // Network drop / timeout / ambiguous error -> NEVER blind-retry!
+                            let _ = data_tx
+                                .send(DataCommand::Step {
+                                    input: KernelInput::OutboxUncertain {
+                                        intent_id,
+                                        reason: err.to_string(),
+                                    },
+                                    tool_error_kind: None,
+                                    reply: None,
+                                })
+                                .await;
+                        }
+                    }
+                });
+            }
+
+            Effect::ScheduleOutboxReconcile { intent_id } => {
+                let data_tx = self.data_tx.clone();
+                let lease_owner = format!("reconciler-{}", self.boot_epoch);
+                tokio::spawn(async move {
+                    let _ = data_tx
+                        .send(DataCommand::Step {
+                            input: KernelInput::ClaimReconcileLease {
+                                intent_id,
+                                lease_owner,
+                                lease_ttl_ms: DEFAULT_OUTBOX_LEASE_TTL_MS,
+                            },
+                            tool_error_kind: None,
+                            reply: None,
+                        })
+                        .await;
+                });
+            }
+
+            Effect::ReconcileOutboxIntent {
+                intent_id,
+                idempotency_key_hex,
+                server,
+                tool,
+                payload_json,
+                created_at_ms,
+            } => {
+                let mcp = self.mcp.clone();
+                let data_tx = self.data_tx.clone();
+                let lease_owner = format!("reconciler-{}", self.boot_epoch);
+                tokio::spawn(async move {
+                    let probe = ReconcileProbeRequest {
+                        idempotency_key_hex,
+                        server,
+                        tool,
+                        payload_json,
+                        created_at_ms,
+                    };
+                    let outcome = match mcp.reconcile_outbox_intent(&probe).await {
+                        Ok(o) => o,
+                        Err(e) => ReconcileOutcome::Ambiguous {
+                            reason: format!("reconcile_probe_error: {e}"),
+                        },
+                    };
+                    let _ = data_tx
+                        .send(DataCommand::Step {
+                            input: KernelInput::OutboxReconcileResult {
+                                intent_id,
+                                outcome,
+                                lease_owner,
+                                lease_ttl_ms: DEFAULT_OUTBOX_LEASE_TTL_MS,
+                            },
+                            tool_error_kind: None,
+                            reply: None,
+                        })
+                        .await;
+                });
+            }
+
+            Effect::SpawnWorkerNode {
+                thread_id,
+                turn_id,
+                node_id,
+                node_kind,
+                budget_lease,
+                steering_directives,
+                ..
+            } => {
+                let scope = self
+                    .scopes
+                    .entry(turn_id)
+                    .or_insert_with(|| TurnScope::new(&self.root_cancel));
+                let node_cancel = scope.cancel.child_token();
+                let (steer_tx, steer_rx) = mpsc::channel::<String>(16);
+                scope.node_cancels.insert(node_id, node_cancel.clone());
+                scope.node_steers.insert(node_id, steer_tx);
+
+                let router = self.harness_router.clone();
+                let mcp = self.mcp.clone();
+                let data_tx = self.data_tx.clone();
+                let storage = self.storage.clone();
+                let scrubber = self.scrubber.clone();
+                let scratch_cwd = self.scratch_dir.clone();
+                let boot_epoch = self.boot_epoch.clone();
+                let default_timeout = self.config.harness.turn_timeout_secs;
+
+                scope.tasks.spawn(async move {
+                    let timeout_secs = (budget_lease.max_wall_clock_ms / 1_000)
+                        .clamp(5, default_timeout.max(30));
+
+                    match node_kind {
+                        NodeKind::ToolBatch { calls } => {
+                            let _ = data_tx
+                                .send(DataCommand::Step {
+                                    input: KernelInput::WorkerProcessStarted {
+                                        thread_id,
+                                        turn_id,
+                                        node_id,
+                                        worker_epoch: boot_epoch,
+                                        worker_pgid: None,
+                                    },
+                                    tool_error_kind: None,
+                                    reply: None,
+                                })
+                                .await;
+                            let mut summaries = Vec::new();
+                            for c in calls {
+                                if node_cancel.is_cancelled() {
+                                    return;
+                                }
+                                let parsed: Value = serde_json::from_str(&c.args_json)
+                                    .unwrap_or_else(|_| serde_json::json!({}));
+                                match mcp.call_tool(&c.server, &c.tool, parsed).await {
+                                    Ok(res) => summaries.push(format!(
+                                        "{}.{}: {}",
+                                        c.server,
+                                        c.tool,
+                                        res.content_text.chars().take(500).collect::<String>()
+                                    )),
+                                    Err(e) => {
+                                        let _ = data_tx
+                                            .send(DataCommand::Step {
+                                                input: KernelInput::WorkerNodeFailed {
+                                                    thread_id,
+                                                    turn_id,
+                                                    node_id,
+                                                    error: e.to_string(),
+                                                    timed_out: false,
+                                                    budget_spent: BudgetUsage::default(),
+                                                },
+                                                tool_error_kind: None,
+                                                reply: None,
+                                            })
+                                            .await;
+                                        return;
+                                    }
+                                }
+                            }
+                            let combined = scrubber.scrub(&summaries.join("\n"));
+                            let cas = storage
+                                .put_cas_blob("text/plain", combined.as_bytes(), now_ms())
+                                .ok()
+                                .map(|m| m.hash);
+                            let _ = data_tx
+                                .send(DataCommand::Step {
+                                    input: KernelInput::WorkerNodeCompleted {
+                                        thread_id,
+                                        turn_id,
+                                        node_id,
+                                        output_preview: combined,
+                                        output_cas_hash: cas,
+                                        budget_spent: BudgetUsage::default(),
+                                        generator_family: ModelFamily::MockA,
+                                    },
+                                    tool_error_kind: None,
+                                    reply: None,
+                                })
+                                .await;
+                        }
+                        NodeKind::Subagent {
+                            harness,
+                            objective,
+                            caps,
+                            model_family,
+                        } => {
+                            let Ok(_llm_permit) = router
+                                .limits()
+                                .acquire_llm(LlmPriority::Background, &node_cancel)
+                                .await
+                            else {
+                                return;
+                            };
+                            let _sub_permit = if HarnessRouter::is_subprocess_harness(harness) {
+                                match router.limits().acquire_subprocess(&node_cancel).await {
+                                    Ok(p) => Some(p),
+                                    Err(_) => return,
+                                }
+                            } else {
+                                None
+                            };
+                            let backend = match router.resolve(Some(harness)) {
+                                Ok(b) => b,
+                                Err(e) => {
+                                    let _ = data_tx
+                                        .send(DataCommand::Step {
+                                            input: KernelInput::WorkerNodeFailed {
+                                                thread_id,
+                                                turn_id,
+                                                node_id,
+                                                error: e.to_string(),
+                                                timed_out: false,
+                                                budget_spent: BudgetUsage::default(),
+                                            },
+                                            tool_error_kind: None,
+                                            reply: None,
+                                        })
+                                        .await;
+                                    return;
+                                }
+                            };
+                            let mut prompt = objective.clone();
+                            if !steering_directives.is_empty() {
+                                prompt.push_str("\n\nSteering directives:\n");
+                                for s in &steering_directives {
+                                    prompt.push_str("- ");
+                                    prompt.push_str(s);
+                                    prompt.push('\n');
+                                }
+                            }
+                            let (ev_tx, mut ev_rx) = mpsc::channel::<HarnessEvent>(64);
+                            let data_tx_pgid = data_tx.clone();
+                            let epoch_clone = boot_epoch.clone();
+                            let ev_task = tokio::spawn(async move {
+                                while let Some(ev) = ev_rx.recv().await {
+                                    if let HarnessEvent::ProcessSpawned { pgid, .. } = ev {
+                                        let _ = data_tx_pgid
+                                            .send(DataCommand::Step {
+                                                input: KernelInput::WorkerProcessStarted {
+                                                    thread_id,
+                                                    turn_id,
+                                                    node_id,
+                                                    worker_epoch: epoch_clone.clone(),
+                                                    worker_pgid: Some(pgid),
+                                                },
+                                                tool_error_kind: None,
+                                                reply: None,
+                                            })
+                                            .await;
+                                    }
+                                }
+                            });
+                            let req = StepRequest {
+                                thread_id,
+                                turn_id,
+                                tier: ModelTier::T1Balanced,
+                                system_prompt:
+                                    "You are an isolated Meridian worker. Never perform W2 external writes."
+                                        .to_string(),
+                                compiled_prompt: prompt.clone(),
+                                user_message: objective,
+                                external_conversation_id: None,
+                                model_override: None,
+                                timeout_secs,
+                                scratch_cwd,
+                                capability_mask: caps,
+                            };
+                            let res = backend
+                                .execute_step_with_steer(
+                                    req,
+                                    ev_tx,
+                                    Some(steer_rx),
+                                    node_cancel.clone(),
+                                )
+                                .await;
+                            let _ = ev_task.await;
+                            match res {
+                                Ok(usage) => {
+                                    let clean = scrubber.scrub(&usage.full_text);
+                                    let cas = storage
+                                        .put_cas_blob("text/markdown", clean.as_bytes(), now_ms())
+                                        .ok()
+                                        .map(|m| m.hash);
+                                    let gen_fam = model_family.unwrap_or_else(|| {
+                                        ModelFamily::infer_from_model_and_harness(
+                                            Some(&usage.model),
+                                            usage.harness,
+                                        )
+                                    });
+                                    let spent = BudgetUsage {
+                                        input_tokens: usage.input_tokens,
+                                        cached_input_tokens: usage.cached_input_tokens,
+                                        output_tokens: usage.output_tokens,
+                                        cost_microdollars: usage.cost_microdollars,
+                                        ..Default::default()
+                                    };
+                                    let _ = data_tx
+                                        .send(DataCommand::Step {
+                                            input: KernelInput::WorkerNodeCompleted {
+                                                thread_id,
+                                                turn_id,
+                                                node_id,
+                                                output_preview: clean,
+                                                output_cas_hash: cas,
+                                                budget_spent: spent,
+                                                generator_family: gen_fam,
+                                            },
+                                            tool_error_kind: None,
+                                            reply: None,
+                                        })
+                                        .await;
+                                }
+                                Err(meridian_harness::HarnessError::Cancelled) => {}
+                                Err(meridian_harness::HarnessError::TimedOut(secs)) => {
+                                    let _ = data_tx
+                                        .send(DataCommand::Step {
+                                            input: KernelInput::WorkerNodeFailed {
+                                                thread_id,
+                                                turn_id,
+                                                node_id,
+                                                error: format!("worker timed out after {secs}s"),
+                                                timed_out: true,
+                                                budget_spent: BudgetUsage::default(),
+                                            },
+                                            tool_error_kind: None,
+                                            reply: None,
+                                        })
+                                        .await;
+                                }
+                                Err(e) => {
+                                    let _ = data_tx
+                                        .send(DataCommand::Step {
+                                            input: KernelInput::WorkerNodeFailed {
+                                                thread_id,
+                                                turn_id,
+                                                node_id,
+                                                error: scrubber.scrub(&e.to_string()),
+                                                timed_out: false,
+                                                budget_spent: BudgetUsage::default(),
+                                            },
+                                            tool_error_kind: None,
+                                            reply: None,
+                                        })
+                                        .await;
+                                }
+                            }
+                        }
+                        NodeKind::LlmStep {
+                            tier,
+                            prompt,
+                            model_family,
+                        } => {
+                            let Ok(_llm_permit) = router
+                                .limits()
+                                .acquire_llm(LlmPriority::Background, &node_cancel)
+                                .await
+                            else {
+                                return;
+                            };
+                            let backend = match router.resolve(None) {
+                                Ok(b) => b,
+                                Err(_) => return,
+                            };
+                            let _sub_permit =
+                                if HarnessRouter::is_subprocess_harness(backend.kind()) {
+                                    match router.limits().acquire_subprocess(&node_cancel).await {
+                                        Ok(p) => Some(p),
+                                        Err(_) => return,
+                                    }
+                                } else {
+                                    None
+                                };
+                            let (ev_tx, _ev_rx) = mpsc::channel(32);
+                            let req = StepRequest {
+                                thread_id,
+                                turn_id,
+                                tier,
+                                system_prompt: "Meridian DAG step".to_string(),
+                                compiled_prompt: prompt.clone(),
+                                user_message: prompt,
+                                external_conversation_id: None,
+                                model_override: None,
+                                timeout_secs,
+                                scratch_cwd,
+                                capability_mask: CapabilityMask::READ_ONLY,
+                            };
+                            match backend.execute_step(req, ev_tx, node_cancel.clone()).await {
+                                Ok(usage) => {
+                                    let clean = scrubber.scrub(&usage.full_text);
+                                    let cas = storage
+                                        .put_cas_blob("text/markdown", clean.as_bytes(), now_ms())
+                                        .ok()
+                                        .map(|m| m.hash);
+                                    let gen_fam = model_family.unwrap_or_else(|| {
+                                        ModelFamily::infer_from_model_and_harness(
+                                            Some(&usage.model),
+                                            usage.harness,
+                                        )
+                                    });
+                                    let _ = data_tx
+                                        .send(DataCommand::Step {
+                                            input: KernelInput::WorkerNodeCompleted {
+                                                thread_id,
+                                                turn_id,
+                                                node_id,
+                                                output_preview: clean,
+                                                output_cas_hash: cas,
+                                                budget_spent: BudgetUsage {
+                                                    input_tokens: usage.input_tokens,
+                                                    cached_input_tokens: usage.cached_input_tokens,
+                                                    output_tokens: usage.output_tokens,
+                                                    cost_microdollars: usage.cost_microdollars,
+                                                    ..Default::default()
+                                                },
+                                                generator_family: gen_fam,
+                                            },
+                                            tool_error_kind: None,
+                                            reply: None,
+                                        })
+                                        .await;
+                                }
+                                Err(meridian_harness::HarnessError::Cancelled) => {}
+                                Err(e) => {
+                                    let _ = data_tx
+                                        .send(DataCommand::Step {
+                                            input: KernelInput::WorkerNodeFailed {
+                                                thread_id,
+                                                turn_id,
+                                                node_id,
+                                                error: scrubber.scrub(&e.to_string()),
+                                                timed_out: false,
+                                                budget_spent: BudgetUsage::default(),
+                                            },
+                                            tool_error_kind: None,
+                                            reply: None,
+                                        })
+                                        .await;
+                                }
+                            }
+                        }
+                        NodeKind::BarrierMerge { .. }
+                        | NodeKind::Verifier { .. }
+                        | NodeKind::ApprovalGate { .. } => {
+                            let merged = format!("Barrier node {node_id} converged");
+                            let cas = storage
+                                .put_cas_blob("text/plain", merged.as_bytes(), now_ms())
+                                .ok()
+                                .map(|m| m.hash);
+                            let _ = data_tx
+                                .send(DataCommand::Step {
+                                    input: KernelInput::WorkerNodeCompleted {
+                                        thread_id,
+                                        turn_id,
+                                        node_id,
+                                        output_preview: merged,
+                                        output_cas_hash: cas,
+                                        budget_spent: BudgetUsage::default(),
+                                        generator_family: ModelFamily::Gemini,
+                                    },
+                                    tool_error_kind: None,
+                                    reply: None,
+                                })
+                                .await;
+                        }
+                    }
+                });
+            }
+
+            Effect::CancelWorkerNode {
+                turn_id, node_id, ..
+            } => {
+                if let Some(scope) = self.scopes.get_mut(&turn_id) {
+                    if let Some(tok) = scope.node_cancels.remove(&node_id) {
+                        tok.cancel();
+                    }
+                    scope.node_steers.remove(&node_id);
+                }
+            }
+
+            Effect::SteerWorkerNode {
+                turn_id,
+                node_id,
+                directive,
+                ..
+            } => {
+                if let Some(scope) = self.scopes.get(&turn_id) {
+                    if let Some(tx) = scope.node_steers.get(&node_id) {
+                        let _ = tx.try_send(directive);
+                    }
+                }
+            }
+
+            Effect::RunCritic {
+                thread_id,
+                turn_id,
+                node_id,
+                generator_family,
+                critic_family,
+                revision_round,
+                objective,
+                output_preview,
+            } => {
+                let router = self.harness_router.clone();
+                let data_tx = self.data_tx.clone();
+                let scratch_cwd = self.scratch_dir.clone();
+                let cancel = self
+                    .scopes
+                    .get(&turn_id)
+                    .map(|s| s.cancel.child_token())
+                    .unwrap_or_else(|| self.root_cancel.child_token());
+
+                tokio::spawn(async move {
+                    let Ok(_llm_permit) = router
+                        .limits()
+                        .acquire_llm(LlmPriority::Background, &cancel)
+                        .await
+                    else {
+                        return;
+                    };
+                    let preferred = critic_family.preferred_critic_harness();
+                    let backend = router.get(preferred).or_else(|| router.resolve(None).ok());
+                    let verdict = if let Some(b) = backend {
+                        if b.kind() == HarnessKind::Mock {
+                            CriticVerdict::Pass {
+                                confidence_bps: 9200,
+                                notes: format!(
+                                    "Cross-family critic ({:?} verifying {:?}, round {revision_round}) passed",
+                                    critic_family, generator_family
+                                ),
+                            }
+                        } else {
+                            let critic_prompt = format!(
+                                "You are an independent cross-family Critic ({:?} verifying {:?}).\n\
+                                 Original objective:\n{}\n\n\
+                                 Proposed output:\n{}\n\n\
+                                 Return JSON matching {{\"verdict\":\"pass\",\"confidence_bps\":9000,\"notes\":\"...\"}} \
+                                 or {{\"verdict\":\"revise\",\"issues\":[...],\"retry_budget_ok\":true}} \
+                                 or {{\"verdict\":\"escalate_to_user\",\"reason\":\"...\",\"risk_summary\":\"...\"}}.",
+                                critic_family, generator_family, objective, output_preview
+                            );
+                            let (ev_tx, _ev_rx) = mpsc::channel(16);
+                            let req = StepRequest {
+                                thread_id,
+                                turn_id,
+                                tier: ModelTier::T3Verifier,
+                                system_prompt: "Independent adversarial verifier".to_string(),
+                                compiled_prompt: critic_prompt.clone(),
+                                user_message: critic_prompt,
+                                external_conversation_id: None,
+                                model_override: None,
+                                timeout_secs: 45,
+                                scratch_cwd,
+                                capability_mask: CapabilityMask::READ_ONLY,
+                            };
+                            match b.execute_step(req, ev_tx, cancel.clone()).await {
+                                Ok(usage) => resolve_critic_verdict(Ok(&usage.full_text)),
+                                Err(meridian_harness::HarnessError::Cancelled) => return,
+                                Err(err) => resolve_critic_verdict(Err(&err.to_string())),
+                            }
+                        }
+                    } else {
+                        resolve_critic_verdict(Err("no critic harness backend available"))
+                    };
+
+                    let _ = data_tx
+                        .send(DataCommand::Step {
+                            input: KernelInput::SubmitCriticVerdict {
+                                thread_id,
+                                turn_id,
+                                node_id,
+                                generator_family,
+                                critic_family,
+                                verdict,
+                            },
+                            tool_error_kind: None,
+                            reply: None,
+                        })
+                        .await;
+                });
+            }
+
+            Effect::Notify {
+                urgency,
+                title,
+                body,
+                route,
+                dedup_key,
+                urgent,
+            } => {
+                let notifier = self.notifier.clone();
+                let storage = self.storage.clone();
+                let data_tx = self.data_tx.clone();
+                let stream_tx = self.stream_tx.clone();
+                tokio::spawn(async move {
+                    let subs: Vec<PushSubscriptionTarget> = storage
+                        .list_push_subscriptions()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|s| PushSubscriptionTarget {
+                            sub_id: s.sub_id,
+                            endpoint: s.endpoint,
+                            p256dh_b64: s.p256dh_b64,
+                            auth_b64: s.auth_b64,
+                        })
+                        .collect();
+                    let req = NotificationRequest {
+                        urgency,
+                        source_id: "meridian".to_string(),
+                        title: title.clone(),
+                        body: body.clone(),
+                        route: route.clone(),
+                        dedup_key: dedup_key.clone(),
+                        urgent,
+                    };
+                    let report = notifier.dispatch(&req, &subs, now_ms()).await;
+                    let channel = if report.web_push_sent > 0 && report.dbus_sent {
+                        "dbus+web_push"
+                    } else if report.web_push_sent > 0 {
+                        "web_push"
+                    } else if report.dbus_sent {
+                        "dbus"
+                    } else {
+                        "inline"
+                    }
+                    .to_string();
+                    if report.plan.send_inline {
+                        let mut frame = StreamFrame::empty("notification");
+                        frame.notification = Some(serde_json::json!({
+                            "urgency": urgency.as_str(),
+                            "channel": channel,
+                            "title": title,
+                            "body": body,
+                            "route": route,
+                            "dedup_key": dedup_key,
+                            "status": report.status,
+                        }));
+                        let _ = stream_tx.send(frame);
+                    }
+                    let _ = data_tx
+                        .send(DataCommand::Step {
+                            input: KernelInput::RecordNotification {
+                                urgency,
+                                channel,
+                                title,
+                                body,
+                                route,
+                                dedup_key,
+                                status: report.status,
+                            },
+                            tool_error_kind: None,
+                            reply: None,
+                        })
+                        .await;
+                });
             }
 
             Effect::RunHarnessStep {
@@ -761,6 +2027,22 @@ impl RuntimeActor {
                 let scratch_cwd = self.scratch_dir.clone();
 
                 scope.tasks.spawn(async move {
+                    let Ok(_llm_permit) = router
+                        .limits()
+                        .acquire_llm(LlmPriority::Interactive, &cancel)
+                        .await
+                    else {
+                        return;
+                    };
+                    let _sub_permit = if HarnessRouter::is_subprocess_harness(harness) {
+                        match router.limits().acquire_subprocess(&cancel).await {
+                            Ok(p) => Some(p),
+                            Err(_) => return,
+                        }
+                    } else {
+                        None
+                    };
+
                     let backend = match router.resolve(Some(harness)) {
                         Ok(b) => b,
                         Err(e) => {
@@ -814,7 +2096,8 @@ impl RuntimeActor {
                                                 reply: None,
                                             }).await;
                                         }
-                                        Some(HarnessEvent::Status { .. }) => {}
+                                        Some(HarnessEvent::ProcessSpawned { .. })
+                                        | Some(HarnessEvent::Status { .. }) => {}
                                         None => {
                                             flush_deltas(&stream_tx_coalesce, thread_id, turn_id, &mut text_buf, &mut thinking_buf);
                                             break;
@@ -829,13 +2112,15 @@ impl RuntimeActor {
                         thread_id,
                         turn_id,
                         tier,
-                        system_prompt: "You are Meridian, a local-first personal assistant in Sprint 1 read-only mode.".to_string(),
+                        system_prompt: "You are Meridian, a local-first personal assistant."
+                            .to_string(),
                         compiled_prompt,
                         user_message,
                         external_conversation_id,
                         model_override: None,
                         timeout_secs,
                         scratch_cwd,
+                        capability_mask: CapabilityMask::READ_ONLY,
                     };
 
                     let res = backend.execute_step(req, ev_tx, cancel.clone()).await;
@@ -845,7 +2130,11 @@ impl RuntimeActor {
                         Ok(usage) => {
                             let clean_text = scrubber.scrub(&usage.full_text);
                             let resp_hash = storage
-                                .put_cas_blob("text/markdown; charset=utf-8", clean_text.as_bytes(), now_ms())
+                                .put_cas_blob(
+                                    "text/markdown; charset=utf-8",
+                                    clean_text.as_bytes(),
+                                    now_ms(),
+                                )
                                 .map(|m| m.hash)
                                 .unwrap_or_else(|_| CasHash::from_bytes(clean_text.as_bytes()));
                             let _ = data_tx
@@ -868,9 +2157,7 @@ impl RuntimeActor {
                                 })
                                 .await;
                         }
-                        Err(meridian_harness::HarnessError::Cancelled) => {
-                            // Already cancelled via control lane
-                        }
+                        Err(meridian_harness::HarnessError::Cancelled) => {}
                         Err(err) => {
                             error!(%err, "harness execution failed");
                             let _ = data_tx
@@ -1026,7 +2313,7 @@ impl RuntimeActor {
                         }
                         Err(err) => {
                             let error_kind = match &err {
-                                McpPolicyError::WriteBlockedSprint1 { .. } => {
+                                McpPolicyError::WriteBlockedDirect { .. } => {
                                     StandaloneToolErrorKind::PolicyDenied
                                 }
                                 _ => StandaloneToolErrorKind::UpstreamError,
@@ -1083,9 +2370,8 @@ impl RuntimeActor {
     }
 }
 
-/// Steps the deterministic kernel against a staged clone and commits the emitted events to
-/// SQLite BEFORE updating `kernel_state`, ensuring in-memory state can never diverge from WAL
-/// if `storage.commit_events` fails.
+/// Steps the deterministic kernel against a staged clone, persists any emitted CAS blobs,
+/// and commits events to SQLite BEFORE updating `kernel_state`.
 fn step_and_commit(
     kernel_state: &mut KernelState,
     storage: &Storage,
@@ -1094,6 +2380,16 @@ fn step_and_commit(
 ) -> Result<StepOutcome, RuntimeError> {
     let mut staged = kernel_state.clone();
     let outcome = Kernel::step(&mut staged, input, now)?;
+    for eff in &outcome.effects {
+        if let Effect::PersistCasBlob {
+            media_type, bytes, ..
+        } = eff
+        {
+            if let Err(e) = storage.put_cas_blob(media_type, bytes, now) {
+                warn!(%e, "failed to persist CAS blob prior to event commit");
+            }
+        }
+    }
     if !outcome.events.is_empty() {
         storage.commit_events(&outcome.events)?;
     }
@@ -1109,58 +2405,28 @@ fn flush_deltas(
     thinking_buf: &mut String,
 ) {
     if !thinking_buf.is_empty() {
-        let delta = std::mem::take(thinking_buf);
-        let _ = tx.send(StreamFrame {
-            kind: "thinking".to_string(),
-            global_seq: None,
-            thread_id: Some(thread_id),
-            turn_id: Some(turn_id),
-            delta: Some(delta),
-            state: None,
-            reason: None,
-            message: None,
-            tool_call: None,
-            server: None,
-            tool: None,
-            rule: None,
-        });
+        let mut f = StreamFrame::empty("thinking");
+        f.thread_id = Some(thread_id);
+        f.turn_id = Some(turn_id);
+        f.delta = Some(std::mem::take(thinking_buf));
+        let _ = tx.send(f);
     }
     if !text_buf.is_empty() {
-        let delta = std::mem::take(text_buf);
-        let _ = tx.send(StreamFrame {
-            kind: "delta".to_string(),
-            global_seq: None,
-            thread_id: Some(thread_id),
-            turn_id: Some(turn_id),
-            delta: Some(delta),
-            state: None,
-            reason: None,
-            message: None,
-            tool_call: None,
-            server: None,
-            tool: None,
-            rule: None,
-        });
+        let mut f = StreamFrame::empty("delta");
+        f.thread_id = Some(thread_id);
+        f.turn_id = Some(turn_id);
+        f.delta = Some(std::mem::take(text_buf));
+        let _ = tx.send(f);
     }
 }
 
 pub fn event_to_stream_frame(state: &KernelState, ev: &EventEnvelope) -> Option<StreamFrame> {
     match &ev.payload {
         EventPayload::ThreadCreated { .. } | EventPayload::ThreadArchived { .. } => {
-            Some(StreamFrame {
-                kind: "thread_updated".to_string(),
-                global_seq: Some(ev.global_seq),
-                thread_id: ev.thread_id,
-                turn_id: None,
-                delta: None,
-                state: None,
-                reason: None,
-                message: None,
-                tool_call: None,
-                server: None,
-                tool: None,
-                rule: None,
-            })
+            let mut f = StreamFrame::empty("thread_updated");
+            f.global_seq = Some(ev.global_seq);
+            f.thread_id = ev.thread_id;
+            Some(f)
         }
         EventPayload::UserMessageReceived {
             turn_id,
@@ -1168,7 +2434,11 @@ pub fn event_to_stream_frame(state: &KernelState, ev: &EventEnvelope) -> Option<
             text,
             ..
         } => {
-            let msg = serde_json::json!({
+            let mut f = StreamFrame::empty("message");
+            f.global_seq = Some(ev.global_seq);
+            f.thread_id = ev.thread_id;
+            f.turn_id = Some(*turn_id);
+            f.message = Some(serde_json::json!({
                 "message_id": message_id,
                 "thread_id": ev.thread_id,
                 "turn_id": turn_id,
@@ -1178,21 +2448,8 @@ pub fn event_to_stream_frame(state: &KernelState, ev: &EventEnvelope) -> Option<
                 "model": null,
                 "stream_seq": ev.stream_seq.unwrap_or(0),
                 "created_at_ms": ev.occurred_at_ms,
-            });
-            Some(StreamFrame {
-                kind: "message".to_string(),
-                global_seq: Some(ev.global_seq),
-                thread_id: ev.thread_id,
-                turn_id: Some(*turn_id),
-                delta: None,
-                state: None,
-                reason: None,
-                message: Some(msg),
-                tool_call: None,
-                server: None,
-                tool: None,
-                rule: None,
-            })
+            }));
+            Some(f)
         }
         EventPayload::AssistantMessageCompleted {
             turn_id,
@@ -1202,7 +2459,11 @@ pub fn event_to_stream_frame(state: &KernelState, ev: &EventEnvelope) -> Option<
             model,
             ..
         } => {
-            let msg = serde_json::json!({
+            let mut f = StreamFrame::empty("message");
+            f.global_seq = Some(ev.global_seq);
+            f.thread_id = ev.thread_id;
+            f.turn_id = Some(*turn_id);
+            f.message = Some(serde_json::json!({
                 "message_id": message_id,
                 "thread_id": ev.thread_id,
                 "turn_id": turn_id,
@@ -1212,81 +2473,105 @@ pub fn event_to_stream_frame(state: &KernelState, ev: &EventEnvelope) -> Option<
                 "model": model,
                 "stream_seq": ev.stream_seq.unwrap_or(0),
                 "created_at_ms": ev.occurred_at_ms,
-            });
-            Some(StreamFrame {
-                kind: "message".to_string(),
-                global_seq: Some(ev.global_seq),
-                thread_id: ev.thread_id,
-                turn_id: Some(*turn_id),
-                delta: None,
-                state: None,
-                reason: None,
-                message: Some(msg),
-                tool_call: None,
-                server: None,
-                tool: None,
-                rule: None,
-            })
+            }));
+            Some(f)
         }
         EventPayload::TurnStateChanged {
             turn_id,
             to,
             reason,
             ..
-        } => Some(StreamFrame {
-            kind: "turn_state".to_string(),
-            global_seq: Some(ev.global_seq),
-            thread_id: ev.thread_id,
-            turn_id: Some(*turn_id),
-            delta: None,
-            state: Some(*to),
-            reason: reason.clone(),
-            message: None,
-            tool_call: None,
-            server: None,
-            tool: None,
-            rule: None,
-        }),
+        } => {
+            let mut f = StreamFrame::empty("turn_state");
+            f.global_seq = Some(ev.global_seq);
+            f.thread_id = ev.thread_id;
+            f.turn_id = Some(*turn_id);
+            f.state = Some(*to);
+            f.reason = reason.clone();
+            Some(f)
+        }
+        EventPayload::SteeringInjected {
+            turn_id, directive, ..
+        } => {
+            let mut f = StreamFrame::empty("turn_steered");
+            f.global_seq = Some(ev.global_seq);
+            f.thread_id = ev.thread_id;
+            f.turn_id = Some(*turn_id);
+            f.reason = Some(directive.clone());
+            Some(f)
+        }
         EventPayload::ToolCallRequested { call_id, .. }
         | EventPayload::ToolCallTransition { call_id, .. } => {
-            let tc = state
+            let mut f = StreamFrame::empty("tool_call");
+            f.global_seq = Some(ev.global_seq);
+            f.thread_id = ev.thread_id;
+            f.turn_id = state.tool_calls.get(call_id).map(|r| r.turn_id);
+            f.tool_call = state
                 .tool_calls
                 .get(call_id)
                 .and_then(|rec| serde_json::to_value(rec).ok());
-            Some(StreamFrame {
-                kind: "tool_call".to_string(),
-                global_seq: Some(ev.global_seq),
-                thread_id: ev.thread_id,
-                turn_id: state.tool_calls.get(call_id).map(|r| r.turn_id),
-                delta: None,
-                state: None,
-                reason: None,
-                message: None,
-                tool_call: tc,
-                server: None,
-                tool: None,
-                rule: None,
-            })
+            Some(f)
+        }
+        EventPayload::OutboxIntentStaged { intent_id, .. }
+        | EventPayload::ApprovalTransition { intent_id, .. }
+        | EventPayload::OutboxTransition { intent_id, .. } => {
+            let mut f = StreamFrame::empty("approval_updated");
+            f.global_seq = Some(ev.global_seq);
+            f.thread_id = ev.thread_id;
+            f.approval = state
+                .outbox_intents
+                .get(intent_id)
+                .and_then(|rec| serde_json::to_value(rec).ok());
+            Some(f)
+        }
+        EventPayload::WorkGraphNodeAdded {
+            turn_id, node_id, ..
+        }
+        | EventPayload::WorkGraphNodeTransition {
+            turn_id, node_id, ..
+        }
+        | EventPayload::WorkGraphNodePromoted { turn_id, node_id }
+        | EventPayload::WorkGraphNodeSteered {
+            turn_id, node_id, ..
+        } => {
+            let mut f = StreamFrame::empty("work_node_updated");
+            f.global_seq = Some(ev.global_seq);
+            f.thread_id = ev.thread_id;
+            f.turn_id = Some(*turn_id);
+            f.work_node = state
+                .task_nodes
+                .get(node_id)
+                .and_then(|rec| serde_json::to_value(rec).ok());
+            Some(f)
+        }
+        EventPayload::WorkGraphEdgeAdded {
+            turn_id, from, to, ..
+        }
+        | EventPayload::WorkGraphEdgeSatisfied { turn_id, from, to } => {
+            let mut f = StreamFrame::empty("work_edge_updated");
+            f.global_seq = Some(ev.global_seq);
+            f.thread_id = ev.thread_id;
+            f.turn_id = Some(*turn_id);
+            f.work_edge = state
+                .task_edges
+                .get(&(*from, *to))
+                .and_then(|rec| serde_json::to_value(rec).ok());
+            Some(f)
         }
         EventPayload::SecurityPolicyViolation {
             attempted_server,
             attempted_tool,
             rule,
             ..
-        } => Some(StreamFrame {
-            kind: "security_violation".to_string(),
-            global_seq: Some(ev.global_seq),
-            thread_id: ev.thread_id,
-            turn_id: None,
-            delta: None,
-            state: None,
-            reason: None,
-            message: None,
-            tool_call: None,
-            server: Some(attempted_server.clone()),
-            tool: Some(attempted_tool.clone()),
-            rule: Some(rule.clone()),
-        }),
+        } => {
+            let mut f = StreamFrame::empty("security_violation");
+            f.global_seq = Some(ev.global_seq);
+            f.thread_id = ev.thread_id;
+            f.server = Some(attempted_server.clone());
+            f.tool = Some(attempted_tool.clone());
+            f.rule = Some(rule.clone());
+            Some(f)
+        }
         _ => None,
     }
 }
@@ -1294,35 +2579,22 @@ pub fn event_to_stream_frame(state: &KernelState, ev: &EventEnvelope) -> Option<
 pub fn event_to_replay_frame(ev: &EventEnvelope) -> Option<StreamFrame> {
     match &ev.payload {
         EventPayload::ThreadCreated { .. } | EventPayload::ThreadArchived { .. } => {
-            Some(StreamFrame {
-                kind: "thread_updated".to_string(),
-                global_seq: Some(ev.global_seq),
-                thread_id: ev.thread_id,
-                turn_id: None,
-                delta: None,
-                state: None,
-                reason: None,
-                message: None,
-                tool_call: None,
-                server: None,
-                tool: None,
-                rule: None,
-            })
+            let mut f = StreamFrame::empty("thread_updated");
+            f.global_seq = Some(ev.global_seq);
+            f.thread_id = ev.thread_id;
+            Some(f)
         }
         EventPayload::UserMessageReceived {
             turn_id,
             message_id,
             text,
             ..
-        } => Some(StreamFrame {
-            kind: "message".to_string(),
-            global_seq: Some(ev.global_seq),
-            thread_id: ev.thread_id,
-            turn_id: Some(*turn_id),
-            delta: None,
-            state: None,
-            reason: None,
-            message: Some(serde_json::json!({
+        } => {
+            let mut f = StreamFrame::empty("message");
+            f.global_seq = Some(ev.global_seq);
+            f.thread_id = ev.thread_id;
+            f.turn_id = Some(*turn_id);
+            f.message = Some(serde_json::json!({
                 "message_id": message_id,
                 "thread_id": ev.thread_id,
                 "turn_id": turn_id,
@@ -1332,12 +2604,9 @@ pub fn event_to_replay_frame(ev: &EventEnvelope) -> Option<StreamFrame> {
                 "model": null,
                 "stream_seq": ev.stream_seq.unwrap_or(0),
                 "created_at_ms": ev.occurred_at_ms,
-            })),
-            tool_call: None,
-            server: None,
-            tool: None,
-            rule: None,
-        }),
+            }));
+            Some(f)
+        }
         EventPayload::AssistantMessageCompleted {
             turn_id,
             message_id,
@@ -1345,15 +2614,12 @@ pub fn event_to_replay_frame(ev: &EventEnvelope) -> Option<StreamFrame> {
             harness,
             model,
             ..
-        } => Some(StreamFrame {
-            kind: "message".to_string(),
-            global_seq: Some(ev.global_seq),
-            thread_id: ev.thread_id,
-            turn_id: Some(*turn_id),
-            delta: None,
-            state: None,
-            reason: None,
-            message: Some(serde_json::json!({
+        } => {
+            let mut f = StreamFrame::empty("message");
+            f.global_seq = Some(ev.global_seq);
+            f.thread_id = ev.thread_id;
+            f.turn_id = Some(*turn_id);
+            f.message = Some(serde_json::json!({
                 "message_id": message_id,
                 "thread_id": ev.thread_id,
                 "turn_id": turn_id,
@@ -1363,51 +2629,128 @@ pub fn event_to_replay_frame(ev: &EventEnvelope) -> Option<StreamFrame> {
                 "model": model,
                 "stream_seq": ev.stream_seq.unwrap_or(0),
                 "created_at_ms": ev.occurred_at_ms,
-            })),
-            tool_call: None,
-            server: None,
-            tool: None,
-            rule: None,
-        }),
+            }));
+            Some(f)
+        }
         EventPayload::TurnStateChanged {
             turn_id,
             to,
             reason,
             ..
-        } => Some(StreamFrame {
-            kind: "turn_state".to_string(),
-            global_seq: Some(ev.global_seq),
-            thread_id: ev.thread_id,
-            turn_id: Some(*turn_id),
-            delta: None,
-            state: Some(*to),
-            reason: reason.clone(),
-            message: None,
-            tool_call: None,
-            server: None,
-            tool: None,
-            rule: None,
-        }),
+        } => {
+            let mut f = StreamFrame::empty("turn_state");
+            f.global_seq = Some(ev.global_seq);
+            f.thread_id = ev.thread_id;
+            f.turn_id = Some(*turn_id);
+            f.state = Some(*to);
+            f.reason = reason.clone();
+            Some(f)
+        }
+        EventPayload::OutboxIntentStaged { intent_id, .. }
+        | EventPayload::ApprovalTransition { intent_id, .. }
+        | EventPayload::OutboxTransition { intent_id, .. } => {
+            let mut f = StreamFrame::empty("approval_updated");
+            f.global_seq = Some(ev.global_seq);
+            f.thread_id = ev.thread_id;
+            f.approval = Some(serde_json::json!({ "intent_id": intent_id }));
+            Some(f)
+        }
+        EventPayload::WorkGraphNodeAdded {
+            turn_id, node_id, ..
+        }
+        | EventPayload::WorkGraphNodeTransition {
+            turn_id, node_id, ..
+        } => {
+            let mut f = StreamFrame::empty("work_node_updated");
+            f.global_seq = Some(ev.global_seq);
+            f.thread_id = ev.thread_id;
+            f.turn_id = Some(*turn_id);
+            f.work_node = Some(serde_json::json!({ "node_id": node_id }));
+            Some(f)
+        }
         EventPayload::SecurityPolicyViolation {
             attempted_server,
             attempted_tool,
             rule,
             ..
-        } => Some(StreamFrame {
-            kind: "security_violation".to_string(),
-            global_seq: Some(ev.global_seq),
-            thread_id: ev.thread_id,
-            turn_id: None,
-            delta: None,
-            state: None,
-            reason: None,
-            message: None,
-            tool_call: None,
-            server: Some(attempted_server.clone()),
-            tool: Some(attempted_tool.clone()),
-            rule: Some(rule.clone()),
-        }),
+        } => {
+            let mut f = StreamFrame::empty("security_violation");
+            f.global_seq = Some(ev.global_seq);
+            f.thread_id = ev.thread_id;
+            f.server = Some(attempted_server.clone());
+            f.tool = Some(attempted_tool.clone());
+            f.rule = Some(rule.clone());
+            Some(f)
+        }
         _ => None,
+    }
+}
+
+/// Extracts and parses a `CriticVerdict` JSON object from raw critic model output,
+/// supporting plain JSON, markdown code fences (e.g. ```json ... ```), and prose-wrapped JSON.
+pub(crate) fn extract_critic_verdict(raw: &str) -> Result<CriticVerdict, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("critic returned empty output".to_string());
+    }
+    if let Ok(verdict) = serde_json::from_str::<CriticVerdict>(trimmed) {
+        return Ok(verdict);
+    }
+
+    // 1. Inspect markdown fenced code blocks first (```json ... ``` or ``` ... ```)
+    let mut rest = trimmed;
+    while let Some(start) = rest.find("```") {
+        let after_ticks = &rest[start + 3..];
+        let Some(newline_pos) = after_ticks.find('\n') else {
+            break;
+        };
+        let body_start = &after_ticks[newline_pos + 1..];
+        let Some(end) = body_start.find("```") else {
+            break;
+        };
+        let block = body_start[..end].trim();
+        if let Ok(verdict) = serde_json::from_str::<CriticVerdict>(block) {
+            return Ok(verdict);
+        }
+        rest = &body_start[end + 3..];
+    }
+
+    // 2. Scan for a JSON object embedded in surrounding prose
+    for (idx, _) in trimmed.match_indices('{') {
+        let mut stream =
+            serde_json::Deserializer::from_str(&trimmed[idx..]).into_iter::<CriticVerdict>();
+        if let Some(Ok(verdict)) = stream.next() {
+            return Ok(verdict);
+        }
+    }
+
+    Err(format!(
+        "failed to parse CriticVerdict JSON from output: {}",
+        trimmed.chars().take(240).collect::<String>()
+    ))
+}
+
+/// Resolves the final `CriticVerdict` from a cross-family critic execution result.
+/// Always fails closed (`CriticVerdict::EscalateToUser`) on parse failure or backend error
+/// instead of stamping `Pass`.
+pub(crate) fn resolve_critic_verdict(result: Result<&str, &str>) -> CriticVerdict {
+    match result {
+        Ok(raw) => match extract_critic_verdict(raw) {
+            Ok(verdict) => verdict,
+            Err(parse_err) => CriticVerdict::EscalateToUser {
+                reason: "critic_output_unparseable".to_string(),
+                risk_summary: format!(
+                    "Cross-family critic returned non-JSON or malformed output; failing closed for user review ({parse_err})"
+                ),
+            },
+        },
+        Err(backend_err) => CriticVerdict::EscalateToUser {
+            reason: "critic_backend_error".to_string(),
+            risk_summary: format!(
+                "Cross-family critic backend failed; failing closed for user review ({})",
+                backend_err.chars().take(240).collect::<String>()
+            ),
+        },
     }
 }
 
@@ -1425,7 +2768,8 @@ mod tests {
     use tempfile::tempdir;
 
     fn rehydrate_from_storage(storage: &Storage, cfg: &MeridianConfig) -> KernelState {
-        let mut state = KernelState::new(0, cfg.mcp.allowed_servers.clone(), cfg.mcp.read_only_mode);
+        let mut state =
+            KernelState::new(0, cfg.mcp.allowed_servers.clone(), cfg.mcp.read_only_mode);
         storage.hydrate_kernel(&mut state).unwrap();
         state
     }
@@ -1443,7 +2787,6 @@ mod tests {
         let scrubber = Arc::new(SecretScrubber::new());
         let runtime = RuntimeHandle::spawn(cfg.clone(), storage.clone(), mcp, scrubber).unwrap();
 
-        // 1. Baseline committed state: one thread created (global_seq = 1, next_global_seq = 2)
         let thread_id = runtime
             .create_thread("Baseline".into(), ModelTier::T1Balanced, HarnessKind::Mock)
             .await
@@ -1454,7 +2797,6 @@ mod tests {
         assert_eq!(before.threads.len(), 1);
         assert_eq!(before.canonical_hash(), hydrated_before.canonical_hash());
 
-        // 2. Sabotage SQLite commits deterministically via a BEFORE INSERT trigger on events
         let db_path = storage.db_path().expect("file-backed sqlite path");
         let sabotage_conn = Connection::open(db_path).unwrap();
         sabotage_conn
@@ -1467,25 +2809,24 @@ mod tests {
             )
             .unwrap();
 
-        // 3. RuntimeActor::apply_step path: create_thread must fail and leave kernel_state intact
         let err = runtime
-            .create_thread("Should Fail".into(), ModelTier::T1Balanced, HarnessKind::Mock)
+            .create_thread(
+                "Should Fail".into(),
+                ModelTier::T1Balanced,
+                HarnessKind::Mock,
+            )
             .await
             .expect_err("commit_events must fail while trigger is installed");
         assert!(matches!(err, RuntimeError::Storage(_)));
 
         let after_step_fail = runtime.kernel_state_snapshot().await.unwrap();
         let hydrated_after_step_fail = rehydrate_from_storage(&storage, &cfg);
-        assert_eq!(after_step_fail.next_global_seq, before.next_global_seq);
-        assert_eq!(after_step_fail.threads, before.threads);
-        assert_eq!(after_step_fail.turns, before.turns);
         assert_eq!(after_step_fail.canonical_hash(), before.canonical_hash());
         assert_eq!(
             after_step_fail.canonical_hash(),
             hydrated_after_step_fail.canonical_hash()
         );
 
-        // 4. RuntimeActor::handle_standalone_tool path: ephemeral turn commit failure must also leave kernel_state intact
         let tool_err = runtime
             .execute_read_only_tool(
                 thread_id,
@@ -1499,17 +2840,12 @@ mod tests {
 
         let after_tool_fail = runtime.kernel_state_snapshot().await.unwrap();
         let hydrated_after_tool_fail = rehydrate_from_storage(&storage, &cfg);
-        assert_eq!(after_tool_fail.next_global_seq, before.next_global_seq);
-        assert_eq!(after_tool_fail.threads, before.threads);
-        assert_eq!(after_tool_fail.turns, before.turns);
         assert_eq!(after_tool_fail.canonical_hash(), before.canonical_hash());
         assert_eq!(
             after_tool_fail.canonical_hash(),
             hydrated_after_tool_fail.canonical_hash()
         );
 
-        // 5. Also verify handle_standalone_tool's RequestToolCall commit path when SubmitUserMessage succeeds
-        //    but RequestToolCall fails to commit.
         sabotage_conn
             .execute_batch(
                 "DROP TRIGGER fail_events_insert;
@@ -1537,15 +2873,10 @@ mod tests {
         let hydrated_after_tool_req_fail = rehydrate_from_storage(&storage, &cfg);
         assert!(after_tool_req_fail.tool_calls.is_empty());
         assert_eq!(
-            after_tool_req_fail.next_global_seq,
-            hydrated_after_tool_req_fail.next_global_seq
-        );
-        assert_eq!(
             after_tool_req_fail.canonical_hash(),
             hydrated_after_tool_req_fail.canonical_hash()
         );
 
-        // 6. Remove trigger and verify subsequent commits continue with contiguous global_seq
         sabotage_conn
             .execute_batch("DROP TRIGGER fail_tool_request_insert;")
             .unwrap();
@@ -1561,5 +2892,422 @@ mod tests {
         assert_eq!(final_live.canonical_hash(), final_hydrated.canonical_hash());
 
         runtime.shutdown().await;
+    }
+
+    #[test]
+    fn critic_verdict_parses_plain_fenced_and_prose_wrapped_json() {
+        let plain = r#"{"verdict":"pass","confidence_bps":9300,"notes":"verified cleanly"}"#;
+        assert_eq!(
+            resolve_critic_verdict(Ok(plain)),
+            CriticVerdict::Pass {
+                confidence_bps: 9300,
+                notes: "verified cleanly".to_string(),
+            }
+        );
+
+        let fenced = concat!(
+            "Here is my independent review:\n\n",
+            "```json\n",
+            "{\n",
+            "  \"verdict\": \"revise\",\n",
+            "  \"issues\": [{\"severity\": \"high\", \"summary\": \"Missing rollback check\"}],\n",
+            "  \"retry_budget_ok\": true\n",
+            "}\n",
+            "```\n\n",
+            "Please fix before shipping."
+        );
+        match resolve_critic_verdict(Ok(fenced)) {
+            CriticVerdict::Revise {
+                issues,
+                retry_budget_ok,
+            } => {
+                assert!(retry_budget_ok);
+                assert_eq!(issues.len(), 1);
+                assert_eq!(issues[0].severity, "high");
+                assert_eq!(issues[0].summary, "Missing rollback check");
+            }
+            other => panic!("expected Revise verdict from fenced JSON, got {other:?}"),
+        }
+
+        let prose_wrapped = "Note {context}: after auditing I conclude {\"verdict\":\"pass\",\"confidence_bps\":8900,\"notes\":\"handles {braces} safely\"} — end of review.";
+        assert_eq!(
+            resolve_critic_verdict(Ok(prose_wrapped)),
+            CriticVerdict::Pass {
+                confidence_bps: 8900,
+                notes: "handles {braces} safely".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn critic_verdict_fails_closed_on_malformed_output_and_backend_error() {
+        for bad in [
+            "",
+            "Looks great to me, ship it!",
+            "```json\n{\"verdict\":\"pass\",\"confidence_bps\":\"bad-type\"}\n```",
+            "{\"verdict\":\"unknown_variant\"}",
+        ] {
+            match resolve_critic_verdict(Ok(bad)) {
+                CriticVerdict::EscalateToUser {
+                    reason,
+                    risk_summary,
+                } => {
+                    assert_eq!(reason, "critic_output_unparseable");
+                    assert!(
+                        risk_summary.contains("failing closed"),
+                        "missing fail-closed note: {risk_summary}"
+                    );
+                }
+                other => panic!("malformed output {bad:?} must fail closed, got {other:?}"),
+            }
+        }
+
+        match resolve_critic_verdict(Err("upstream 503 service unavailable")) {
+            CriticVerdict::EscalateToUser {
+                reason,
+                risk_summary,
+            } => {
+                assert_eq!(reason, "critic_backend_error");
+                assert!(risk_summary.contains("failing closed"));
+                assert!(risk_summary.contains("503"));
+            }
+            other => panic!("backend error must fail closed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn periodic_ticker_expires_pending_approval_without_manual_input() {
+        let dir = tempdir().unwrap();
+        let mut cfg = MeridianConfig::default();
+        cfg.data_dir = dir.path().to_path_buf();
+        cfg.harness.primary = HarnessKind::Mock;
+        cfg.mcp.token_path = dir.path().join("no-token");
+        cfg.mcp.read_only_mode = false;
+
+        let storage = Storage::open(&cfg.data_dir).unwrap();
+        let mcp = McpMuxClient::from_config(&cfg.mcp).unwrap();
+        let runtime =
+            RuntimeHandle::spawn(cfg, storage.clone(), mcp, Arc::new(SecretScrubber::new()))
+                .unwrap();
+
+        let thread_id = runtime
+            .create_thread(
+                "Expiry Ticker".into(),
+                ModelTier::T1Balanced,
+                HarnessKind::Mock,
+            )
+            .await
+            .unwrap();
+        let staged = runtime
+            .stage_outbox_intent(
+                thread_id,
+                None,
+                "slack".into(),
+                "conversations_add_message".into(),
+                r##"{"channel":"#ops","text":"auto-expire test"}"##.into(),
+                Some(1_000),
+            )
+            .await
+            .unwrap();
+        assert_eq!(staged.approval_state, ApprovalState::PendingReview);
+        assert_eq!(staged.outbox_state, OutboxState::Staged);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let expired = loop {
+            let cur = storage
+                .get_outbox_intent(staged.intent_id)
+                .unwrap()
+                .unwrap();
+            if cur.approval_state == ApprovalState::Expired {
+                break cur;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for periodic ExpireApprovals; state={:?}/{:?}",
+                cur.approval_state,
+                cur.outbox_state
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert_eq!(expired.approval_state, ApprovalState::Expired);
+        assert_eq!(expired.outbox_state, OutboxState::Cancelled);
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn periodic_ticker_reclaims_retry_backoff_and_recovers_across_restart() {
+        use axum::{Router, routing::post};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dr_calls = Arc::new(AtomicUsize::new(0));
+        let slack_calls = Arc::new(AtomicUsize::new(0));
+        let dr_calls_srv = dr_calls.clone();
+        let slack_calls_srv = slack_calls.clone();
+
+        let mux = Router::new().route(
+            "/{server}/mcp",
+            post(move |axum::Json(req): axum::Json<Value>| {
+                let dr_calls = dr_calls_srv.clone();
+                let slack_calls = slack_calls_srv.clone();
+                async move {
+                    if req["method"] == "initialize" {
+                        return axum::Json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": { "protocolVersion": "2025-03-26" }
+                        }));
+                    }
+                    let tool_name = req["params"]["name"].as_str().unwrap_or("");
+                    if tool_name == "createDRReadinessRun" {
+                        // Fail attempt 1 & attempt 3 (first attempt of each intent) with isError,
+                        // succeed on attempts 2 & 4 (the retries)!
+                        let n = dr_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        if n % 2 == 1 {
+                            return axum::Json(serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "result": {
+                                    "isError": true,
+                                    "content": [{ "type": "text", "text": "503 temporary backend error" }]
+                                }
+                            }));
+                        }
+                        return axum::Json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": {
+                                "isError": false,
+                                "content": [{ "type": "text", "text": format!("dr-run-confirmed-{n}") }]
+                            }
+                        }));
+                    }
+                    if tool_name == "conversations_add_message" {
+                        slack_calls.fetch_add(1, Ordering::SeqCst);
+                        return axum::Json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": {
+                                "isError": true,
+                                "content": [{ "type": "text", "text": "500 non-idempotent error" }]
+                            }
+                        }));
+                    }
+                    axum::Json(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": { "isError": true, "content": [{ "type": "text", "text": "unknown tool" }] }
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mux_addr = listener.local_addr().unwrap();
+        let mux_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, mux).await;
+        });
+
+        let dir = tempdir().unwrap();
+        let mut cfg = MeridianConfig::default();
+        cfg.data_dir = dir.path().to_path_buf();
+        cfg.harness.primary = HarnessKind::Mock;
+        cfg.mcp.token_path = dir.path().join("no-token");
+        cfg.mcp.base_url = format!("http://{mux_addr}");
+        cfg.mcp.read_only_mode = false;
+
+        let storage = Storage::open(&cfg.data_dir).unwrap();
+        let mcp = McpMuxClient::from_config(&cfg.mcp).unwrap();
+        let runtime = RuntimeHandle::spawn(
+            cfg.clone(),
+            storage.clone(),
+            mcp.clone(),
+            Arc::new(SecretScrubber::new()),
+        )
+        .unwrap();
+
+        let thread_id = runtime
+            .create_thread(
+                "RetryBackoff Runtime".into(),
+                ModelTier::T1Balanced,
+                HarnessKind::Mock,
+            )
+            .await
+            .unwrap();
+
+        // 1. In-process periodic ticker sweeps due RetryBackoff intent and confirms on attempt 2
+        let intent1 = runtime
+            .stage_outbox_intent(
+                thread_id,
+                None,
+                "deployer".into(),
+                "createDRReadinessRun".into(),
+                r#"{"env":"staging","run":1}"#.into(),
+                None,
+            )
+            .await
+            .unwrap();
+        runtime
+            .approve_intent(
+                intent1.intent_id,
+                intent1.payload_blake3,
+                intent1.revision,
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Wait for attempt 1 to fail into RetryBackoff
+        let deadline_backoff = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let cur = storage
+                .get_outbox_intent(intent1.intent_id)
+                .unwrap()
+                .unwrap();
+            if cur.outbox_state == OutboxState::RetryBackoff {
+                assert_eq!(cur.attempts, 1);
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline_backoff,
+                "expected RetryBackoff after first transient failure; got {:?}",
+                cur.outbox_state
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // Wait for periodic ticker to re-claim after 2s backoff and confirm on attempt 2
+        let deadline_confirm = tokio::time::Instant::now() + Duration::from_secs(6);
+        let final1 = loop {
+            let cur = storage
+                .get_outbox_intent(intent1.intent_id)
+                .unwrap()
+                .unwrap();
+            if cur.outbox_state == OutboxState::Confirmed {
+                break cur;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline_confirm,
+                "timed out waiting for ticker to retry RetryBackoff intent; got {:?}",
+                cur.outbox_state
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert_eq!(final1.attempts, 2);
+
+        // 2. Non-idempotent tool (`slack.conversations_add_message`) must NEVER be blind-retried
+        let non_idem = runtime
+            .stage_outbox_intent(
+                thread_id,
+                None,
+                "slack".into(),
+                "conversations_add_message".into(),
+                r##"{"channel":"#ops","text":"no blind retry"}"##.into(),
+                None,
+            )
+            .await
+            .unwrap();
+        runtime
+            .approve_intent(
+                non_idem.intent_id,
+                non_idem.payload_blake3,
+                non_idem.revision,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        let deadline_non_idem = tokio::time::Instant::now() + Duration::from_secs(3);
+        let final_non_idem = loop {
+            let cur = storage
+                .get_outbox_intent(non_idem.intent_id)
+                .unwrap()
+                .unwrap();
+            if cur.outbox_state == OutboxState::DeadLettered {
+                break cur;
+            }
+            assert_ne!(cur.outbox_state, OutboxState::RetryBackoff);
+            assert!(
+                tokio::time::Instant::now() < deadline_non_idem,
+                "expected non-idempotent failure to reconcile -> DeadLettered; got {:?}",
+                cur.outbox_state
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(final_non_idem.attempts, 1);
+        assert_eq!(slack_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Simulated daemon restart while intent2 is in RetryBackoff -> CrashRecover + ticker confirm it!
+        let intent2 = runtime
+            .stage_outbox_intent(
+                thread_id,
+                None,
+                "deployer".into(),
+                "createDRReadinessRun".into(),
+                r#"{"env":"staging","run":2}"#.into(),
+                None,
+            )
+            .await
+            .unwrap();
+        runtime
+            .approve_intent(
+                intent2.intent_id,
+                intent2.payload_blake3,
+                intent2.revision,
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let deadline_backoff2 = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let cur = storage
+                .get_outbox_intent(intent2.intent_id)
+                .unwrap()
+                .unwrap();
+            if cur.outbox_state == OutboxState::RetryBackoff {
+                assert_eq!(cur.attempts, 1);
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline_backoff2,
+                "expected intent2 RetryBackoff before restart; got {:?}",
+                cur.outbox_state
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // Simulate daemon restart while intent2 sits in RetryBackoff
+        runtime.shutdown().await;
+        let storage2 = Storage::open(&cfg.data_dir).unwrap();
+        let runtime2 = RuntimeHandle::spawn(
+            cfg.clone(),
+            storage2.clone(),
+            mcp,
+            Arc::new(SecretScrubber::new()),
+        )
+        .unwrap();
+
+        let deadline_confirm2 = tokio::time::Instant::now() + Duration::from_secs(6);
+        let final2 = loop {
+            let cur = storage2
+                .get_outbox_intent(intent2.intent_id)
+                .unwrap()
+                .unwrap();
+            if cur.outbox_state == OutboxState::Confirmed {
+                break cur;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline_confirm2,
+                "timed out waiting for restarted runtime to recover & confirm RetryBackoff intent; got {:?}",
+                cur.outbox_state
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert_eq!(final2.attempts, 2);
+
+        runtime2.shutdown().await;
+        mux_task.abort();
     }
 }

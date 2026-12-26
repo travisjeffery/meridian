@@ -137,4 +137,135 @@ impl BudgetUsage {
         self.cost_microdollars = self.cost_microdollars.saturating_add(cost_microdollars);
         self.elapsed_wall_clock_ms = self.elapsed_wall_clock_ms.max(elapsed_wall_clock_ms);
     }
+
+    /// Atomically carves a child `BudgetEnvelope` lease from parent's remaining balance
+    /// enforcing conservation invariant: `spent + reserved <= limit` (docs/DESIGN.md §4.5).
+    pub fn carve_lease(
+        &mut self,
+        parent_limit: &BudgetEnvelope,
+        lease: &BudgetEnvelope,
+    ) -> Result<(), BudgetError> {
+        let mut next = *self;
+        next.reserved_input_tokens = next
+            .reserved_input_tokens
+            .saturating_add(lease.max_input_tokens);
+        next.reserved_output_tokens = next
+            .reserved_output_tokens
+            .saturating_add(lease.max_output_tokens);
+        next.reserved_cost_microdollars = next
+            .reserved_cost_microdollars
+            .saturating_add(lease.max_cost_microdollars);
+        next.reserved_tool_calls = next
+            .reserved_tool_calls
+            .saturating_add(lease.max_tool_calls);
+        next.check_within(parent_limit)?;
+        *self = next;
+        Ok(())
+    }
+
+    /// Releases a child's `BudgetEnvelope` lease and charges only its actual spent usage,
+    /// refunding `lease - actual_spent` back to the parent's available balance.
+    pub fn settle_lease(&mut self, lease: &BudgetEnvelope, actual: &BudgetUsage) {
+        self.reserved_input_tokens = self
+            .reserved_input_tokens
+            .saturating_sub(lease.max_input_tokens);
+        self.reserved_output_tokens = self
+            .reserved_output_tokens
+            .saturating_sub(lease.max_output_tokens);
+        self.reserved_cost_microdollars = self
+            .reserved_cost_microdollars
+            .saturating_sub(lease.max_cost_microdollars);
+        self.reserved_tool_calls = self
+            .reserved_tool_calls
+            .saturating_sub(lease.max_tool_calls);
+
+        // Clamp charged spend to the lease ceiling so conservation holds strictly
+        self.input_tokens = self
+            .input_tokens
+            .saturating_add(actual.input_tokens.min(lease.max_input_tokens));
+        self.cached_input_tokens = self
+            .cached_input_tokens
+            .saturating_add(actual.cached_input_tokens);
+        self.output_tokens = self
+            .output_tokens
+            .saturating_add(actual.output_tokens.min(lease.max_output_tokens));
+        self.cost_microdollars = self
+            .cost_microdollars
+            .saturating_add(actual.cost_microdollars.min(lease.max_cost_microdollars));
+        self.tool_calls = self
+            .tool_calls
+            .saturating_add(actual.tool_calls.min(lease.max_tool_calls));
+        self.elapsed_wall_clock_ms = self.elapsed_wall_clock_ms.max(actual.elapsed_wall_clock_ms);
+    }
+
+    /// True if any budget dimension has reached or exceeded 80% utilization.
+    pub fn is_warning_threshold(&self, limit: &BudgetEnvelope) -> bool {
+        let over_80 =
+            |used: u64, cap: u64| cap > 0 && used.saturating_mul(100) >= cap.saturating_mul(80);
+        over_80(
+            self.input_tokens.saturating_add(self.reserved_input_tokens),
+            limit.max_input_tokens,
+        ) || over_80(
+            self.output_tokens
+                .saturating_add(self.reserved_output_tokens),
+            limit.max_output_tokens,
+        ) || over_80(
+            self.cost_microdollars
+                .saturating_add(self.reserved_cost_microdollars),
+            limit.max_cost_microdollars,
+        ) || over_80(
+            self.tool_calls.saturating_add(self.reserved_tool_calls) as u64,
+            limit.max_tool_calls as u64,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_lease_carve_and_refund_preserves_conservation() {
+        let parent_limit = BudgetEnvelope {
+            max_input_tokens: 10_000,
+            max_output_tokens: 2_000,
+            max_cost_microdollars: 100_000,
+            max_wall_clock_ms: 60_000,
+            max_tool_calls: 10,
+            max_recursion_depth: 3,
+            max_concurrent_workers: 4,
+        };
+        let child_lease = BudgetEnvelope {
+            max_input_tokens: 4_000,
+            max_output_tokens: 800,
+            max_cost_microdollars: 40_000,
+            max_wall_clock_ms: 30_000,
+            max_tool_calls: 4,
+            max_recursion_depth: 2,
+            max_concurrent_workers: 2,
+        };
+
+        let mut usage = BudgetUsage::default();
+        usage.carve_lease(&parent_limit, &child_lease).unwrap();
+        usage.carve_lease(&parent_limit, &child_lease).unwrap();
+        // Third lease of 4000 would exceed 10000 -> rejected
+        assert!(usage.carve_lease(&parent_limit, &child_lease).is_err());
+
+        // Settle first child with partial usage -> refunds unused portion
+        let actual = BudgetUsage {
+            input_tokens: 1_200,
+            output_tokens: 200,
+            cost_microdollars: 12_000,
+            tool_calls: 1,
+            ..Default::default()
+        };
+        usage.settle_lease(&child_lease, &actual);
+        assert_eq!(usage.input_tokens, 1_200);
+        assert_eq!(usage.reserved_input_tokens, 4_000);
+        assert_eq!(usage.tool_calls, 1);
+        assert_eq!(usage.reserved_tool_calls, 4);
+        // Now a third lease fits cleanly!
+        usage.carve_lease(&parent_limit, &child_lease).unwrap();
+        assert!(usage.check_within(&parent_limit).is_ok());
+    }
 }

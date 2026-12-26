@@ -1,4 +1,4 @@
-use crate::{HarnessKind, ModelTier};
+use crate::{HarnessKind, ModelTier, NotificationPolicyConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -89,6 +89,8 @@ pub struct MeridianConfig {
     pub harness: HarnessConfig,
     #[serde(default)]
     pub mcp: McpConfig,
+    #[serde(default)]
+    pub notifications: NotificationPolicyConfig,
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
 }
@@ -100,6 +102,7 @@ impl Default for MeridianConfig {
             auth: AuthConfig::default(),
             harness: HarnessConfig::default(),
             mcp: McpConfig::default(),
+            notifications: NotificationPolicyConfig::default(),
             data_dir: default_data_dir(),
         }
     }
@@ -137,7 +140,7 @@ impl Default for ServerConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthConfig {
     /// Optional expected Tailscale-User-Login header value when served via tailscale serve.
     /// When None (e.g. direct local loopback dev), loopback requests are accepted with session cookie.
@@ -146,6 +149,33 @@ pub struct AuthConfig {
     /// Require CSRF header on mutating API calls.
     #[serde(default = "default_true")]
     pub require_csrf: bool,
+    /// Require valid `meridian_session` cookie on all API requests (other than `/api/v1/health`).
+    /// Note: browser-originated requests (`Origin` or `Sec-Fetch-Site`) and any supplied cookie are
+    /// ALWAYS validated regardless of this toggle.
+    #[serde(default)]
+    pub require_session_cookie: bool,
+    /// Require WebAuthn passkey step-up assertion bound to `payload_blake3` for HighRisk W2 actions.
+    #[serde(default = "default_true")]
+    pub require_webauthn_stepup: bool,
+    /// WebAuthn Relying Party ID (e.g. `desktop.shire-mizar.ts.net` or `localhost`).
+    #[serde(default = "default_webauthn_rp_id")]
+    pub webauthn_rp_id: String,
+    /// Optional explicit WebAuthn allowed origin (defaults to `https://<rp_id>` or loopback origin).
+    #[serde(default)]
+    pub webauthn_origin: Option<String>,
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            allowed_tailscale_login: None,
+            require_csrf: true,
+            require_session_cookie: false,
+            require_webauthn_stepup: true,
+            webauthn_rp_id: default_webauthn_rp_id(),
+            webauthn_origin: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -202,8 +232,9 @@ pub struct McpConfig {
     pub token_path: PathBuf,
     #[serde(default = "default_allowed_servers")]
     pub allowed_servers: BTreeSet<String>,
-    /// Sprint 1 enforces strict read-only MCP access (all W2 external writes are blocked).
-    #[serde(default = "default_true")]
+    /// When true, blocks all W2 external writes outright (emergency lockdown / Sprint 1 mode).
+    /// When false (Sprint 2 default), W2 external writes stage a payload-hashed draft for approval.
+    #[serde(default)]
     pub read_only_mode: bool,
     /// Verify that the token file has 0600 (no group/other bits) on Unix.
     #[serde(default = "default_true")]
@@ -216,7 +247,7 @@ impl Default for McpConfig {
             base_url: default_mcp_base_url(),
             token_path: default_mcp_token_path(),
             allowed_servers: default_allowed_servers(),
-            read_only_mode: true,
+            read_only_mode: false,
             enforce_token_permissions: true,
         }
     }
@@ -260,6 +291,10 @@ fn default_listen_addr() -> String {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_webauthn_rp_id() -> String {
+    "localhost".to_string()
 }
 
 fn default_fallback_harness() -> HarnessKind {

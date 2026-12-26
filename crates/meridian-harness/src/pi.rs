@@ -1,5 +1,7 @@
-use crate::process::{STRIPPED_ENV_VARS, kill_process_group_and_reap};
-use crate::{AgentHarness, HarnessCapabilities, HarnessError, HarnessEvent, StepRequest, StepUsage};
+use crate::process::{apply_isolated_env, kill_process_group_and_reap};
+use crate::{
+    AgentHarness, HarnessCapabilities, HarnessError, HarnessEvent, StepRequest, StepUsage,
+};
 use async_trait::async_trait;
 use meridian_types::{HarnessKind, SecretScrubber};
 use serde_json::{Value, json};
@@ -95,15 +97,13 @@ impl AgentHarness for PiJsonHarness {
         let _ = std::fs::create_dir_all(&req.scratch_cwd);
 
         let mut cmd = Command::new(&self.binary);
+        apply_isolated_env(&mut cmd);
         cmd.args(&args)
             .current_dir(&req.scratch_cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        for var in STRIPPED_ENV_VARS {
-            cmd.env_remove(var);
-        }
         #[cfg(unix)]
         {
             cmd.process_group(0);
@@ -113,6 +113,14 @@ impl AgentHarness for PiJsonHarness {
             binary: self.binary.clone(),
             source,
         })?;
+        if let Some(pid) = child.id() {
+            let _ = tx
+                .send(HarnessEvent::ProcessSpawned {
+                    pid,
+                    pgid: pid as i64,
+                })
+                .await;
+        }
         let stdout = child
             .stdout
             .take()
@@ -238,7 +246,6 @@ impl PiRpcHarness {
         let mut args = vec![
             "--mode".to_string(),
             "rpc".to_string(),
-            "--no-tools".to_string(),
             "--no-mcp".to_string(),
             "--no-extensions".to_string(),
             "--no-skills".to_string(),
@@ -246,6 +253,12 @@ impl PiRpcHarness {
             "--no-context-files".to_string(),
             "--no-session".to_string(),
         ];
+        if req.capability_mask.allows_w1_local() {
+            args.push("--tools".to_string());
+            args.push("read,edit,write".to_string());
+        } else {
+            args.push("--no-tools".to_string());
+        }
         if let Some(p) = self.provider.as_ref().filter(|s| !s.trim().is_empty()) {
             args.push("--provider".to_string());
             args.push(p.clone());
@@ -284,19 +297,27 @@ impl AgentHarness for PiRpcHarness {
         tx: mpsc::Sender<HarnessEvent>,
         cancel: CancellationToken,
     ) -> Result<StepUsage, HarnessError> {
+        self.execute_step_with_steer(req, tx, None, cancel).await
+    }
+
+    async fn execute_step_with_steer(
+        &self,
+        req: StepRequest,
+        tx: mpsc::Sender<HarnessEvent>,
+        mut steer_rx: Option<mpsc::Receiver<String>>,
+        cancel: CancellationToken,
+    ) -> Result<StepUsage, HarnessError> {
         let args = self.build_args(&req);
         let _ = std::fs::create_dir_all(&req.scratch_cwd);
 
         let mut cmd = Command::new(&self.binary);
+        apply_isolated_env(&mut cmd);
         cmd.args(&args)
             .current_dir(&req.scratch_cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        for var in STRIPPED_ENV_VARS {
-            cmd.env_remove(var);
-        }
         #[cfg(unix)]
         {
             cmd.process_group(0);
@@ -306,6 +327,14 @@ impl AgentHarness for PiRpcHarness {
             binary: self.binary.clone(),
             source,
         })?;
+        if let Some(pid) = child.id() {
+            let _ = tx
+                .send(HarnessEvent::ProcessSpawned {
+                    pid,
+                    pgid: pid as i64,
+                })
+                .await;
+        }
         let mut stdin = child
             .stdin
             .take()
@@ -337,11 +366,18 @@ impl AgentHarness for PiRpcHarness {
             ..Default::default()
         };
         let mut provider_error: Option<String> = None;
+        let mut steer_seq = 0u32;
 
         let deadline = tokio::time::sleep(Duration::from_secs(req.timeout_secs.max(15)));
         tokio::pin!(deadline);
 
         loop {
+            let steer_fut = async {
+                match steer_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
@@ -350,6 +386,16 @@ impl AgentHarness for PiRpcHarness {
                     drop(stdin);
                     kill_process_group_and_reap(&mut child).await;
                     return Err(HarnessError::Cancelled);
+                }
+                Some(directive) = steer_fut => {
+                    steer_seq = steer_seq.saturating_add(1);
+                    let steer_cmd = json!({
+                        "id": format!("steer-{steer_seq}"),
+                        "type": "steer",
+                        "message": directive,
+                    });
+                    let _ = stdin.write_all(format!("{steer_cmd}\n").as_bytes()).await;
+                    let _ = stdin.flush().await;
                 }
                 _ = &mut deadline => {
                     drop(stdin);
@@ -451,7 +497,9 @@ async fn handle_pi_event(
                         *provider_error = Some(em.to_string());
                     }
                 }
-                if accumulated.is_empty() && msg.get("role").and_then(|v| v.as_str()) == Some("assistant") {
+                if accumulated.is_empty()
+                    && msg.get("role").and_then(|v| v.as_str()) == Some("assistant")
+                {
                     if let Some(content) = msg.get("content").and_then(|c| c.as_array()) {
                         for block in content {
                             if block.get("type").and_then(|t| t.as_str()) == Some("text") {
@@ -513,6 +561,7 @@ mod tests {
             model_override: None,
             timeout_secs: 30,
             scratch_cwd: PathBuf::from("/tmp"),
+            capability_mask: meridian_types::CapabilityMask::READ_ONLY,
         };
         let args = pj.build_args(&req);
         assert!(args.contains(&"--no-tools".to_string()));
