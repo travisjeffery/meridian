@@ -1,8 +1,10 @@
+pub mod quartermaster;
 pub mod runtime;
 pub mod sprint3;
 pub mod sprint4;
 pub mod webauthn;
 
+pub use quartermaster::{QuartermasterBridge, QuartermasterError, QuartermasterExecResult};
 pub use runtime::{
     RuntimeError, RuntimeHandle, StandaloneToolErrorKind, StandaloneToolOutcome, StreamFrame,
     WorkSnapshot,
@@ -22,7 +24,9 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
 use meridian_harness::{GLOBAL_LLM_SLOTS, GLOBAL_SUBPROCESS_SLOTS, INTERACTIVE_RESERVED_LLM_SLOTS};
-use meridian_kernel::{KernelError, WorkGraphEdgeSpec, WorkGraphNodeSpec};
+use meridian_kernel::{
+    KernelError, StagedQuartermasterDispatch, WorkGraphEdgeSpec, WorkGraphNodeSpec,
+};
 use meridian_mcp::{McpPolicyError, PER_MCP_SERVER_SLOTS};
 use meridian_storage::PushSubscriptionRecord;
 use meridian_types::{
@@ -175,6 +179,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/mcp/servers/{server}/tools", get(get_mcp_tools))
         .route("/mcp/call", post(post_mcp_call))
         .route("/cas/{hash}", get(get_cas_blob));
+    let api = quartermaster::attach_quartermaster_routes(api);
     let api = sprint3::attach_sprint3_routes(api);
     let api = sprint4::attach_sprint4_routes(api);
 
@@ -828,6 +833,17 @@ async fn post_edit_approval(
     } else {
         return api_error(StatusCode::BAD_REQUEST, "missing arguments or args_json");
     };
+    // Enforce strict Quartermaster dispatch allowlist on Inbox draft edits too
+    if let Ok(Some(existing)) = state.runtime.storage().get_outbox_intent(intent_id) {
+        if existing.server == "quartermaster" && existing.tool_name == "dispatch" {
+            if let Err(e) = StagedQuartermasterDispatch::parse_and_verify(&new_args_json) {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid quartermaster dispatch draft: {e}"),
+                );
+            }
+        }
+    }
     match state
         .runtime
         .edit_approval_draft(intent_id, new_args_json, req.note)

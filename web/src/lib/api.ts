@@ -440,6 +440,82 @@ export async function callMcpTool(
 }
 
 // =============================================================================
+// Controlled Quartermaster Bridge
+// =============================================================================
+
+export async function getQuartermasterCatchup(): Promise<{
+  ok: boolean;
+  action: string;
+  data: unknown;
+  raw_output: string;
+  summary: string;
+  truncated: boolean;
+}> {
+  return apiFetch('/api/v1/quartermaster/catchup');
+}
+
+export async function getQuartermasterTasks(params?: {
+  status?: string;
+  repo?: string;
+  limit?: number;
+}): Promise<{
+  ok: boolean;
+  action: string;
+  data: unknown;
+  raw_output: string;
+  summary: string;
+  truncated: boolean;
+}> {
+  const qs = new URLSearchParams();
+  if (params?.status) qs.set('status', params.status);
+  if (params?.repo) qs.set('repo', params.repo);
+  if (params?.limit != null) qs.set('limit', String(params.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return apiFetch(`/api/v1/quartermaster/tasks${suffix}`);
+}
+
+export async function getQuartermasterTask(
+  id: string,
+  notesLimit?: number,
+): Promise<{
+  ok: boolean;
+  action: string;
+  data: unknown;
+  raw_output: string;
+  summary: string;
+  truncated: boolean;
+}> {
+  const qs = notesLimit != null ? `?notes_limit=${encodeURIComponent(String(notesLimit))}` : '';
+  return apiFetch(`/api/v1/quartermaster/tasks/${encodeURIComponent(id)}${qs}`);
+}
+
+export async function dispatchQuartermaster(payload: {
+  id: string;
+  agent?: string;
+  model?: string;
+  actor?: string;
+  ttl?: string;
+  verify?: boolean;
+  candidates?: number;
+  thread_id?: string;
+  source_command?: string;
+}): Promise<{
+  ok: boolean;
+  staged_for_approval: boolean;
+  intent_id?: string;
+  payload_blake3?: string;
+  revision?: number;
+  approval?: OutboxIntentRecord;
+  summary: string;
+  data?: unknown;
+}> {
+  return apiFetch('/api/v1/quartermaster/dispatch', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+// =============================================================================
 // Sprint 3: Atlas (Bi-Temporal Memory, Compaction, Progressive Tools & Proactive)
 // =============================================================================
 
