@@ -134,7 +134,8 @@ enum WebCommands {
     /// Fetch a web page as Markdown/text with strict SSRF protection
     Fetch {
         /// Public http:// or https:// URL to fetch
-        url: String,
+        #[arg(value_name = "URL")]
+        target_url: String,
         /// Optional download cap in bytes
         #[arg(long)]
         max_bytes: Option<usize>,
@@ -431,10 +432,10 @@ async fn main() -> ExitCode {
                 json: as_json,
             } => run_web_search(&http, &base, &query, limit, as_json).await,
             WebCommands::Fetch {
-                url,
+                target_url,
                 max_bytes,
                 json: as_json,
-            } => run_web_fetch(&http, &base, &url, max_bytes, as_json).await,
+            } => run_web_fetch(&http, &base, &target_url, max_bytes, as_json).await,
         },
 
         Commands::Watch { action } => match action {
@@ -1954,12 +1955,12 @@ mod tests {
             Commands::Web {
                 action:
                     WebCommands::Fetch {
-                        url,
+                        target_url,
                         max_bytes,
                         json,
                     },
             } => {
-                assert_eq!(url, "https://example.com");
+                assert_eq!(target_url, "https://example.com");
                 assert_eq!(max_bytes, Some(65536));
                 assert!(json);
             }
@@ -2047,6 +2048,28 @@ mod tests {
                 action: QmCommands::Unwatch { .. }
             }
         ));
+    }
+
+    #[test]
+    fn cli_web_fetch_target_does_not_override_daemon_url() {
+        let cli = Cli::try_parse_from([
+            "mrd",
+            "--url",
+            "http://127.0.0.1:8788",
+            "web",
+            "fetch",
+            "https://example.com",
+        ])
+        .expect("parse mrd --url ... web fetch");
+        assert_eq!(cli.url, "http://127.0.0.1:8788");
+        match cli.command {
+            Commands::Web {
+                action: WebCommands::Fetch { target_url, .. },
+            } => {
+                assert_eq!(target_url, "https://example.com");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 
     #[test]
