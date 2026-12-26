@@ -1,0 +1,50 @@
+# Meridian Reference Configuration (Sprint 1)
+# Copy to ~/.config/meridian/meridian.toml to customize.
+# No LLM API keys are required in Sprint 1 (routes primary chat via agy / pi).
+
+data_dir = "~/.local/share/meridian"
+
+[server]
+# Loopback-only binding (proxied privately via `tailscale serve` when ready)
+listen_addr = "127.0.0.1:8787"
+
+[auth]
+# Set to your Tailscale login email when proxying through `tailscale serve`
+# allowed_tailscale_login = "user@example.com"
+require_csrf = true
+
+[harness]
+# Sprint 1 primary backend: agy_stream_json (also supports pi_json, pi_rpc, agy_acp)
+primary = "agy_stream_json"
+fallback = "pi_json"
+default_tier = "t1_balanced"
+agy_bin = "agy"
+pi_bin = "pi"
+pi_provider = "meta"
+pi_model = "muse-spark-1.2"
+turn_timeout_secs = 120
+
+[mcp]
+base_url = "http://127.0.0.1:9444"
+# Bearer token file verified 0600, never logged or passed to subprocesses
+token_path = "~/.local/state/mcp-mux/token"
+read_only_mode = true
+enforce_token_permissions = true
+# Hard security invariant: "admitter" is permanently excluded across 3 layers.
+# Adding "admitter" here will cause meridiand to refuse to boot.
+allowed_servers = [
+  "context7",
+  "deployer",
+  "grafana",
+  "kubernetes",
+  "linear",
+  "memory",
+  "notion",
+  "playwright",
+  "radar",
+  "slack",
+  "unifi",
+  "victorialogs",
+  "victoriametrics",
+  "victoriatraces",
+]

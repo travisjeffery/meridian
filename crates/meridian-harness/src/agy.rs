@@ -1,0 +1,584 @@
+use crate::process::{STRIPPED_ENV_VARS, kill_process_group_and_reap};
+use crate::{AgentHarness, HarnessCapabilities, HarnessError, HarnessEvent, StepRequest, StepUsage};
+use async_trait::async_trait;
+use meridian_types::{HarnessKind, SecretScrubber};
+use serde_json::{Value, json};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+/// Strict read-only session settings passed via `--settings` to `agy`.
+/// Overrides any user-global `always-proceed` setting and blocks all MCP and shell command execution
+/// inside `agy` so chat turns cannot perform external writes or bypass Meridian's 3-layer admitter guard.
+pub const AGY_READ_ONLY_SETTINGS_JSON: &str = r#"{"toolPermission":"request-review","allowNonWorkspaceAccess":false,"permissions":{"allow":[],"deny":["mcp(*)","command(*)"],"ask":[]}}"#;
+
+/// Sprint 1 primary chat adapter using `agy --output-format stream-json`.
+/// Verified flags against `agy 1.6.1 --help`:
+/// - `--output-format stream-json`
+/// - `--disable-slash-commands`
+/// - `--sandbox`
+/// - `--settings <AGY_READ_ONLY_SETTINGS_JSON>`
+/// - `--print-timeout <N>s`
+/// - `--conversation <id>` (optional resume)
+/// - `--model <model>` / `--effort <effort>` (optional)
+/// - `--print <prompt>` (takes prompt value directly)
+/// NEVER passes `--dangerously-skip-permissions`.
+#[derive(Clone)]
+pub struct AgyStreamJsonHarness {
+    binary: String,
+    default_model: Option<String>,
+    default_effort: Option<String>,
+    scrubber: Arc<SecretScrubber>,
+}
+
+impl AgyStreamJsonHarness {
+    pub fn new(
+        binary: String,
+        default_model: Option<String>,
+        default_effort: Option<String>,
+        scrubber: Arc<SecretScrubber>,
+    ) -> Self {
+        Self {
+            binary,
+            default_model,
+            default_effort,
+            scrubber,
+        }
+    }
+
+    /// Builds exact CLI args for `agy`. Exposed for invariant testing (verifies zero forbidden flags).
+    pub fn build_args(&self, req: &StepRequest) -> Vec<String> {
+        let mut args = vec![
+            "--output-format".to_string(),
+            "stream-json".to_string(),
+            "--disable-slash-commands".to_string(),
+            "--sandbox".to_string(),
+            "--settings".to_string(),
+            AGY_READ_ONLY_SETTINGS_JSON.to_string(),
+            "--print-timeout".to_string(),
+            format!("{}s", req.timeout_secs.max(10)),
+        ];
+
+        let model = req.model_override.as_ref().or(self.default_model.as_ref());
+        if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+            args.push("--model".to_string());
+            args.push(m.clone());
+        }
+        if let Some(e) = self.default_effort.as_ref().filter(|s| !s.trim().is_empty()) {
+            args.push("--effort".to_string());
+            args.push(e.clone());
+        }
+        if let Some(conv) = req
+            .external_conversation_id
+            .as_ref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            args.push("--conversation".to_string());
+            args.push(conv.clone());
+        }
+
+        // Prompt is passed attached to --print (verified with agy 1.6.1: --print takes the prompt).
+        let prompt = if req.external_conversation_id.is_some() {
+            req.user_message.clone()
+        } else {
+            req.compiled_prompt.clone()
+        };
+        args.push("--print".to_string());
+        args.push(prompt);
+
+        debug_assert!(
+            !args.iter().any(|a| a.contains("dangerously-skip-permissions")),
+            "SECURITY INVARIANT: --dangerously-skip-permissions is forbidden"
+        );
+        args
+    }
+}
+
+#[async_trait]
+impl AgentHarness for AgyStreamJsonHarness {
+    fn kind(&self) -> HarnessKind {
+        HarnessKind::AgyStreamJson
+    }
+
+    fn capabilities(&self) -> HarnessCapabilities {
+        HarnessCapabilities {
+            supports_streaming: true,
+            supports_conversation_resume: true,
+            requires_api_key: false,
+            read_only_enforced: true,
+        }
+    }
+
+    async fn execute_step(
+        &self,
+        req: StepRequest,
+        tx: mpsc::Sender<HarnessEvent>,
+        cancel: CancellationToken,
+    ) -> Result<StepUsage, HarnessError> {
+        let args = self.build_args(&req);
+        if args.iter().any(|a| a.contains("dangerously-skip-permissions")) {
+            return Err(HarnessError::Protocol(
+                "forbidden flag --dangerously-skip-permissions blocked".to_string(),
+            ));
+        }
+
+        let _ = std::fs::create_dir_all(&req.scratch_cwd);
+        let mut cmd = Command::new(&self.binary);
+        cmd.args(&args)
+            .current_dir(&req.scratch_cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        for var in STRIPPED_ENV_VARS {
+            cmd.env_remove(var);
+        }
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
+
+        let mut child = cmd.spawn().map_err(|source| HarnessError::Spawn {
+            binary: self.binary.clone(),
+            source,
+        })?;
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| HarnessError::Protocol("missing stdout pipe".into()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| HarnessError::Protocol("missing stderr pipe".into()))?;
+
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = String::new();
+            let mut reader = BufReader::new(stderr);
+            let mut line = String::new();
+            while let Ok(n) = reader.read_line(&mut line).await {
+                if n == 0 {
+                    break;
+                }
+                if buf.len() < 8192 {
+                    buf.push_str(&line);
+                }
+                line.clear();
+            }
+            buf
+        });
+
+        let mut reader = BufReader::new(stdout).lines();
+        let mut accumulated = String::new();
+        let mut usage = StepUsage {
+            harness: HarnessKind::AgyStreamJson,
+            model: req
+                .model_override
+                .clone()
+                .or_else(|| self.default_model.clone())
+                .unwrap_or_else(|| "agy-default".to_string()),
+            ..Default::default()
+        };
+
+        let deadline = tokio::time::sleep(Duration::from_secs(req.timeout_secs.max(10) + 10));
+        tokio::pin!(deadline);
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    kill_process_group_and_reap(&mut child).await;
+                    let _ = stderr_task.await;
+                    return Err(HarnessError::Cancelled);
+                }
+                _ = &mut deadline => {
+                    kill_process_group_and_reap(&mut child).await;
+                    let _ = stderr_task.await;
+                    return Err(HarnessError::TimedOut(req.timeout_secs));
+                }
+                line_res = reader.next_line() => {
+                    match line_res? {
+                        Some(line) => {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() || !trimmed.starts_with('{') {
+                                continue;
+                            }
+                            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                                handle_agy_event(&val, &self.scrubber, &tx, &mut accumulated, &mut usage).await;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+
+        let status = child.wait().await?;
+        let stderr_text = stderr_task.await.unwrap_or_default();
+
+        if !status.success() && accumulated.is_empty() {
+            return Err(HarnessError::ProcessFailed {
+                code: status.code(),
+                stderr: self.scrubber.scrub(stderr_text.trim()),
+            });
+        }
+
+        usage.full_text = self.scrubber.scrub(&accumulated);
+        Ok(usage)
+    }
+}
+
+async fn handle_agy_event(
+    val: &Value,
+    scrubber: &SecretScrubber,
+    tx: &mpsc::Sender<HarnessEvent>,
+    accumulated: &mut String,
+    usage: &mut StepUsage,
+) {
+    let event_kind = val.get("event").and_then(|v| v.as_str()).unwrap_or("");
+    match event_kind {
+        "init" => {
+            if let Some(cid) = val.get("conversation_id").and_then(|v| v.as_str()) {
+                usage.external_conversation_id = Some(cid.to_string());
+                let _ = tx
+                    .send(HarnessEvent::ConversationLinked {
+                        conversation_id: cid.to_string(),
+                    })
+                    .await;
+            }
+        }
+        "step_update" => {
+            if let Some(su) = val.get("step_update") {
+                if usage.external_conversation_id.is_none() {
+                    if let Some(cid) = su.get("conversation_id").and_then(|v| v.as_str()) {
+                        usage.external_conversation_id = Some(cid.to_string());
+                    }
+                }
+                let step_type = su.get("step_type").and_then(|v| v.as_str()).unwrap_or("");
+                if step_type == "agent_response" {
+                    if let Some(delta) = su.get("text_delta").and_then(|v| v.as_str()) {
+                        let clean = scrubber.scrub(delta);
+                        accumulated.push_str(&clean);
+                        let _ = tx.send(HarnessEvent::TextDelta { delta: clean }).await;
+                    }
+                }
+                if let Some(u) = su.get("usage") {
+                    extract_agy_usage(u, usage);
+                }
+            }
+        }
+        "result" => {
+            if let Some(res) = val.get("result") {
+                if let Some(cid) = res.get("conversation_id").and_then(|v| v.as_str()) {
+                    usage.external_conversation_id = Some(cid.to_string());
+                }
+                if let Some(u) = res.get("usage") {
+                    extract_agy_usage(u, usage);
+                }
+                if accumulated.is_empty() {
+                    if let Some(resp) = res.get("response").and_then(|v| v.as_str()) {
+                        let clean = scrubber.scrub(resp);
+                        accumulated.push_str(&clean);
+                        let _ = tx.send(HarnessEvent::TextDelta { delta: clean }).await;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_agy_usage(u: &Value, usage: &mut StepUsage) {
+    if let Some(v) = u.get("input_tokens").and_then(|v| v.as_u64()) {
+        usage.input_tokens = v;
+    }
+    if let Some(v) = u.get("cache_read_tokens").and_then(|v| v.as_u64()) {
+        usage.cached_input_tokens = v;
+    }
+    if let Some(v) = u.get("output_tokens").and_then(|v| v.as_u64()) {
+        usage.output_tokens = v;
+    }
+}
+
+/// ACP stdio adapter over `agy acp --stdio --sandbox --disable-telemetry`.
+/// NEVER passes `--dangerously-skip-permissions`.
+#[derive(Clone)]
+pub struct AgyAcpHarness {
+    binary: String,
+    scrubber: Arc<SecretScrubber>,
+}
+
+impl AgyAcpHarness {
+    pub fn new(binary: String, scrubber: Arc<SecretScrubber>) -> Self {
+        Self { binary, scrubber }
+    }
+
+    pub fn build_args(&self) -> Vec<String> {
+        let args = vec![
+            "acp".to_string(),
+            "--stdio".to_string(),
+            "--sandbox".to_string(),
+            "--disable-telemetry".to_string(),
+        ];
+        debug_assert!(
+            !args.iter().any(|a| a.contains("dangerously-skip-permissions")),
+            "SECURITY INVARIANT: --dangerously-skip-permissions is forbidden"
+        );
+        args
+    }
+}
+
+#[async_trait]
+impl AgentHarness for AgyAcpHarness {
+    fn kind(&self) -> HarnessKind {
+        HarnessKind::AgyAcp
+    }
+
+    fn capabilities(&self) -> HarnessCapabilities {
+        HarnessCapabilities {
+            supports_streaming: true,
+            supports_conversation_resume: false,
+            requires_api_key: false,
+            read_only_enforced: true,
+        }
+    }
+
+    async fn execute_step(
+        &self,
+        req: StepRequest,
+        tx: mpsc::Sender<HarnessEvent>,
+        cancel: CancellationToken,
+    ) -> Result<StepUsage, HarnessError> {
+        let args = self.build_args();
+        let _ = std::fs::create_dir_all(&req.scratch_cwd);
+
+        let mut cmd = Command::new(&self.binary);
+        cmd.args(&args)
+            .current_dir(&req.scratch_cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        for var in STRIPPED_ENV_VARS {
+            cmd.env_remove(var);
+        }
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
+
+        let mut child = cmd.spawn().map_err(|source| HarnessError::Spawn {
+            binary: self.binary.clone(),
+            source,
+        })?;
+
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| HarnessError::Protocol("missing acp stdin".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| HarnessError::Protocol("missing acp stdout".into()))?;
+        let mut lines = BufReader::new(stdout).lines();
+
+        // ACP JSON-RPC handshake: initialize -> session/new -> session/prompt
+        let init_msg = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": { "name": "meridian", "version": env!("CARGO_PKG_VERSION") }
+            }
+        });
+        stdin
+            .write_all(format!("{init_msg}\n").as_bytes())
+            .await?;
+        stdin.flush().await?;
+
+        let mut session_id: Option<String> = None;
+        let mut prompt_sent = false;
+        let mut accumulated = String::new();
+        let deadline = tokio::time::sleep(Duration::from_secs(req.timeout_secs.max(15)));
+        tokio::pin!(deadline);
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    kill_process_group_and_reap(&mut child).await;
+                    return Err(HarnessError::Cancelled);
+                }
+                _ = &mut deadline => {
+                    kill_process_group_and_reap(&mut child).await;
+                    return Err(HarnessError::TimedOut(req.timeout_secs));
+                }
+                line_res = lines.next_line() => {
+                    let Some(line) = line_res? else { break; };
+                    let trimmed = line.trim();
+                    if !trimmed.starts_with('{') { continue; }
+                    let Ok(val) = serde_json::from_str::<Value>(trimmed) else { continue; };
+
+                    // Respond to initialize (id=1) by creating a session
+                    if val.get("id").and_then(|v| v.as_i64()) == Some(1) {
+                        let new_sess = json!({
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "session/new",
+                            "params": {
+                                "cwd": req.scratch_cwd.to_string_lossy(),
+                                "mcpServers": []
+                            }
+                        });
+                        stdin.write_all(format!("{new_sess}\n").as_bytes()).await?;
+                        stdin.flush().await?;
+                        continue;
+                    }
+
+                    // Respond to session/new (id=2) by sending session/prompt
+                    if val.get("id").and_then(|v| v.as_i64()) == Some(2) && !prompt_sent {
+                        if let Some(sid) = val
+                            .get("result")
+                            .and_then(|r| r.get("sessionId"))
+                            .and_then(|s| s.as_str())
+                        {
+                            session_id = Some(sid.to_string());
+                            let prompt_req = json!({
+                                "jsonrpc": "2.0",
+                                "id": 3,
+                                "method": "session/prompt",
+                                "params": {
+                                    "sessionId": sid,
+                                    "prompt": [{ "type": "text", "text": req.compiled_prompt }]
+                                }
+                            });
+                            stdin.write_all(format!("{prompt_req}\n").as_bytes()).await?;
+                            stdin.flush().await?;
+                            prompt_sent = true;
+                        }
+                        continue;
+                    }
+
+                    // Reject any permission requests from ACP (strict read-only Sprint 1)
+                    if val.get("method").and_then(|m| m.as_str()) == Some("session/request_permission") {
+                        if let Some(req_id) = val.get("id") {
+                            let deny = json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": { "outcome": { "outcome": "cancelled" } }
+                            });
+                            let _ = stdin.write_all(format!("{deny}\n").as_bytes()).await;
+                            let _ = stdin.flush().await;
+                        }
+                        continue;
+                    }
+
+                    // Stream session/update notifications
+                    if val.get("method").and_then(|m| m.as_str()) == Some("session/update") {
+                        if let Some(delta) = val
+                            .pointer("/params/update/content/text")
+                            .and_then(|t| t.as_str())
+                        {
+                            let clean = self.scrubber.scrub(delta);
+                            accumulated.push_str(&clean);
+                            let _ = tx.send(HarnessEvent::TextDelta { delta: clean }).await;
+                        }
+                        continue;
+                    }
+
+                    // Prompt finished (id=3)
+                    if val.get("id").and_then(|v| v.as_i64()) == Some(3) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        drop(stdin);
+        kill_process_group_and_reap(&mut child).await;
+
+        Ok(StepUsage {
+            harness: HarnessKind::AgyAcp,
+            model: "agy-acp".to_string(),
+            external_conversation_id: session_id,
+            full_text: self.scrubber.scrub(&accumulated),
+            ..Default::default()
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meridian_types::{ModelTier, ThreadId, TurnId};
+    use std::path::PathBuf;
+
+    #[test]
+    fn agy_adapters_never_pass_dangerously_skip_permissions() {
+        let scrubber = Arc::new(SecretScrubber::new());
+        let h = AgyStreamJsonHarness::new("agy".into(), None, None, scrubber.clone());
+        let req = StepRequest {
+            thread_id: ThreadId::from_parts(1, 1),
+            turn_id: TurnId::from_parts(1, 2),
+            tier: ModelTier::T1Balanced,
+            system_prompt: "sys".into(),
+            compiled_prompt: "compiled".into(),
+            user_message: "hello".into(),
+            external_conversation_id: None,
+            model_override: None,
+            timeout_secs: 30,
+            scratch_cwd: PathBuf::from("/tmp"),
+        };
+        let args = h.build_args(&req);
+        assert!(!args.iter().any(|a| a.contains("dangerously-skip-permissions")));
+        assert!(args.contains(&"--sandbox".to_string()));
+        assert!(args.contains(&"--output-format".to_string()));
+        assert!(args.contains(&"stream-json".to_string()));
+        assert!(args.contains(&"--print".to_string()));
+        assert!(args.contains(&AGY_READ_ONLY_SETTINGS_JSON.to_string()));
+
+        let acp = AgyAcpHarness::new("agy".into(), scrubber);
+        let acp_args = acp.build_args();
+        assert!(!acp_args.iter().any(|a| a.contains("dangerously-skip-permissions")));
+        assert!(acp_args.contains(&"--sandbox".to_string()));
+    }
+
+    #[tokio::test]
+    async fn parses_verified_agy_stream_json_events() {
+        let scrubber = SecretScrubber::new();
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut acc = String::new();
+        let mut usage = StepUsage::default();
+
+        let lines = [
+            r#"{"event":"init","conversation_id":"conv-123"}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"conv-123","step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"Hello "}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"conv-123","step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"Meridian!","usage":{"input_tokens":1200,"output_tokens":12,"cache_read_tokens":900}}}"#,
+            r#"{"event":"result","result":{"conversation_id":"conv-123","status":"SUCCESS","response":"Hello Meridian!","usage":{"input_tokens":1200,"output_tokens":12,"cache_read_tokens":900}}}"#,
+        ];
+
+        for l in lines {
+            let v: Value = serde_json::from_str(l).unwrap();
+            handle_agy_event(&v, &scrubber, &tx, &mut acc, &mut usage).await;
+        }
+        drop(tx);
+
+        assert_eq!(acc, "Hello Meridian!");
+        assert_eq!(usage.external_conversation_id.as_deref(), Some("conv-123"));
+        assert_eq!(usage.input_tokens, 1200);
+        assert_eq!(usage.cached_input_tokens, 900);
+        assert_eq!(usage.output_tokens, 12);
+
+        let mut events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            events.push(ev);
+        }
+        assert_eq!(events.len(), 3);
+    }
+}
