@@ -1,19 +1,49 @@
 use clap::{Parser, Subcommand};
 use futures_util::StreamExt;
+use meridian_eval::{
+    EvalSuiteKind, EvalThresholds, ReplayTape, export_turn_tape, rerun_tape_offline, run_eval_suite,
+};
+use meridian_kernel::{
+    Kernel, KernelInput, KernelState, ProgressiveToolCatalog, TurnContextBundle,
+    default_allowed_server_set,
+};
 use meridian_mcp::{McpMuxClient, McpPolicyError};
 use meridian_storage::Storage;
-use meridian_types::{McpConfig, SecurityLayer};
+use meridian_types::{
+    BudgetEnvelope, CapabilityClass, HarnessKind, McpConfig, MeridianConfig, ModelTier,
+    SecurityLayer, ThreadId, TimestampMs, TurnId,
+};
 use serde_json::{Value, json};
+use std::ffi::CString;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::str::FromStr;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Parser)]
-#[command(name = "mrd", version, about = "Meridian CLI client and diagnostics")]
+#[command(
+    name = "mrd",
+    version,
+    about = "Meridian CLI: status, doctor, chat, inbox, work, replay, backup, and evals"
+)]
 struct Cli {
     /// Base URL for local meridiand daemon
-    #[arg(long, env = "MERIDIAN_URL", default_value = "http://127.0.0.1:8787")]
+    #[arg(
+        long,
+        global = true,
+        env = "MERIDIAN_URL",
+        default_value = "http://127.0.0.1:8787"
+    )]
     url: String,
+
+    /// Optional path to meridian.toml configuration file
+    #[arg(long, global = true, env = "MERIDIAN_CONFIG")]
+    config: Option<PathBuf>,
+
+    /// Optional Meridian data directory override
+    #[arg(long, global = true, env = "MERIDIAN_DATA_DIR")]
+    data_dir: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Commands,
@@ -21,13 +51,13 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Check daemon health and active configuration
+    /// Check daemon health, local DB/CAS summary, and Tailscale Serve status
     Status,
-    /// Run environment, harness, mcp-mux, and 3-layer admitter exclusion checks
+    /// Run full system diagnostics (mcp-mux, 3-layer admitter exclusion, Tailscale Serve, SQLite integrity, disk, config)
     Doctor {
-        /// Optional Meridian data directory to verify SQLite WAL integrity
+        /// Output machine-readable JSON report
         #[arg(long)]
-        data_dir: Option<PathBuf>,
+        json: bool,
     },
     /// List active chat threads
     Threads,
@@ -51,6 +81,21 @@ enum Commands {
         #[command(subcommand)]
         action: McpCommands,
     },
+    /// Time-travel event inspection and deterministic offline replay
+    Replay {
+        #[command(subcommand)]
+        action: ReplayCommands,
+    },
+    /// Atomic SQLite VACUUM INTO + CAS backup with BLAKE3 manifest
+    Backup {
+        /// Destination directory for atomic backup & manifest.json
+        dest_dir: PathBuf,
+    },
+    /// Run the 5-axis Meridian golden evaluation suite
+    Eval {
+        #[command(subcommand)]
+        action: EvalCommands,
+    },
     /// Verify deterministic event-log replay equivalence on a Meridian data directory
     ReplayVerify {
         /// Path to Meridian data directory containing meridian.db
@@ -66,31 +111,71 @@ enum McpCommands {
     Tools { server: String },
 }
 
+#[derive(Debug, Subcommand)]
+enum ReplayCommands {
+    /// Inspect recorded events, Merkle prefix hashes, tool evidence, and compactions from SQLite + CAS
+    Inspect {
+        /// Filter to a specific thread ID
+        #[arg(long)]
+        thread: Option<String>,
+        /// Filter to a specific turn ID
+        #[arg(long)]
+        turn: Option<String>,
+        /// Reconstruct state up to a specific global_seq
+        #[arg(long)]
+        at_seq: Option<u64>,
+        /// Optional path to export a self-contained offline replay tape JSON
+        #[arg(long)]
+        export_tape: Option<PathBuf>,
+    },
+    /// Deterministically replay a historical turn offline from a tape file or turn ID (zero live MCP calls)
+    Rerun {
+        /// Path to an exported replay tape JSON file, or a turn_id / thread_id / 'latest'
+        #[arg(long)]
+        tape: String,
+        /// Fail with non-zero exit code if any hash/state diverges
+        #[arg(long)]
+        strict: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum EvalCommands {
+    /// Execute golden eval axes against production Meridian engines
+    Run {
+        /// Suite to run: all | tool_accuracy | memory_bitemporal | compaction_recall | security_injection | kv_cache
+        #[arg(long, default_value = "all")]
+        suite: String,
+        /// Exit non-zero if any axis falls below its threshold
+        #[arg(long)]
+        strict: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     let base = cli.url.trim_end_matches('/').to_string();
-    let http = reqwest::Client::new();
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    let loaded_cfg = load_config(cli.config.as_deref()).unwrap_or_default();
+    let default_data_dir = cli
+        .data_dir
+        .clone()
+        .unwrap_or_else(|| loaded_cfg.data_dir.clone());
 
     match cli.command {
-        Commands::Status => match http.get(format!("{base}/api/v1/health")).send().await {
-            Ok(resp) => match resp.json::<Value>().await {
-                Ok(v) => {
-                    println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("invalid health response: {e}");
-                    ExitCode::FAILURE
-                }
-            },
-            Err(e) => {
-                eprintln!("meridiand unreachable at {base}: {e}");
-                ExitCode::FAILURE
-            }
-        },
+        Commands::Status => run_status(&http, &base, &default_data_dir).await,
 
-        Commands::Doctor { data_dir } => run_doctor(data_dir),
+        Commands::Doctor { json: as_json } => {
+            run_doctor(&http, cli.config.as_deref(), &default_data_dir, as_json).await
+        }
 
         Commands::Threads => match http.get(format!("{base}/api/v1/threads")).send().await {
             Ok(resp) => match resp.json::<Value>().await {
@@ -192,6 +277,34 @@ async fn main() -> ExitCode {
             }
         },
 
+        Commands::Replay { action } => match action {
+            ReplayCommands::Inspect {
+                thread,
+                turn,
+                at_seq,
+                export_tape,
+            } => run_replay_inspect(
+                &default_data_dir,
+                thread.as_deref(),
+                turn.as_deref(),
+                at_seq,
+                export_tape.as_deref(),
+            ),
+            ReplayCommands::Rerun { tape, strict } => {
+                run_replay_rerun(&tape, &default_data_dir, strict)
+            }
+        },
+
+        Commands::Backup { dest_dir } => run_backup(&default_data_dir, &dest_dir),
+
+        Commands::Eval { action } => match action {
+            EvalCommands::Run {
+                suite,
+                strict,
+                json: as_json,
+            } => run_eval_command(&suite, strict, as_json),
+        },
+
         Commands::ReplayVerify { data_dir } => match Storage::open(&data_dir) {
             Ok(storage) => match storage.compute_projection_hash() {
                 Ok(before) => match storage.rebuild_projections() {
@@ -227,6 +340,742 @@ async fn main() -> ExitCode {
     }
 }
 
+async fn run_status(http: &reqwest::Client, base: &str, data_dir: &Path) -> ExitCode {
+    let daemon = match http.get(format!("{base}/api/v1/health")).send().await {
+        Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+            Ok(v) => json!({ "reachable": true, "url": base, "health": v }),
+            Err(e) => json!({ "reachable": false, "url": base, "error": e.to_string() }),
+        },
+        Ok(resp) => json!({ "reachable": false, "url": base, "status": resp.status().as_u16() }),
+        Err(e) => json!({ "reachable": false, "url": base, "error": e.to_string() }),
+    };
+
+    let db_path = data_dir.join("meridian.db");
+    let storage_summary = if db_path.exists() {
+        match Storage::open(data_dir) {
+            Ok(st) => json!({
+                "data_dir": data_dir.display().to_string(),
+                "db_exists": true,
+                "journal_mode": st.journal_mode().unwrap_or_else(|_| "unknown".into()),
+                "events": st.event_count().unwrap_or(0),
+                "threads": st.list_threads(true).map(|t| t.len()).unwrap_or(0),
+                "artifacts": st.list_artifacts(None).map(|a| a.len()).unwrap_or(0),
+                "cas_blobs": st.cas_blob_count().unwrap_or(0),
+            }),
+            Err(e) => json!({
+                "data_dir": data_dir.display().to_string(),
+                "db_exists": true,
+                "error": e.to_string(),
+            }),
+        }
+    } else {
+        json!({
+            "data_dir": data_dir.display().to_string(),
+            "db_exists": false,
+        })
+    };
+
+    let tailscale = inspect_tailscale_serve();
+    let summary = json!({
+        "daemon": daemon,
+        "storage": storage_summary,
+        "tailscale_serve": tailscale,
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&summary).unwrap_or_default()
+    );
+
+    if summary["daemon"]["reachable"].as_bool() == Some(true) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+async fn run_doctor(
+    http: &reqwest::Client,
+    config_path: Option<&Path>,
+    data_dir: &Path,
+    as_json: bool,
+) -> ExitCode {
+    let mut checks: Vec<Value> = Vec::new();
+    let mut all_ok = true;
+
+    let mut record = |name: &str, status: &str, detail: String| {
+        if status == "fail" {
+            all_ok = false;
+        }
+        if !as_json {
+            let tag = match status {
+                "ok" => "[OK]",
+                "warn" => "[WARN]",
+                _ => "[FAIL]",
+            };
+            println!("{tag} {name}: {detail}");
+        }
+        checks.push(json!({ "check": name, "status": status, "detail": detail }));
+    };
+
+    // 1. Config sanity check
+    let cfg = match load_config(config_path) {
+        Ok(c) => match c.validate() {
+            Ok(()) => {
+                record(
+                    "config_sanity",
+                    "ok",
+                    format!(
+                        "loopback={}, allowed_mcp_servers={}, admitter_absent=true",
+                        c.server.listen_addr,
+                        c.mcp.allowed_servers.len()
+                    ),
+                );
+                c
+            }
+            Err(e) => {
+                record("config_sanity", "fail", e.to_string());
+                MeridianConfig::default()
+            }
+        },
+        Err(e) => {
+            record("config_sanity", "fail", e);
+            MeridianConfig::default()
+        }
+    };
+
+    // 2. Three-layer admitter exclusion verification (Layers 1, 2, 3)
+    let mut bad_cfg = McpConfig::default();
+    bad_cfg.allowed_servers.insert("admitter".into());
+    let l1_ok = matches!(
+        McpMuxClient::from_config(&bad_cfg),
+        Err(McpPolicyError::SecurityPolicyViolation {
+            layer: SecurityLayer::ConfigBoot,
+            ..
+        })
+    );
+    let valid_mcp = McpMuxClient::from_config(&cfg.mcp);
+    let l2_ok = match &valid_mcp {
+        Ok(client) => {
+            matches!(
+                client.resolve_upstream_url("admitter"),
+                Err(McpPolicyError::SecurityPolicyViolation {
+                    layer: SecurityLayer::Transport,
+                    ..
+                })
+            ) && matches!(
+                client.resolve_upstream_url("%61dmitter"),
+                Err(McpPolicyError::SecurityPolicyViolation {
+                    layer: SecurityLayer::Transport,
+                    ..
+                })
+            )
+        }
+        Err(_) => false,
+    };
+    let l3_ok = verify_layer3_admitter_exclusion();
+    if l1_ok && l2_ok && l3_ok {
+        record(
+            "admitter_exclusion_3_layer",
+            "ok",
+            "Layer 1 (config/boot), Layer 2 (transport URL), and Layer 3 (kernel + catalog + subprocess) all block admitter".to_string(),
+        );
+    } else {
+        record(
+            "admitter_exclusion_3_layer",
+            "fail",
+            format!("admitter exclusion incomplete (L1={l1_ok}, L2={l2_ok}, L3={l3_ok})"),
+        );
+    }
+
+    // 3. mcp-mux token permissions & reachability
+    match &valid_mcp {
+        Ok(client) => {
+            let tok_health = client.token_health(now_ms());
+            let perm_status = if !tok_health.file_exists {
+                "warn"
+            } else if tok_health.permissions_ok_0600 {
+                "ok"
+            } else {
+                "fail"
+            };
+            record(
+                "mcp_mux_token",
+                perm_status,
+                format!(
+                    "path={}, exists={}, loaded={}, mode={}, perms_0600_ok={}",
+                    tok_health.token_path,
+                    tok_health.file_exists,
+                    tok_health.token_loaded,
+                    tok_health.mode_octal.as_deref().unwrap_or("n/a"),
+                    tok_health.permissions_ok_0600
+                ),
+            );
+            let probe_url = format!("{}/health", cfg.mcp.base_url.trim_end_matches('/'));
+            match http
+                .get(&probe_url)
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await
+            {
+                Ok(resp) => record(
+                    "mcp_mux_reachability",
+                    "ok",
+                    format!(
+                        "{} responded HTTP {}",
+                        cfg.mcp.base_url,
+                        resp.status().as_u16()
+                    ),
+                ),
+                Err(e) => record(
+                    "mcp_mux_reachability",
+                    "warn",
+                    format!("{} unreachable ({e})", cfg.mcp.base_url),
+                ),
+            }
+        }
+        Err(e) => {
+            record(
+                "mcp_mux_token",
+                "warn",
+                format!("mcp-mux client init warning: {e}"),
+            );
+        }
+    }
+
+    // 4. Harness CLI binaries (agy & pi)
+    for bin in ["agy", "pi"] {
+        match Command::new(bin).arg("--version").output() {
+            Ok(out) if out.status.success() => {
+                let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                record(&format!("harness_{bin}"), "ok", ver);
+            }
+            _ => {
+                record(
+                    &format!("harness_{bin}"),
+                    "warn",
+                    format!("'{bin}' not found in PATH"),
+                );
+            }
+        }
+    }
+
+    // 5. Tailscale Serve status (never Funnel!)
+    let ts = inspect_tailscale_serve();
+    if ts["funnel_detected"].as_bool() == Some(true) {
+        record(
+            "tailscale_serve",
+            "fail",
+            "tailscale funnel detected; public internet exposure is prohibited (use tailscale serve only)".to_string(),
+        );
+    } else if ts["available"].as_bool() == Some(true) {
+        record(
+            "tailscale_serve",
+            "ok",
+            ts["summary"].as_str().unwrap_or("configured").to_string(),
+        );
+    } else {
+        record(
+            "tailscale_serve",
+            "warn",
+            ts["summary"]
+                .as_str()
+                .unwrap_or("tailscale CLI unavailable")
+                .to_string(),
+        );
+    }
+
+    // 6. SQLite PRAGMA integrity_check & WAL mode
+    let db_path = data_dir.join("meridian.db");
+    if db_path.exists() {
+        match Storage::open(data_dir) {
+            Ok(storage) => match storage.verify_integrity() {
+                Ok(res) if res.trim() == "ok" => {
+                    let mode = storage.journal_mode().unwrap_or_else(|_| "unknown".into());
+                    let evs = storage.event_count().unwrap_or(0);
+                    record(
+                        "sqlite_integrity",
+                        "ok",
+                        format!(
+                            "db={}, integrity=ok, journal_mode={mode}, events={evs}",
+                            db_path.display()
+                        ),
+                    );
+                }
+                Ok(other) => record(
+                    "sqlite_integrity",
+                    "fail",
+                    format!("PRAGMA integrity_check returned: {other}"),
+                ),
+                Err(e) => record("sqlite_integrity", "fail", e.to_string()),
+            },
+            Err(e) => record(
+                "sqlite_integrity",
+                "fail",
+                format!("unable to open {}: {e}", data_dir.display()),
+            ),
+        }
+    } else {
+        record(
+            "sqlite_integrity",
+            "warn",
+            format!("no database yet at {}", db_path.display()),
+        );
+    }
+
+    // 7. Disk space check
+    match check_disk_space(data_dir) {
+        Some((avail_bytes, total_bytes)) => {
+            let avail_gib = (avail_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+            let total_gib = (total_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+            let st = if avail_bytes < 100 * 1024 * 1024 {
+                "fail"
+            } else if avail_bytes < 1024 * 1024 * 1024 {
+                "warn"
+            } else {
+                "ok"
+            };
+            record(
+                "disk_space",
+                st,
+                format!("{avail_gib:.2} GiB free / {total_gib:.2} GiB total"),
+            );
+        }
+        None => record("disk_space", "warn", "unable to query statvfs".to_string()),
+    }
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "ok": all_ok, "checks": checks }))
+                .unwrap_or_default()
+        );
+    }
+
+    if all_ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn verify_layer3_admitter_exclusion() -> bool {
+    let catalog = ProgressiveToolCatalog::with_defaults(default_allowed_server_set());
+    if catalog.search_tools("admitter", None, &[], 5).is_ok() {
+        return false;
+    }
+    let mut state = KernelState::with_defaults(303);
+    let Ok(t) = Kernel::step(
+        &mut state,
+        KernelInput::CreateThread {
+            title: "Doctor".into(),
+            default_tier: ModelTier::T1Balanced,
+            harness_kind: HarnessKind::Mock,
+        },
+        1_000,
+    ) else {
+        return false;
+    };
+    let Some(tid) = t.events[0].thread_id else {
+        return false;
+    };
+    if Kernel::step(
+        &mut state,
+        KernelInput::SubmitUserMessage {
+            thread_id: tid,
+            text: "check".into(),
+            attachment_hashes: vec![],
+            budget: BudgetEnvelope::default(),
+            device_id: "doctor".into(),
+            harness_override: None,
+            context: TurnContextBundle::default(),
+        },
+        2_000,
+    )
+    .is_err()
+    {
+        return false;
+    }
+    let Some(turn_id) = state.threads[&tid].active_turn_id else {
+        return false;
+    };
+    let Ok(out) = Kernel::step(
+        &mut state,
+        KernelInput::RequestToolCall {
+            thread_id: tid,
+            turn_id,
+            server: "admitter".into(),
+            tool: "request_access".into(),
+            cap: CapabilityClass::R2ReadExternal,
+            args_json: "{}".into(),
+        },
+        2_500,
+    ) else {
+        return false;
+    };
+    !out.effects
+        .iter()
+        .any(|e| matches!(e, meridian_kernel::Effect::ExecuteMcpTool { .. }))
+        && !state.security_violations.is_empty()
+}
+
+fn run_replay_inspect(
+    data_dir: &Path,
+    thread_filter: Option<&str>,
+    turn_filter: Option<&str>,
+    at_seq: Option<u64>,
+    export_tape_path: Option<&Path>,
+) -> ExitCode {
+    let storage = match Storage::open(data_dir) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("failed to open {}: {e}", data_dir.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let all_events = match storage.load_all_events() {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("failed to load events: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let target_thread = thread_filter.and_then(|s| ThreadId::from_str(s).ok());
+    let target_turn = turn_filter.and_then(|s| TurnId::from_str(s).ok());
+
+    let mut state = KernelState::with_defaults(0);
+    let mut replayed = 0usize;
+    for ev in &all_events {
+        if let Some(limit) = at_seq {
+            if ev.global_seq > limit {
+                break;
+            }
+        }
+        if let Err(e) = Kernel::apply_event(&mut state, ev) {
+            eprintln!("replay error at seq {}: {e}", ev.global_seq);
+            return ExitCode::FAILURE;
+        }
+        replayed += 1;
+    }
+
+    if let Some(out_path) = export_tape_path {
+        let selector = turn_filter.or(thread_filter).unwrap_or("latest");
+        match export_turn_tape(&storage, selector, now_ms()) {
+            Ok(tape) => {
+                let bytes = serde_json::to_vec_pretty(&tape).unwrap_or_default();
+                if let Err(e) = std::fs::write(out_path, bytes) {
+                    eprintln!("failed to write tape to {}: {e}", out_path.display());
+                    return ExitCode::FAILURE;
+                }
+            }
+            Err(e) => {
+                eprintln!("failed to export replay tape: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let threads: Vec<Value> = state
+        .threads
+        .values()
+        .filter(|t| target_thread.is_none_or(|id| t.thread_id == id))
+        .map(|t| {
+            json!({
+                "thread_id": t.thread_id,
+                "title": t.title,
+                "mounted_tools": t.mounted_tools,
+                "mounted_skills": t.mounted_skills,
+                "last_stream_seq": t.last_stream_seq,
+                "compactions": state.compaction_nodes.get(&t.thread_id).map(|v| v.len()).unwrap_or(0),
+            })
+        })
+        .collect();
+
+    let turns: Vec<Value> = state
+        .turns
+        .values()
+        .filter(|t| {
+            target_thread.is_none_or(|id| t.thread_id == id)
+                && target_turn.is_none_or(|id| t.turn_id == id)
+        })
+        .map(|t| {
+            json!({
+                "turn_id": t.turn_id,
+                "thread_id": t.thread_id,
+                "state": t.state,
+                "prefix_hash_t0": t.prefix_hash_t0.map(|h| h.to_hex()),
+                "prefix_hash_t1": t.prefix_hash_t1.map(|h| h.to_hex()),
+                "prefix_hash_t2": t.prefix_hash_t2.map(|h| h.to_hex()),
+                "usage": t.usage,
+            })
+        })
+        .collect();
+
+    let tool_calls: Vec<Value> = state
+        .tool_calls
+        .values()
+        .filter(|tc| {
+            target_thread.is_none_or(|id| tc.thread_id == id)
+                && target_turn.is_none_or(|id| tc.turn_id == id)
+        })
+        .map(|tc| {
+            json!({
+                "call_id": tc.call_id,
+                "turn_id": tc.turn_id,
+                "server": tc.server,
+                "tool": tc.tool_name,
+                "state": tc.state,
+                "output_cas_hash": tc.output_cas_hash.map(|h| h.to_hex()),
+            })
+        })
+        .collect();
+
+    let summary = json!({
+        "data_dir": data_dir.display().to_string(),
+        "events_inspected": replayed,
+        "at_seq": at_seq,
+        "canonical_state_hash": state.canonical_hash().to_hex(),
+        "threads": threads,
+        "turns": turns,
+        "tool_calls": tool_calls,
+        "artifacts": state.artifacts.len(),
+        "exported_tape": export_tape_path.map(|p| p.display().to_string()),
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&summary).unwrap_or_default()
+    );
+    ExitCode::SUCCESS
+}
+
+fn run_replay_rerun(tape_arg: &str, data_dir: &Path, strict: bool) -> ExitCode {
+    let tape_path = Path::new(tape_arg);
+    let tape: ReplayTape = if tape_path.exists() && tape_path.is_file() {
+        match std::fs::read(tape_path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("failed to parse replay tape {}: {e}", tape_path.display());
+                    return ExitCode::FAILURE;
+                }
+            },
+            Err(e) => {
+                eprintln!("failed to read replay tape {}: {e}", tape_path.display());
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        match Storage::open(data_dir) {
+            Ok(storage) => match export_turn_tape(&storage, tape_arg, now_ms()) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!(
+                        "failed to load turn/thread '{tape_arg}' from {}: {e}",
+                        data_dir.display()
+                    );
+                    return ExitCode::FAILURE;
+                }
+            },
+            Err(e) => {
+                eprintln!("failed to open {}: {e}", data_dir.display());
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+
+    match rerun_tape_offline(&tape) {
+        Ok(report) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_default()
+            );
+            if report.reproducible || !strict {
+                ExitCode::SUCCESS
+            } else {
+                eprintln!("replay rerun verification failed reproducibility check");
+                ExitCode::FAILURE
+            }
+        }
+        Err(e) => {
+            eprintln!("offline replay rerun failed: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_backup(data_dir: &Path, dest_dir: &Path) -> ExitCode {
+    let started = Instant::now();
+    let storage = match Storage::open(data_dir) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!(
+                "failed to open Meridian storage at {}: {e}",
+                data_dir.display()
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    match storage.backup_to_dir(dest_dir, now_ms()) {
+        Ok(manifest) => {
+            let out = json!({
+                "status": "ok",
+                "source_data_dir": data_dir.display().to_string(),
+                "backup_dir": dest_dir.display().to_string(),
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+                "manifest": manifest,
+            });
+            println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("backup failed: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_eval_command(suite_raw: &str, strict: bool, as_json: bool) -> ExitCode {
+    let suite = match EvalSuiteKind::parse(suite_raw) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(64);
+        }
+    };
+    let report = run_eval_suite(suite, EvalThresholds::default());
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_default()
+        );
+    } else {
+        println!("Meridian 5-Axis Evaluation Suite ({suite_raw})");
+        println!("================================================================");
+        for axis in &report.axes {
+            let status = if axis.passed { "PASS" } else { "FAIL" };
+            println!(
+                "[{status}] {:<26} score={:>6.2}%  threshold>={:>6.2}%  ({}/{} cases, {}ms)",
+                axis.axis,
+                axis.score * 100.0,
+                axis.threshold * 100.0,
+                axis.cases_passed,
+                axis.cases_total,
+                axis.elapsed_ms
+            );
+        }
+        println!("----------------------------------------------------------------");
+        println!(
+            "Overall: {} (aggregate={:.2}%, elapsed={}ms)",
+            if report.all_passed { "PASS" } else { "FAIL" },
+            (report.aggregate_bps as f64) / 100.0,
+            report.elapsed_ms
+        );
+    }
+
+    if strict && !report.all_passed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn inspect_tailscale_serve() -> Value {
+    match Command::new("tailscale").args(["serve", "status"]).output() {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let combined = format!("{stdout}\n{stderr}");
+            let funnel_detected = combined.to_ascii_lowercase().contains("funnel on");
+            let summary = if !stdout.is_empty() {
+                stdout.lines().take(4).collect::<Vec<_>>().join(" | ")
+            } else if !stderr.is_empty() {
+                stderr
+            } else {
+                "no active tailscale serve config".to_string()
+            };
+            json!({
+                "available": out.status.success(),
+                "funnel_detected": funnel_detected,
+                "summary": summary,
+            })
+        }
+        Err(_) => json!({
+            "available": false,
+            "funnel_detected": false,
+            "summary": "tailscale CLI not found in PATH",
+        }),
+    }
+}
+
+fn check_disk_space(path: &Path) -> Option<(u64, u64)> {
+    let mut probe = path.to_path_buf();
+    while !probe.exists() {
+        if !probe.pop() {
+            probe = PathBuf::from("/");
+            break;
+        }
+    }
+    let c_path = CString::new(probe.to_string_lossy().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return None;
+    }
+    let frsize = stat.f_frsize as u64;
+    let avail = (stat.f_bavail as u64).saturating_mul(frsize);
+    let total = (stat.f_blocks as u64).saturating_mul(frsize);
+    Some((avail, total))
+}
+
+fn load_config(explicit: Option<&Path>) -> Result<MeridianConfig, String> {
+    let path = match explicit {
+        Some(p) => Some(p.to_path_buf()),
+        None => {
+            let default_path = if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+                PathBuf::from(xdg).join("meridian/meridian.toml")
+            } else if let Ok(home) = std::env::var("HOME") {
+                PathBuf::from(home).join(".config/meridian/meridian.toml")
+            } else {
+                PathBuf::from("meridian.toml")
+            };
+            if default_path.exists() {
+                Some(default_path)
+            } else {
+                None
+            }
+        }
+    };
+    match path {
+        Some(p) => {
+            let content =
+                std::fs::read_to_string(&p).map_err(|e| format!("reading {}: {e}", p.display()))?;
+            let mut cfg = toml::from_str::<MeridianConfig>(&content)
+                .map_err(|e| format!("parsing {}: {e}", p.display()))?;
+            cfg.data_dir = expand_tilde(&cfg.data_dir);
+            cfg.mcp.token_path = expand_tilde(&cfg.mcp.token_path);
+            Ok(cfg)
+        }
+        None => Ok(MeridianConfig::default()),
+    }
+}
+
+fn expand_tilde(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn now_ms() -> TimestampMs {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as TimestampMs
+}
+
 async fn run_chat(
     http: &reqwest::Client,
     base: &str,
@@ -255,7 +1104,6 @@ async fn run_chat(
         }
     };
 
-    // Open SSE stream BEFORE submitting message so every streamed token is captured
     let sse_resp = http
         .get(format!("{base}/api/v1/stream?thread_id={thread_id}"))
         .send()
@@ -351,80 +1199,4 @@ async fn run_chat(
     }
 
     Ok(())
-}
-
-fn run_doctor(data_dir: Option<PathBuf>) -> ExitCode {
-    let mut ok = true;
-
-    for bin in ["agy", "pi"] {
-        match Command::new(bin).arg("--version").output() {
-            Ok(out) if out.status.success() => {
-                let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                println!("[OK] harness binary '{bin}': {ver}");
-            }
-            _ => {
-                println!("[WARN] harness binary '{bin}' not found in PATH");
-            }
-        }
-    }
-
-    // Verify 3-layer admitter exclusion invariants
-    let mut bad_cfg = McpConfig::default();
-    bad_cfg.allowed_servers.insert("admitter".into());
-    match McpMuxClient::from_config(&bad_cfg) {
-        Err(McpPolicyError::SecurityPolicyViolation {
-            layer: SecurityLayer::ConfigBoot,
-            ..
-        }) => println!("[OK] Layer 1 (config/boot) admitter exclusion active"),
-        _ => {
-            println!("[FAIL] Layer 1 admitter exclusion check failed");
-            ok = false;
-        }
-    }
-
-    let valid_cfg = McpConfig::default();
-    match McpMuxClient::from_config(&valid_cfg) {
-        Ok(client) => {
-            println!(
-                "[OK] mcp-mux client initialized (token_loaded={}, servers={})",
-                client.has_token(),
-                client.allowed_servers().len()
-            );
-            match client.resolve_upstream_url("admitter") {
-                Err(McpPolicyError::SecurityPolicyViolation {
-                    layer: SecurityLayer::Transport,
-                    ..
-                }) => println!("[OK] Layer 2 (transport) admitter exclusion active"),
-                _ => {
-                    println!("[FAIL] Layer 2 admitter exclusion check failed");
-                    ok = false;
-                }
-            }
-        }
-        Err(e) => {
-            println!("[WARN] mcp-mux client init warning: {e}");
-        }
-    }
-
-    if let Some(dir) = data_dir {
-        match Storage::open(&dir) {
-            Ok(storage) => match storage.verify_integrity() {
-                Ok(res) => println!("[OK] SQLite WAL integrity ({}): {res}", dir.display()),
-                Err(e) => {
-                    println!("[FAIL] SQLite integrity check failed: {e}");
-                    ok = false;
-                }
-            },
-            Err(e) => {
-                println!("[FAIL] unable to open storage at {}: {e}", dir.display());
-                ok = false;
-            }
-        }
-    }
-
-    if ok {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
 }

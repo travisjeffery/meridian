@@ -1,5 +1,10 @@
+pub mod backup;
 pub mod cas;
 
+pub use backup::{
+    BACKUP_DB_FILENAME, BACKUP_FORMAT_VERSION, BACKUP_MANIFEST_FILENAME, create_atomic_backup,
+    verify_and_restore_backup,
+};
 pub use cas::{CasBlobMeta, CasError, CasStore};
 
 use meridian_kernel::{
@@ -8,12 +13,14 @@ use meridian_kernel::{
     ToolCallRecord, TurnRecord,
 };
 use meridian_types::{
-    ApprovalState, BudgetEnvelope, BudgetUsage, CadenceId, CadenceRecord, CadenceSpec, CallId,
-    CasHash, CasPointerStub, CompactionId, CompactionNode, EdgeCondition, EventActor,
-    EventEnvelope, EventId, EventPayload, HarnessKind, LeaseId, MessageId, ModelTier, NodeId,
+    ApprovalState, ArtifactId, ArtifactRecord, BackupManifest, BudgetEnvelope, BudgetUsage,
+    CadenceId, CadenceRecord, CadenceSpec, CallId, CasHash, CasPointerStub, CompactionId,
+    CompactionNode, EdgeCondition, EventActor, EventEnvelope, EventId, EventPayload, FeedbackId,
+    FeedbackRecord, FeedbackSignalKind, HarnessKind, LeaseId, MessageId, ModelTier, NodeId,
     NodeKind, NotificationId, NotificationUrgency, OutboxIntentId, OutboxState, ProactiveRunId,
-    ProactiveRunRecord, SecurityLayer, SentinelId, SentinelRecord, SentinelSnooze, SentinelSpec,
-    ThreadId, TimestampMs, ToolState, TraceId, TurnId, TurnState, WorkerState,
+    ProactiveRunRecord, ReflectorProposalId, ReflectorProposalKind, ReflectorProposalRecord,
+    ReflectorProposalStatus, SecurityLayer, SentinelId, SentinelRecord, SentinelSnooze,
+    SentinelSpec, ThreadId, TimestampMs, ToolState, TraceId, TurnId, TurnState, WorkerState,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -27,6 +34,7 @@ use thiserror::Error;
 const INITIAL_SCHEMA_SQL: &str = include_str!("../../../migrations/0001_initial.sql");
 const SPRINT2_SCHEMA_SQL: &str = include_str!("../../../migrations/0002_sprint2.sql");
 const SPRINT3_SCHEMA_SQL: &str = include_str!("../../../migrations/0003_sprint3.sql");
+const SPRINT4_SCHEMA_SQL: &str = include_str!("../../../migrations/0004_sprint4.sql");
 const READER_POOL_SIZE: usize = 8;
 
 #[derive(Debug, Error)]
@@ -65,6 +73,15 @@ pub struct PushSubscriptionRecord {
     pub auth_b64: String,
     pub created_at_ms: TimestampMs,
     pub last_success_ms: Option<TimestampMs>,
+}
+
+/// Disables SQLite global `SQLITE_CONFIG_MEMSTATUS` accounting before the first connection opens.
+/// Removes global `SQLITE_MUTEX_STATIC_MEM` contention so multi-threaded `:memory:` DST scales
+/// linearly across all CPU cores. Safe no-op if SQLite was already initialized.
+pub fn configure_sqlite_for_parallel_dst() {
+    unsafe {
+        let _ = rusqlite::ffi::sqlite3_config(rusqlite::ffi::SQLITE_CONFIG_MEMSTATUS, 0);
+    }
 }
 
 /// Thread-safe Storage Engine combining:
@@ -111,10 +128,14 @@ impl Storage {
         })
     }
 
-    /// Opens an in-memory SQLite database backed by a temp/provided CAS dir (ideal for fast DST).
-    pub fn open_in_memory(cas_dir: impl AsRef<Path>) -> Result<Self, StorageError> {
-        let cas = CasStore::open(cas_dir)?;
-        let writer = Connection::open_in_memory()?;
+    /// Opens an in-memory SQLite database backed by an exact-parity in-memory CAS store (ideal for fast DST).
+    pub fn open_in_memory(_cas_dir: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let cas = CasStore::open_in_memory();
+        let writer = Connection::open_in_memory_with_flags(
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
         writer.execute_batch(
             "PRAGMA foreign_keys = ON;
              PRAGMA temp_store = MEMORY;
@@ -129,6 +150,41 @@ impl Storage {
             rr_index: Arc::new(AtomicUsize::new(0)),
             cas,
         })
+    }
+
+    /// Resets an in-memory storage instance back to an empty post-migration state for reusing
+    /// a thread-local `:memory:` DB across sequential DST seeds without re-parsing DDL.
+    pub fn reset_in_memory(&self) -> Result<(), StorageError> {
+        if self.db_path.is_some() {
+            return Err(StorageError::CorruptRow(
+                "reset_in_memory cannot be called on file-backed Storage".into(),
+            ));
+        }
+        let conn = self.writer.lock().expect("writer mutex poisoned");
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             DELETE FROM reflector_proposals;
+             DELETE FROM feedback_signals;
+             DELETE FROM artifacts;
+             DELETE FROM notifications_log;
+             DELETE FROM capability_leases;
+             DELETE FROM outbox_intents;
+             DELETE FROM task_edges;
+             DELETE FROM task_nodes;
+             DELETE FROM security_violations;
+             DELETE FROM compaction_nodes;
+             DELETE FROM tool_calls;
+             DELETE FROM messages;
+             DELETE FROM turns;
+             DELETE FROM threads;
+             DELETE FROM event_causal_edges;
+             DELETE FROM events;
+             DELETE FROM cas_blobs;
+             DELETE FROM sqlite_sequence;
+             PRAGMA foreign_keys = ON;",
+        )?;
+        self.cas.clear_in_memory();
+        Ok(())
     }
 
     pub fn db_path(&self) -> Option<&Path> {
@@ -351,7 +407,10 @@ impl Storage {
         let mut conn = self.writer.lock().expect("writer mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute_batch(
-            "DELETE FROM notifications_log;
+            "DELETE FROM reflector_proposals;
+             DELETE FROM feedback_signals;
+             DELETE FROM artifacts;
+             DELETE FROM notifications_log;
              DELETE FROM capability_leases;
              DELETE FROM outbox_intents;
              DELETE FROM task_edges;
@@ -389,6 +448,9 @@ impl Storage {
         let task_nodes = self.list_task_nodes(None)?;
         let task_edges = self.list_task_edges(None)?;
         let notifications = self.list_notifications(10_000)?;
+        let artifacts = self.list_artifacts(None)?;
+        let feedback_signals = self.list_feedback_signals(None, 10_000)?;
+        let reflector_proposals = self.list_reflector_proposals(None)?;
 
         #[derive(Serialize)]
         struct DbProjectionSnapshot {
@@ -402,6 +464,9 @@ impl Storage {
             task_nodes: Vec<TaskNodeRecord>,
             task_edges: Vec<TaskEdgeRecord>,
             notifications: Vec<NotificationRecord>,
+            artifacts: Vec<ArtifactRecord>,
+            feedback_signals: Vec<FeedbackRecord>,
+            reflector_proposals: Vec<ReflectorProposalRecord>,
             violations: Vec<SecurityViolationRecord>,
         }
         let snap = DbProjectionSnapshot {
@@ -415,6 +480,9 @@ impl Storage {
             task_nodes,
             task_edges,
             notifications,
+            artifacts,
+            feedback_signals,
+            reflector_proposals,
             violations,
         };
         let bytes = serde_json::to_vec(&snap)?;
@@ -1704,6 +1772,500 @@ impl Storage {
             Ok(rows)
         })
     }
+
+    // =========================================================================
+    // Sprint 4: Artifacts, Feedback Signals, Reflector Proposals, Provenance & Backup
+    // =========================================================================
+
+    pub fn backup_to_dir(
+        &self,
+        dest_dir: impl AsRef<Path>,
+        now_ms: TimestampMs,
+    ) -> Result<BackupManifest, StorageError> {
+        create_atomic_backup(self, dest_dir, now_ms)
+    }
+
+    pub fn event_count(&self) -> Result<usize, StorageError> {
+        self.with_reader(|conn| {
+            let n: i64 = conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
+            Ok(n.max(0) as usize)
+        })
+    }
+
+    pub fn cas_blob_count(&self) -> Result<usize, StorageError> {
+        self.with_reader(|conn| {
+            let n: i64 = conn.query_row("SELECT COUNT(*) FROM cas_blobs", [], |r| r.get(0))?;
+            Ok(n.max(0) as usize)
+        })
+    }
+
+    pub fn list_artifacts(
+        &self,
+        thread_id: Option<ThreadId>,
+    ) -> Result<Vec<ArtifactRecord>, StorageError> {
+        self.with_reader(|conn| {
+            let sql = if thread_id.is_some() {
+                "SELECT artifact_id, thread_id, turn_id, origin_event_id, title, media_type,
+                        card_kind, cas_hash, raw_bytes, metadata_json, created_at_ms
+                 FROM artifacts WHERE thread_id = ?1
+                 ORDER BY created_at_ms DESC, artifact_id DESC"
+            } else {
+                "SELECT artifact_id, thread_id, turn_id, origin_event_id, title, media_type,
+                        card_kind, cas_hash, raw_bytes, metadata_json, created_at_ms
+                 FROM artifacts
+                 ORDER BY created_at_ms ASC, artifact_id ASC"
+            };
+            let mut stmt = conn.prepare(sql)?;
+            let map_row = |r: &rusqlite::Row<'_>| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, String>(9)?,
+                    r.get::<_, i64>(10)?,
+                ))
+            };
+            let rows = if let Some(tid) = thread_id {
+                stmt.query_map(params![tid.to_string()], map_row)?
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                stmt.query_map([], map_row)?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            let mut out = Vec::with_capacity(rows.len());
+            for (
+                aid_s,
+                tid_s,
+                turn_s,
+                orig_s,
+                title,
+                media_type,
+                card_kind,
+                cas_s,
+                raw_bytes,
+                metadata_json,
+                created_at_ms,
+            ) in rows
+            {
+                out.push(ArtifactRecord {
+                    artifact_id: ArtifactId::from_str(&aid_s)
+                        .map_err(|e| StorageError::CorruptRow(format!("artifact_id: {e}")))?,
+                    thread_id: match tid_s {
+                        Some(s) => Some(
+                            ThreadId::from_str(&s)
+                                .map_err(|e| StorageError::CorruptRow(format!("thread_id: {e}")))?,
+                        ),
+                        None => None,
+                    },
+                    turn_id: match turn_s {
+                        Some(s) => Some(
+                            TurnId::from_str(&s)
+                                .map_err(|e| StorageError::CorruptRow(format!("turn_id: {e}")))?,
+                        ),
+                        None => None,
+                    },
+                    origin_event_id: match orig_s {
+                        Some(s) => Some(EventId::from_str(&s).map_err(|e| {
+                            StorageError::CorruptRow(format!("origin_event_id: {e}"))
+                        })?),
+                        None => None,
+                    },
+                    title,
+                    media_type,
+                    card_kind,
+                    cas_hash: CasHash::from_hex(&cas_s)
+                        .map_err(|e| StorageError::CorruptRow(format!("cas_hash: {e}")))?,
+                    raw_bytes: raw_bytes.max(0) as u64,
+                    metadata_json,
+                    created_at_ms,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn get_artifact(
+        &self,
+        artifact_id: ArtifactId,
+    ) -> Result<Option<ArtifactRecord>, StorageError> {
+        let all = self.list_artifacts(None)?;
+        Ok(all.into_iter().find(|a| a.artifact_id == artifact_id))
+    }
+
+    pub fn get_artifact_by_cas_hash(
+        &self,
+        hash: &CasHash,
+    ) -> Result<Option<ArtifactRecord>, StorageError> {
+        let all = self.list_artifacts(None)?;
+        Ok(all.into_iter().find(|a| a.cas_hash == *hash))
+    }
+
+    pub fn list_feedback_signals(
+        &self,
+        thread_id: Option<ThreadId>,
+        limit: usize,
+    ) -> Result<Vec<FeedbackRecord>, StorageError> {
+        self.with_reader(|conn| {
+            let sql = if thread_id.is_some() {
+                "SELECT feedback_id, event_id, target_event_id, target_id, thread_id, turn_id,
+                        signal, tag, note, created_at_ms
+                 FROM feedback_signals
+                 WHERE thread_id = ?1
+                 ORDER BY created_at_ms ASC, feedback_id ASC
+                 LIMIT ?2"
+            } else {
+                "SELECT feedback_id, event_id, target_event_id, target_id, thread_id, turn_id,
+                        signal, tag, note, created_at_ms
+                 FROM feedback_signals
+                 ORDER BY created_at_ms ASC, feedback_id ASC
+                 LIMIT ?1"
+            };
+            let mut stmt = conn.prepare(sql)?;
+            let map_row = |r: &rusqlite::Row<'_>| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                    r.get::<_, i64>(9)?,
+                ))
+            };
+            let rows = if let Some(tid) = thread_id {
+                stmt.query_map(params![tid.to_string(), limit as i64], map_row)?
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                stmt.query_map(params![limit as i64], map_row)?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            let mut out = Vec::with_capacity(rows.len());
+            for (fid_s, ev_s, tev_s, target_id, tid_s, turn_s, sig_s, tag, note, created_at_ms) in
+                rows
+            {
+                let signal: FeedbackSignalKind = serde_json::from_str(&format!("\"{sig_s}\""))?;
+                out.push(FeedbackRecord {
+                    feedback_id: FeedbackId::from_str(&fid_s)
+                        .map_err(|e| StorageError::CorruptRow(format!("feedback_id: {e}")))?,
+                    event_id: EventId::from_str(&ev_s)
+                        .map_err(|e| StorageError::CorruptRow(format!("event_id: {e}")))?,
+                    target_event_id: match tev_s {
+                        Some(s) => Some(EventId::from_str(&s).map_err(|e| {
+                            StorageError::CorruptRow(format!("target_event_id: {e}"))
+                        })?),
+                        None => None,
+                    },
+                    target_id,
+                    thread_id: match tid_s {
+                        Some(s) => Some(
+                            ThreadId::from_str(&s)
+                                .map_err(|e| StorageError::CorruptRow(format!("thread_id: {e}")))?,
+                        ),
+                        None => None,
+                    },
+                    turn_id: match turn_s {
+                        Some(s) => Some(
+                            TurnId::from_str(&s)
+                                .map_err(|e| StorageError::CorruptRow(format!("turn_id: {e}")))?,
+                        ),
+                        None => None,
+                    },
+                    signal,
+                    tag,
+                    note,
+                    created_at_ms,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn list_reflector_proposals(
+        &self,
+        status_filter: Option<ReflectorProposalStatus>,
+    ) -> Result<Vec<ReflectorProposalRecord>, StorageError> {
+        self.with_reader(|conn| {
+            let sql = if status_filter.is_some() {
+                "SELECT proposal_id, origin_event_id, kind, title, summary, target_skill_id,
+                        skill_diff_text, diff_cas_hash, eval_case_json, eval_case_cas_hash,
+                        source_feedback_ids_json, baseline_pass_bps, candidate_pass_bps,
+                        sandbox_verified, status, review_note, created_at_ms, reviewed_at_ms
+                 FROM reflector_proposals
+                 WHERE status = ?1
+                 ORDER BY created_at_ms ASC, proposal_id ASC"
+            } else {
+                "SELECT proposal_id, origin_event_id, kind, title, summary, target_skill_id,
+                        skill_diff_text, diff_cas_hash, eval_case_json, eval_case_cas_hash,
+                        source_feedback_ids_json, baseline_pass_bps, candidate_pass_bps,
+                        sandbox_verified, status, review_note, created_at_ms, reviewed_at_ms
+                 FROM reflector_proposals
+                 ORDER BY created_at_ms ASC, proposal_id ASC"
+            };
+            let mut stmt = conn.prepare(sql)?;
+            let map_row = |r: &rusqlite::Row<'_>| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                    r.get::<_, String>(10)?,
+                    r.get::<_, i64>(11)?,
+                    r.get::<_, i64>(12)?,
+                    r.get::<_, i64>(13)?,
+                    r.get::<_, String>(14)?,
+                    r.get::<_, Option<String>>(15)?,
+                    r.get::<_, i64>(16)?,
+                    r.get::<_, Option<i64>>(17)?,
+                ))
+            };
+            let rows = if let Some(st) = status_filter {
+                stmt.query_map(params![st.as_str()], map_row)?
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                stmt.query_map([], map_row)?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            let mut out = Vec::with_capacity(rows.len());
+            for (
+                pid_s,
+                orig_s,
+                kind_s,
+                title,
+                summary,
+                target_skill_id,
+                skill_diff_text,
+                diff_h,
+                eval_case_json,
+                eval_h,
+                fb_json,
+                base_bps,
+                cand_bps,
+                verified,
+                status_s,
+                review_note,
+                created_at_ms,
+                reviewed_at_ms,
+            ) in rows
+            {
+                let kind: ReflectorProposalKind = serde_json::from_str(&format!("\"{kind_s}\""))?;
+                let status: ReflectorProposalStatus =
+                    serde_json::from_str(&format!("\"{status_s}\""))?;
+                let source_feedback_ids: Vec<String> =
+                    serde_json::from_str(&fb_json).unwrap_or_default();
+                out.push(ReflectorProposalRecord {
+                    proposal_id: ReflectorProposalId::from_str(&pid_s)
+                        .map_err(|e| StorageError::CorruptRow(format!("proposal_id: {e}")))?,
+                    origin_event_id: EventId::from_str(&orig_s)
+                        .map_err(|e| StorageError::CorruptRow(format!("origin_event_id: {e}")))?,
+                    kind,
+                    title,
+                    summary,
+                    target_skill_id,
+                    skill_diff_text,
+                    diff_cas_hash: parse_opt_hash(diff_h)?,
+                    eval_case_json,
+                    eval_case_cas_hash: parse_opt_hash(eval_h)?,
+                    source_feedback_ids,
+                    baseline_pass_bps: base_bps.clamp(0, 10_000) as u16,
+                    candidate_pass_bps: cand_bps.clamp(0, 10_000) as u16,
+                    sandbox_verified: verified != 0,
+                    status,
+                    review_note,
+                    created_at_ms,
+                    reviewed_at_ms,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn get_reflector_proposal(
+        &self,
+        proposal_id: ReflectorProposalId,
+    ) -> Result<Option<ReflectorProposalRecord>, StorageError> {
+        let all = self.list_reflector_proposals(None)?;
+        Ok(all.into_iter().find(|p| p.proposal_id == proposal_id))
+    }
+
+    /// Resolves any target identifier (`event_id`, `artifact_id`, `cas_hash`, `outbox_intent_id`,
+    /// `message_id`, `turn_id`, `node_id`, `claim_id`, `proposal_id`) to its `(target_kind, origin_event_id)`.
+    pub fn resolve_provenance_origin(
+        &self,
+        raw_target_id: &str,
+    ) -> Result<Option<(String, EventId)>, StorageError> {
+        let target = raw_target_id.trim();
+        if target.is_empty() {
+            return Ok(None);
+        }
+        let clean_cas = target.strip_prefix("b3_").unwrap_or(target);
+
+        self.with_reader(|conn| {
+            // 1. Direct event_id
+            if let Some(ev_id_s) = conn
+                .query_row(
+                    "SELECT event_id FROM events WHERE event_id = ?1",
+                    params![target],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                if let Ok(eid) = EventId::from_str(&ev_id_s) {
+                    return Ok(Some(("event".to_string(), eid)));
+                }
+            }
+
+            // 2. Artifact ID or CAS hash
+            if let Some(ev_id_s) = conn
+                .query_row(
+                    "SELECT origin_event_id FROM artifacts WHERE (artifact_id = ?1 OR cas_hash = ?2) AND origin_event_id IS NOT NULL LIMIT 1",
+                    params![target, clean_cas],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                if let Ok(eid) = EventId::from_str(&ev_id_s) {
+                    return Ok(Some(("artifact".to_string(), eid)));
+                }
+            }
+
+            // 3. Outbox intent ID -> latest event for this intent (approval/outbox transition or origin)
+            if let Some(orig_s) = conn
+                .query_row(
+                    "SELECT origin_event_id FROM outbox_intents WHERE intent_id = ?1",
+                    params![target],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                let latest_s: Option<String> = conn
+                    .query_row(
+                        "SELECT event_id FROM events
+                         WHERE kind IN ('outbox_intent_staged', 'approval_transition', 'outbox_transition')
+                           AND payload_json LIKE ?1
+                         ORDER BY global_seq DESC LIMIT 1",
+                        params![format!("%\"{target}\"%")],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let chosen = latest_s.unwrap_or(orig_s);
+                if let Ok(eid) = EventId::from_str(&chosen) {
+                    return Ok(Some(("outbox_intent".to_string(), eid)));
+                }
+            }
+
+            // 4. Reflector proposal ID
+            if let Some(orig_s) = conn
+                .query_row(
+                    "SELECT origin_event_id FROM reflector_proposals WHERE proposal_id = ?1",
+                    params![target],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                if let Ok(eid) = EventId::from_str(&orig_s) {
+                    return Ok(Some(("reflector_proposal".to_string(), eid)));
+                }
+            }
+
+            // 5. Memory claim ID
+            if let Some(orig_s) = conn
+                .query_row(
+                    "SELECT source_event_id FROM mem_claims WHERE claim_id = ?1",
+                    params![target],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                if let Ok(eid) = EventId::from_str(&orig_s) {
+                    return Ok(Some(("memory_claim".to_string(), eid)));
+                }
+            }
+
+            // 6. Message ID -> matching user/assistant message event
+            if let Some(ev_s) = conn
+                .query_row(
+                    "SELECT event_id FROM events
+                     WHERE kind IN ('assistant_message_completed', 'user_message_received')
+                       AND payload_json LIKE ?1
+                     ORDER BY global_seq DESC LIMIT 1",
+                    params![format!("%\"message_id\":\"{target}\"%")],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                if let Ok(eid) = EventId::from_str(&ev_s) {
+                    return Ok(Some(("message".to_string(), eid)));
+                }
+            }
+
+            // 7. Turn ID -> latest event on that turn
+            if let Some(ev_s) = conn
+                .query_row(
+                    "SELECT event_id FROM events
+                     WHERE payload_json LIKE ?1
+                     ORDER BY global_seq DESC LIMIT 1",
+                    params![format!("%\"turn_id\":\"{target}\"%")],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                if let Ok(eid) = EventId::from_str(&ev_s) {
+                    return Ok(Some(("turn".to_string(), eid)));
+                }
+            }
+
+            // 8. Work graph Node ID -> latest event for that node
+            if let Some(ev_s) = conn
+                .query_row(
+                    "SELECT event_id FROM events
+                     WHERE payload_json LIKE ?1
+                     ORDER BY global_seq DESC LIMIT 1",
+                    params![format!("%\"node_id\":\"{target}\"%")],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                if let Ok(eid) = EventId::from_str(&ev_s) {
+                    return Ok(Some(("task_node".to_string(), eid)));
+                }
+            }
+
+            // 9. Fallback: CAS hash mentioned in any event payload
+            if clean_cas.len() >= 12 {
+                if let Some(ev_s) = conn
+                    .query_row(
+                        "SELECT event_id FROM events
+                         WHERE payload_json LIKE ?1
+                         ORDER BY global_seq DESC LIMIT 1",
+                        params![format!("%{clean_cas}%")],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                {
+                    if let Ok(eid) = EventId::from_str(&ev_s) {
+                        return Ok(Some(("cas_blob".to_string(), eid)));
+                    }
+                }
+            }
+
+            Ok(None)
+        })
+    }
 }
 
 fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
@@ -1755,6 +2317,21 @@ fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
         conn.execute_batch(SPRINT3_SCHEMA_SQL)?;
         conn.execute(
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (3, 0)",
+            [],
+        )?;
+    }
+    let has_v4: bool = conn
+        .query_row(
+            "SELECT 1 FROM schema_migrations WHERE version = 4",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if !has_v4 {
+        conn.execute_batch(SPRINT4_SCHEMA_SQL)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (4, 0)",
             [],
         )?;
     }
@@ -2906,6 +3483,148 @@ fn apply_projection_tx(tx: &Transaction<'_>, ev: &EventEnvelope) -> Result<(), S
             }
         }
 
+        EventPayload::ArtifactPublished {
+            artifact_id,
+            turn_id,
+            title,
+            media_type,
+            card_kind,
+            cas_hash,
+            raw_bytes,
+            metadata_json,
+        } => {
+            ensure_cas_meta_tx(
+                tx,
+                cas_hash,
+                media_type,
+                *raw_bytes as usize,
+                ev.occurred_at_ms,
+            )?;
+            tx.execute(
+                "INSERT INTO artifacts
+                 (artifact_id, thread_id, turn_id, origin_event_id, title, media_type, card_kind,
+                  cas_hash, raw_bytes, metadata_json, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    artifact_id.to_string(),
+                    ev.thread_id.map(|t| t.to_string()),
+                    turn_id.map(|t| t.to_string()),
+                    ev.event_id.to_string(),
+                    title,
+                    media_type,
+                    card_kind,
+                    cas_hash.to_hex(),
+                    *raw_bytes as i64,
+                    metadata_json,
+                    ev.occurred_at_ms,
+                ],
+            )?;
+        }
+
+        EventPayload::FeedbackRecorded {
+            feedback_id,
+            target_event_id,
+            target_id,
+            turn_id,
+            signal,
+            tag,
+            note,
+        } => {
+            tx.execute(
+                "INSERT INTO feedback_signals
+                 (feedback_id, event_id, target_event_id, target_id, thread_id, turn_id,
+                  signal, tag, note, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    feedback_id.to_string(),
+                    ev.event_id.to_string(),
+                    target_event_id.map(|e| e.to_string()),
+                    target_id,
+                    ev.thread_id.map(|t| t.to_string()),
+                    turn_id.map(|t| t.to_string()),
+                    signal.as_str(),
+                    tag,
+                    note,
+                    ev.occurred_at_ms,
+                ],
+            )?;
+        }
+
+        EventPayload::ReflectorProposalStaged {
+            proposal_id,
+            proposal_kind,
+            title,
+            summary,
+            target_skill_id,
+            skill_diff_text,
+            diff_cas_hash,
+            eval_case_json,
+            eval_case_cas_hash,
+            source_feedback_ids,
+            baseline_pass_bps,
+            candidate_pass_bps,
+            sandbox_verified,
+        } => {
+            if let Some(dh) = diff_cas_hash {
+                ensure_cas_meta_tx(
+                    tx,
+                    dh,
+                    "text/x-diff; charset=utf-8",
+                    skill_diff_text.as_ref().map(|s| s.len()).unwrap_or(0),
+                    ev.occurred_at_ms,
+                )?;
+            }
+            if let Some(eh) = eval_case_cas_hash {
+                ensure_cas_meta_tx(
+                    tx,
+                    eh,
+                    "application/json",
+                    eval_case_json.as_ref().map(|s| s.len()).unwrap_or(0),
+                    ev.occurred_at_ms,
+                )?;
+            }
+            let fb_json = serde_json::to_string(source_feedback_ids)?;
+            tx.execute(
+                "INSERT INTO reflector_proposals
+                 (proposal_id, origin_event_id, kind, title, summary, target_skill_id,
+                  skill_diff_text, diff_cas_hash, eval_case_json, eval_case_cas_hash,
+                  source_feedback_ids_json, baseline_pass_bps, candidate_pass_bps,
+                  sandbox_verified, status, review_note, created_at_ms, reviewed_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'pending', NULL, ?15, NULL)",
+                params![
+                    proposal_id.to_string(),
+                    ev.event_id.to_string(),
+                    proposal_kind.as_str(),
+                    title,
+                    summary,
+                    target_skill_id,
+                    skill_diff_text,
+                    diff_cas_hash.map(|h| h.to_hex()),
+                    eval_case_json,
+                    eval_case_cas_hash.map(|h| h.to_hex()),
+                    fb_json,
+                    *baseline_pass_bps as i64,
+                    *candidate_pass_bps as i64,
+                    if *sandbox_verified { 1i64 } else { 0i64 },
+                    ev.occurred_at_ms,
+                ],
+            )?;
+        }
+
+        EventPayload::ReflectorProposalDecided {
+            proposal_id,
+            approved,
+            note,
+        } => {
+            let status = if *approved { "promoted" } else { "dismissed" };
+            tx.execute(
+                "UPDATE reflector_proposals
+                 SET status = ?1, review_note = ?2, reviewed_at_ms = ?3
+                 WHERE proposal_id = ?4",
+                params![status, note, ev.occurred_at_ms, proposal_id.to_string()],
+            )?;
+        }
+
         EventPayload::SteeringInjected { .. }
         | EventPayload::CriticVerdictRecorded { .. }
         | EventPayload::MemoryClaimRecorded { .. }
@@ -3175,5 +3894,71 @@ mod tests {
         recovered_storage.commit_events(&rec.events).unwrap();
         assert!(recovered_state.threads[&thread_id].active_turn_id.is_none());
         assert_eq!(recovered_storage.list_messages(thread_id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn atomic_backup_and_restore_verification_detects_tampering() {
+        let src_dir = tempdir().unwrap();
+        let bk_dir = tempdir().unwrap();
+        let storage = Storage::open(src_dir.path()).unwrap();
+        let mut state = KernelState::with_defaults(404);
+
+        let o1 = Kernel::step(
+            &mut state,
+            KernelInput::CreateThread {
+                title: "Backup Drill".into(),
+                default_tier: ModelTier::T1Balanced,
+                harness_kind: HarnessKind::Mock,
+            },
+            1_000,
+        )
+        .unwrap();
+        storage.commit_events(&o1.events).unwrap();
+        let thread_id = o1.events[0].thread_id.unwrap();
+
+        let html = b"<!doctype html><html><body><h1>Metrics</h1></body></html>";
+        let meta = storage
+            .put_cas_blob("text/html", html, 1_500)
+            .expect("put cas");
+        let o2 = Kernel::step(
+            &mut state,
+            KernelInput::PublishArtifact {
+                thread_id: Some(thread_id),
+                turn_id: None,
+                title: "Metrics Dashboard".into(),
+                media_type: "text/html".into(),
+                card_kind: None,
+                cas_hash: meta.hash,
+                raw_bytes: html.len() as u64,
+                metadata_json: "{}".into(),
+                content_bytes: None,
+            },
+            2_000,
+        )
+        .unwrap();
+        storage.commit_events(&o2.events).unwrap();
+
+        let manifest = storage.backup_to_dir(bk_dir.path(), 3_000).unwrap();
+        assert_eq!(manifest.event_count, 2);
+        assert_eq!(manifest.cas_blob_count, 1);
+
+        let report = verify_and_restore_backup(bk_dir.path(), None).unwrap();
+        assert!(report.manifest_verified);
+        assert!(report.db_blake3_verified);
+        assert_eq!(report.cas_blobs_verified, 1);
+        assert_eq!(report.sqlite_integrity, "ok");
+        assert_eq!(report.events_replayed, 2);
+        assert!(report.projection_match);
+        assert!(report.kernel_hydrated);
+        assert!(report.elapsed_ms < 5_000);
+
+        // Tamper with a CAS blob in the backup -> verify_and_restore MUST fail!
+        let cas_rel = &manifest.cas_entries[0].rel_path;
+        let cas_file = bk_dir.path().join("cas").join(cas_rel);
+        let mut raw = std::fs::read(&cas_file).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0x5A;
+        std::fs::write(&cas_file, raw).unwrap();
+        assert!(verify_and_restore_backup(bk_dir.path(), None).is_err());
     }
 }

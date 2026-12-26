@@ -6,11 +6,14 @@
     compactThread,
     createThread,
     getHealth,
+    getProvenance,
     getThreadContext,
     getThreadDetail,
     getWork,
     listApprovals,
+    listArtifacts,
     listMemoryProposals,
+    listReflectorProposals,
     listThreads,
     reportDesktopPresence,
     sendMessage,
@@ -21,6 +24,7 @@
   import { renderMarkdown } from './lib/markdown';
   import type {
     AppTab,
+    ArtifactRecord,
     CapabilityLeaseRecord,
     ChatMessage,
     ConcurrencyLimits,
@@ -29,6 +33,8 @@
     HealthResponse,
     KvCacheTelemetry,
     OutboxIntentRecord,
+    ProvenanceSlice,
+    ReflectorProposalRecord,
     StreamFrame,
     TaskEdgeRecord,
     TaskNodeRecord,
@@ -38,11 +44,18 @@
     TurnSummary,
   } from './lib/types';
   import { mountIosViewportEngine } from './lib/viewport';
+  import ArtifactFrame from './components/ArtifactFrame.svelte';
   import AtlasView from './components/AtlasView.svelte';
+  import FeedbackBar from './components/FeedbackBar.svelte';
   import InboxView from './components/InboxView.svelte';
+  import InspectorDrawer from './components/InspectorDrawer.svelte';
   import McpDrawer from './components/McpDrawer.svelte';
   import ToolTraceAccordion from './components/ToolTraceAccordion.svelte';
   import WorkView from './components/WorkView.svelte';
+  import DecisionCard from './components/cards/DecisionCard.svelte';
+  import DiffCard from './components/cards/DiffCard.svelte';
+  import IncidentCard from './components/cards/IncidentCard.svelte';
+  import TableCard from './components/cards/TableCard.svelte';
 
   let activeTab = $state<AppTab>('chat');
   let health = $state<HealthResponse | null>(null);
@@ -71,6 +84,16 @@
   let latestKvTelemetry = $state<KvCacheTelemetry | null>(null);
   let atlasViewRef: { refreshActiveSubTab: () => Promise<void> } | undefined = $state();
 
+  // Sprint 4: Artifacts, Split-Pane / Sheet Inspector Drawer, Provenance & Weekly Reflector
+  let artifacts = $state<ArtifactRecord[]>([]);
+  let reflectorProposals = $state<ReflectorProposalRecord[]>([]);
+  let inspectorOpen = $state(false);
+  let inspectorMode = $state<'artifacts' | 'provenance'>('artifacts');
+  let selectedArtifactId = $state<string | null>(null);
+  let provenanceSlice = $state<ProvenanceSlice | null>(null);
+  let provenanceLoading = $state(false);
+  let provenanceError = $state<string | null>(null);
+
   let streamingTurnId = $state<string | null>(null);
   let streamingText = $state('');
   let streamingThinking = $state('');
@@ -87,6 +110,7 @@
 
   let sidebarOpen = $state(false);
   let mcpOpen = $state(false);
+  let headerMenuOpen = $state(false);
   let autoScroll = $state(true);
 
   let scrollEl: HTMLElement | undefined = $state();
@@ -124,6 +148,73 @@
     const msgTurnIds = new Set(messages.map((m) => m.turn_id));
     return toolCalls.filter((tc) => !msgTurnIds.has(tc.turn_id));
   });
+
+  const threadArtifacts = $derived.by(() => {
+    if (!activeThreadId) return artifacts;
+    return artifacts.filter((a) => !a.thread_id || a.thread_id === activeThreadId);
+  });
+
+  const pendingReflectorCount = $derived(
+    reflectorProposals.filter((p) => p.status === 'pending').length,
+  );
+  const totalInboxBadgeCount = $derived(pendingApprovalCount + pendingReflectorCount);
+
+  async function refreshArtifacts(threadId?: string | null) {
+    try {
+      const list = await listArtifacts(threadId ?? undefined);
+      artifacts = list;
+      if (selectedArtifactId && !list.some((a) => a.artifact_id === selectedArtifactId)) {
+        selectedArtifactId = list[0]?.artifact_id ?? null;
+      } else if (!selectedArtifactId && list.length > 0) {
+        selectedArtifactId = list[0].artifact_id;
+      }
+    } catch {
+      // keep previous snapshot
+    }
+  }
+
+  async function refreshReflectorProposals() {
+    try {
+      const res = await listReflectorProposals();
+      reflectorProposals = res.proposals;
+    } catch {
+      // keep previous snapshot
+    }
+  }
+
+  function openArtifactInspector(artifactId?: string) {
+    if (artifactId) {
+      selectedArtifactId = artifactId;
+    }
+    inspectorMode = 'artifacts';
+    inspectorOpen = true;
+  }
+
+  async function openProvenanceFor(targetId: string) {
+    inspectorMode = 'provenance';
+    inspectorOpen = true;
+    provenanceLoading = true;
+    provenanceError = null;
+    try {
+      provenanceSlice = await getProvenance(targetId);
+    } catch (e) {
+      provenanceSlice = null;
+      provenanceError = e instanceof Error ? e.message : String(e);
+    } finally {
+      provenanceLoading = false;
+    }
+  }
+
+  async function handleDecisionOptionSelected(
+    artifactId: string,
+    optionId: string,
+    label: string,
+  ) {
+    notificationToast = {
+      title: 'Decision recorded',
+      body: `Selected "${label}" (${optionId}) on artifact ${artifactId.slice(0, 10)}…`,
+    };
+  }
 
   function scrollToBottom(force = false) {
     if (!scrollEl || activeTab !== 'chat') return;
@@ -176,6 +267,7 @@
       window.history.pushState({}, '', clean);
     }
     sidebarOpen = false;
+    headerMenuOpen = false;
   }
 
   function switchTab(tab: AppTab) {
@@ -275,6 +367,7 @@
   async function selectThread(threadId: string) {
     activeThreadId = threadId;
     sidebarOpen = false;
+    headerMenuOpen = false;
     bannerError = null;
     try {
       const detail = await getThreadDetail(threadId);
@@ -290,12 +383,20 @@
       autoScroll = true;
       scrollToBottom(true);
       void refreshThreadContext(threadId);
+      void refreshArtifacts(threadId);
     } catch (e) {
       bannerError = e instanceof Error ? e.message : String(e);
     }
   }
 
+  function refreshActiveTab() {
+    if (activeTab === 'inbox') void refreshInbox();
+    else if (activeTab === 'work') void refreshWork();
+    else if (activeTab === 'atlas') void atlasViewRef?.refreshActiveSubTab();
+  }
+
   async function handleNewThread() {
+    headerMenuOpen = false;
     bannerError = null;
     try {
       const created = await createThread('New conversation', selectedHarness);
@@ -543,6 +644,14 @@
         }
         break;
       }
+      case 'artifact_published': {
+        void refreshArtifacts(activeThreadId);
+        break;
+      }
+      case 'reflector_proposal_updated': {
+        void refreshReflectorProposals();
+        break;
+      }
       case 'resync': {
         if (lastGlobalSeq === 0) {
           void refreshThreadsAndSelect();
@@ -550,6 +659,8 @@
         void refreshInbox();
         void refreshWork();
         void refreshPendingProposals();
+        void refreshArtifacts(activeThreadId);
+        void refreshReflectorProposals();
         break;
       }
       case 'ping':
@@ -583,6 +694,13 @@
 
     const onPopState = () => navigateToRoute(window.location.pathname, false);
     window.addEventListener('popstate', onPopState);
+
+    const onEscape = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape' && headerMenuOpen) {
+        headerMenuOpen = false;
+      }
+    };
+    window.addEventListener('keydown', onEscape);
 
     const onSwMessage = (ev: MessageEvent) => {
       if (ev.data?.type === 'meridian-navigate' && typeof ev.data.route === 'string') {
@@ -625,6 +743,9 @@
         // handled by bannerError
       }
 
+      void refreshArtifacts(activeThreadId);
+      void refreshReflectorProposals();
+
       streamHandle = subscribeEventStream(
         () => lastGlobalSeq,
         handleStreamFrame,
@@ -638,6 +759,7 @@
       cleanupViewport();
       streamHandle?.close();
       window.removeEventListener('popstate', onPopState);
+      window.removeEventListener('keydown', onEscape);
       navigator.serviceWorker?.removeEventListener('message', onSwMessage);
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('pointerdown', onUserActivity);
@@ -703,12 +825,12 @@
         onclick={() => switchTab('inbox')}
       >
         <span>Inbox</span>
-        {#if pendingApprovalCount > 0}
+        {#if totalInboxBadgeCount > 0}
           <span
             data-testid="inbox-badge-count"
             class="mt-0.5 rounded-full bg-amber-400 px-1.5 text-[10px] font-bold text-slate-950"
           >
-            {pendingApprovalCount}
+            {totalInboxBadgeCount}
           </span>
         {/if}
       </button>
@@ -785,8 +907,8 @@
     </div>
 
     <div class="border-t border-slate-800/80 px-3 pt-2.5 text-[11px] text-slate-400">
-      <div>Sprint 3 · Memory, Compaction &amp; Atlas</div>
-      <div class="text-slate-500">100ms Wheel · admitter excluded</div>
+      <div>Sprint 4 · Artifacts, Provenance &amp; Evals</div>
+      <div class="text-slate-500">Sandboxed frames · admitter excluded</div>
     </div>
   </aside>
 
@@ -795,16 +917,20 @@
     <header class="app-header" data-testid="app-header">
       <button
         type="button"
-        class="touch-target flex items-center justify-center rounded-xl border border-slate-800 bg-slate-900/70 text-slate-200 md:hidden"
+        data-testid="header-drawer-btn"
+        class="touch-target flex shrink-0 items-center justify-center rounded-xl border border-slate-800 bg-slate-900/70 text-slate-200 md:hidden"
         aria-label="Open threads"
-        onclick={() => (sidebarOpen = true)}
+        onclick={() => {
+          headerMenuOpen = false;
+          sidebarOpen = true;
+        }}
       >
         ☰
       </button>
 
-      <div class="min-w-0 flex-1">
+      <div class="min-w-0 flex-1" data-testid="header-title-wrap">
         {#if activeTab === 'chat'}
-          <div class="truncate text-sm font-semibold text-slate-100">
+          <div class="truncate text-sm font-semibold text-slate-100" data-testid="header-title">
             {activeThread?.title ?? 'Meridian'}
           </div>
           <div class="flex items-center gap-1.5 text-[11px] text-slate-400">
@@ -816,21 +942,21 @@
             {/if}
           </div>
         {:else if activeTab === 'inbox'}
-          <div class="truncate text-sm font-semibold text-slate-100">
+          <div class="truncate text-sm font-semibold text-slate-100" data-testid="header-title">
             Inbox · Approvals &amp; Outbox
           </div>
           <div class="truncate text-[11px] text-slate-400">
             BLAKE3 payload-bound · {pendingApprovalCount} pending
           </div>
         {:else if activeTab === 'work'}
-          <div class="truncate text-sm font-semibold text-slate-100">
+          <div class="truncate text-sm font-semibold text-slate-100" data-testid="header-title">
             Work · Dynamic Task DAG
           </div>
           <div class="truncate text-[11px] text-slate-400">
             {activeWorkCount} active · isolated agy/pi workers
           </div>
         {:else}
-          <div class="truncate text-sm font-semibold text-slate-100">
+          <div class="truncate text-sm font-semibold text-slate-100" data-testid="header-title">
             Atlas · Memory, Timing &amp; Tools
           </div>
           <div class="truncate text-[11px] text-slate-400">
@@ -843,7 +969,7 @@
         <label class="sr-only" for="harness-select">Chat backend</label>
         <select
           id="harness-select"
-          class="mobile-safe-input touch-target rounded-xl border border-slate-700/80 bg-[#121721] px-2 text-slate-200"
+          class="mobile-safe-input touch-target hidden sm:block rounded-xl border border-slate-700/80 bg-[#121721] px-2 text-slate-200"
           bind:value={selectedHarness}
           aria-label="Chat backend"
         >
@@ -857,12 +983,9 @@
       {:else}
         <button
           type="button"
-          class="touch-target shrink-0 rounded-xl border border-slate-700/80 bg-[#121721] px-2.5 text-xs font-medium text-slate-200 hover:border-teal-400/60"
-          onclick={() => {
-            if (activeTab === 'inbox') void refreshInbox();
-            else if (activeTab === 'work') void refreshWork();
-            else void atlasViewRef?.refreshActiveSubTab();
-          }}
+          data-testid="header-refresh-btn"
+          class="touch-target hidden sm:inline-flex shrink-0 items-center justify-center rounded-xl border border-slate-700/80 bg-[#121721] px-2.5 text-xs font-medium text-slate-200 hover:border-teal-400/60"
+          onclick={refreshActiveTab}
         >
           Refresh
         </button>
@@ -870,7 +993,22 @@
 
       <button
         type="button"
-        class="touch-target shrink-0 rounded-xl border border-slate-700/80 bg-[#121721] px-2.5 text-xs font-medium text-teal-200 hover:border-teal-400/60"
+        data-testid="inspector-toggle-btn"
+        class="touch-target shrink-0 rounded-xl border px-2.5 text-xs font-medium transition {inspectorOpen
+          ? 'border-teal-400/70 bg-teal-500/15 text-teal-100'
+          : 'border-slate-700/80 bg-[#121721] text-slate-200 hover:border-teal-400/60'}"
+        onclick={() => {
+          headerMenuOpen = false;
+          inspectorOpen = !inspectorOpen;
+        }}
+      >
+        Inspect{#if threadArtifacts.length > 0} ({threadArtifacts.length}){/if}
+      </button>
+
+      <button
+        type="button"
+        data-testid="header-mcp-btn"
+        class="touch-target hidden sm:inline-flex shrink-0 items-center justify-center rounded-xl border border-slate-700/80 bg-[#121721] px-2.5 text-xs font-medium text-teal-200 hover:border-teal-400/60"
         onclick={() => (mcpOpen = true)}
       >
         MCP
@@ -878,11 +1016,26 @@
 
       <button
         type="button"
-        class="touch-target shrink-0 rounded-xl border border-slate-700/80 bg-[#121721] px-2.5 text-base font-medium text-slate-100 hover:border-teal-400/60"
+        data-testid="header-new-thread-btn"
+        class="touch-target hidden sm:inline-flex shrink-0 items-center justify-center rounded-xl border border-slate-700/80 bg-[#121721] px-2.5 text-base font-medium text-slate-100 hover:border-teal-400/60"
         aria-label="New thread"
         onclick={handleNewThread}
       >
         +
+      </button>
+
+      <button
+        type="button"
+        data-testid="header-overflow-btn"
+        class="touch-target inline-flex sm:hidden shrink-0 items-center justify-center rounded-xl border px-2 text-base font-semibold transition {headerMenuOpen
+          ? 'border-teal-400/70 bg-teal-500/15 text-teal-100'
+          : 'border-slate-700/80 bg-[#121721] text-slate-200 hover:border-teal-400/60'}"
+        aria-label="More header actions"
+        aria-haspopup="true"
+        aria-expanded={headerMenuOpen}
+        onclick={() => (headerMenuOpen = !headerMenuOpen)}
+      >
+        ⋯
       </button>
     </header>
 
@@ -927,10 +1080,13 @@
         <InboxView
           {approvals}
           {leases}
+          {reflectorProposals}
           {highlightedIntentId}
           vapidPublicKey={health?.vapid_public_key ?? ''}
           {webauthnEnrolled}
           onRefresh={refreshInbox}
+          onRefreshReflector={refreshReflectorProposals}
+          onInspectProvenance={(id) => void openProvenanceFor(id)}
           onPasskeyEnrolled={() => {
             webauthnEnrolled = true;
           }}
@@ -943,6 +1099,7 @@
           turns={workTurns}
           limits={workLimits}
           onRefresh={refreshWork}
+          onInspectProvenance={(id) => void openProvenanceFor(id)}
         />
       {:else if activeTab === 'atlas'}
         <AtlasView
@@ -955,6 +1112,7 @@
             threadContext = ctx;
             latestKvTelemetry = ctx.telemetry;
           }}
+          onInspectProvenance={(id) => void openProvenanceFor(id)}
         />
       {:else}
         <div class="mx-auto flex w-full max-w-3xl flex-col gap-3 py-4">
@@ -1045,9 +1203,87 @@
                     <span>· {harnessLabel(msg.harness_kind)}</span>
                   {/if}
                 </div>
+                <FeedbackBar
+                  targetId={msg.message_id}
+                  threadId={msg.thread_id}
+                  turnId={msg.turn_id}
+                  onInspectProvenance={(id) => void openProvenanceFor(id)}
+                />
               </article>
             {/if}
           {/each}
+
+          {#if threadArtifacts.length > 0}
+            <div data-testid="chat-artifacts-inline" class="space-y-3 pt-1">
+              <div class="flex items-center justify-between gap-2 text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+                <span>Thread Artifacts ({threadArtifacts.length})</span>
+                <button
+                  type="button"
+                  data-testid="open-artifacts-drawer-btn"
+                  class="touch-target rounded-xl border border-slate-700/80 bg-slate-900/70 px-3 text-xs font-medium normal-case text-teal-200 hover:border-teal-400/60"
+                  onclick={() => openArtifactInspector(threadArtifacts[0]?.artifact_id)}
+                >
+                  Open in Inspector
+                </button>
+              </div>
+              {#each threadArtifacts as art (art.artifact_id)}
+                {#if art.card?.card_type === 'incident_card'}
+                  <IncidentCard
+                    card={art.card}
+                    artifactId={art.artifact_id}
+                    onInspectProvenance={(id) => void openProvenanceFor(id)}
+                  />
+                {:else if art.card?.card_type === 'diff_card'}
+                  <DiffCard
+                    card={art.card}
+                    artifactId={art.artifact_id}
+                    onInspectProvenance={(id) => void openProvenanceFor(id)}
+                  />
+                {:else if art.card?.card_type === 'table_card'}
+                  <TableCard
+                    card={art.card}
+                    artifactId={art.artifact_id}
+                    onInspectProvenance={(id) => void openProvenanceFor(id)}
+                  />
+                {:else if art.card?.card_type === 'decision_card'}
+                  <DecisionCard
+                    card={art.card}
+                    artifactId={art.artifact_id}
+                    onInspectProvenance={(id) => void openProvenanceFor(id)}
+                    onSelectOption={(optId, label) =>
+                      void handleDecisionOptionSelected(art.artifact_id, optId, label)}
+                  />
+                {:else if art.content || art.media_type.includes('html') || art.media_type.includes('svg')}
+                  <div class="space-y-1.5">
+                    <ArtifactFrame
+                      artifactId={art.artifact_id}
+                      title={art.title}
+                      mediaType={art.media_type}
+                      content={art.content}
+                      casHash={art.cas_hash}
+                      heightPx={260}
+                    />
+                    <div class="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        class="touch-target rounded-xl border border-slate-700/80 bg-slate-900/70 px-3 text-xs font-medium text-slate-200 hover:border-teal-400/60"
+                        onclick={() => openArtifactInspector(art.artifact_id)}
+                      >
+                        Expand in Drawer
+                      </button>
+                      <button
+                        type="button"
+                        class="touch-target rounded-xl border border-slate-700/80 bg-slate-900/70 px-3 text-xs font-medium text-teal-200 hover:border-teal-400/60"
+                        onclick={() => void openProvenanceFor(art.artifact_id)}
+                      >
+                        Provenance
+                      </button>
+                    </div>
+                  </div>
+                {/if}
+              {/each}
+            </div>
+          {/if}
 
           {#if orphanTraces.length > 0}
             <div class="space-y-1">
@@ -1188,9 +1424,9 @@
           onclick={() => switchTab('inbox')}
         >
           <span>Inbox</span>
-          {#if pendingApprovalCount > 0}
+          {#if totalInboxBadgeCount > 0}
             <span class="rounded-full bg-amber-400 px-1.5 py-0.5 text-[10px] font-bold leading-none text-slate-950">
-              {pendingApprovalCount}
+              {totalInboxBadgeCount}
             </span>
           {/if}
         </button>
@@ -1231,7 +1467,102 @@
       </nav>
     </div>
   </div>
+
+  <!-- Desktop Split-Pane / Mobile Full-Sheet Artifact & Provenance Inspector -->
+  <InspectorDrawer
+    open={inspectorOpen}
+    mode={inspectorMode}
+    artifacts={threadArtifacts.length > 0 ? threadArtifacts : artifacts}
+    {selectedArtifactId}
+    provenance={provenanceSlice}
+    {provenanceLoading}
+    {provenanceError}
+    onClose={() => (inspectorOpen = false)}
+    onModeChange={(m) => (inspectorMode = m)}
+    onSelectArtifact={(id) => (selectedArtifactId = id)}
+    onInspectProvenance={(id) => void openProvenanceFor(id)}
+    onDecisionSelect={(aid, optId, label) => void handleDecisionOptionSelected(aid, optId, label)}
+  />
 </div>
+
+{#if headerMenuOpen}
+  <button
+    type="button"
+    data-testid="header-overflow-backdrop"
+    class="fixed inset-0 z-30 bg-black/40 sm:hidden"
+    aria-label="Close header actions"
+    onclick={() => (headerMenuOpen = false)}
+  ></button>
+  <div
+    data-testid="header-overflow-menu"
+    role="dialog"
+    aria-label="More header actions"
+    class="fixed right-3 z-40 w-56 max-w-[calc(100vw-24px)] rounded-2xl border border-slate-700/80 bg-[#10151f] p-2 shadow-2xl space-y-1.5 sm:hidden"
+    style="top: calc(var(--app-offset-top, 0px) + max(8px, env(safe-area-inset-top)) + 52px);"
+  >
+    {#if activeTab === 'chat'}
+      <div class="px-1.5 py-1">
+        <label class="mb-1 block text-[11px] font-medium text-slate-400" for="mobile-harness-select">
+          Chat backend
+        </label>
+        <select
+          id="mobile-harness-select"
+          data-testid="mobile-harness-select"
+          class="mobile-safe-input touch-target w-full rounded-xl border border-slate-700/80 bg-[#121721] px-2.5 text-slate-200"
+          bind:value={selectedHarness}
+          aria-label="Chat backend"
+          onchange={() => (headerMenuOpen = false)}
+        >
+          <option value="agy_stream_json">agy</option>
+          <option value="pi_json">pi</option>
+          <option value="pi_rpc">pi-rpc</option>
+          {#if health?.available_harnesses.includes('mock')}
+            <option value="mock">mock</option>
+          {/if}
+        </select>
+      </div>
+    {:else}
+      <button
+        type="button"
+        data-testid="mobile-header-refresh-btn"
+        class="touch-target flex w-full items-center justify-between rounded-xl border border-slate-800 bg-slate-900/60 px-3 text-left text-xs font-medium text-slate-200 hover:border-teal-400/60"
+        onclick={() => {
+          headerMenuOpen = false;
+          refreshActiveTab();
+        }}
+      >
+        <span>Refresh</span>
+        <span class="text-slate-400" aria-hidden="true">↻</span>
+      </button>
+    {/if}
+
+    <button
+      type="button"
+      data-testid="mobile-header-mcp-btn"
+      class="touch-target flex w-full items-center justify-between rounded-xl border border-slate-800 bg-slate-900/60 px-3 text-left text-xs font-medium text-teal-200 hover:border-teal-400/60"
+      onclick={() => {
+        headerMenuOpen = false;
+        mcpOpen = true;
+      }}
+    >
+      <span>MCP</span>
+      <span class="text-[11px] text-slate-400">Connectors</span>
+    </button>
+
+    <button
+      type="button"
+      data-testid="mobile-header-new-thread-btn"
+      class="touch-target flex w-full items-center justify-between rounded-xl border border-slate-800 bg-slate-900/60 px-3 text-left text-xs font-medium text-slate-100 hover:border-teal-400/60"
+      onclick={() => {
+        headerMenuOpen = false;
+        void handleNewThread();
+      }}
+    >
+      <span>New thread</span>
+      <span class="text-base leading-none text-slate-300" aria-hidden="true">+</span>
+    </button>
+  </div>
+{/if}
 
 <McpDrawer
   open={mcpOpen}

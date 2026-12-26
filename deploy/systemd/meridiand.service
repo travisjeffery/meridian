@@ -1,0 +1,82 @@
+# Meridian Personal Assistant Daemon — Hardened systemd user service template (Sprint 4)
+#
+# IMPORTANT:
+#   - Do NOT auto-install or replace any existing local service.
+#   - Review paths, Tailscale identity, and encrypted credentials before enabling manually.
+#
+# Manual Installation (user unit):
+#   cargo build --release -p meridian-daemon -p meridian-cli
+#   install -Dm755 target/release/meridiand ~/.local/bin/meridiand
+#   install -Dm755 target/release/mrd ~/.local/bin/mrd
+#   install -Dm644 config/meridian.example.toml ~/.config/meridian/meridian.toml
+#   install -Dm644 deploy/systemd/meridiand.service ~/.config/systemd/user/meridiand.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now meridiand.service
+#
+# Encrypted Credentials Guidance (systemd-creds, systemd >= 250 / 262):
+#   mkdir -p ~/.config/meridian/creds && chmod 700 ~/.config/meridian/creds
+#   printf '%s' "$ANTHROPIC_API_KEY" | systemd-creds encrypt --user --name=anthropic_api_key - ~/.config/meridian/creds/anthropic_api_key.cred
+#   printf '%s' "$GEMINI_API_KEY"    | systemd-creds encrypt --user --name=gemini_api_key - ~/.config/meridian/creds/gemini_api_key.cred
+#   # Uncomment the LoadCredentialEncrypted= lines below when using DirectHttpHarness API keys.
+#   # Credentials are decrypted only into a private tmpfs at $CREDENTIALS_DIRECTORY (0400) for meridiand.
+#
+# Private Tailscale Serve Exposure (NEVER use `tailscale funnel`):
+#   tailscale serve --bg --https=443 http://127.0.0.1:8787
+#   tailscale serve status
+
+[Unit]
+Description=Meridian Local-First Personal Assistant Daemon
+Documentation=https://github.com/travisjeffery/meridian
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=%h/.local/bin/meridiand --check-config --config %h/.config/meridian/meridian.toml
+ExecStart=%h/.local/bin/meridiand --config %h/.config/meridian/meridian.toml --listen 127.0.0.1:8787 --data-dir %h/.local/share/meridian
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+KillMode=control-group
+
+Environment=RUST_LOG=info
+Environment=XDG_DATA_HOME=%h/.local/share
+Environment=XDG_CONFIG_HOME=%h/.config
+Environment=XDG_STATE_HOME=%h/.local/state
+
+# Optional encrypted credentials (uncomment after encrypting with `systemd-creds encrypt --user`):
+# LoadCredentialEncrypted=anthropic_api_key:%h/.config/meridian/creds/anthropic_api_key.cred
+# LoadCredentialEncrypted=gemini_api_key:%h/.config/meridian/creds/gemini_api_key.cred
+# LoadCredentialEncrypted=vapid_private_key:%h/.config/meridian/creds/vapid_private_key.cred
+
+# Filesystem & Process Hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+UMask=0077
+# Note: MemoryDenyWriteExecute=no is required when loading ONNX Runtime / Node-based CLI harnesses (agy/pi).
+MemoryDenyWriteExecute=no
+
+# Explicit writable directories only (meridian data + optional skills & agy/pi worker state)
+ReadWritePaths=%h/.local/share/meridian -%h/.config/meridian/skills -%h/.gemini -%h/.pi -%h/.cache
+
+# Resource discipline (protects desktop responsiveness on 16C/32T + 61 GiB RAM)
+MemoryHigh=2G
+MemoryMax=4G
+TasksMax=256
+LimitNOFILE=8192
+
+[Install]
+WantedBy=default.target

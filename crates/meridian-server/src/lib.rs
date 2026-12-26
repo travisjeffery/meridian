@@ -1,5 +1,6 @@
 pub mod runtime;
 pub mod sprint3;
+pub mod sprint4;
 pub mod webauthn;
 
 pub use runtime::{
@@ -46,7 +47,7 @@ use ulid::Ulid;
 #[folder = "$OUT_DIR/web-dist"]
 struct EmbeddedPwa;
 
-const CSP_HEADER_VALUE: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+const CSP_HEADER_VALUE: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self' data:; frame-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 
 #[derive(Clone)]
 pub struct AppState {
@@ -175,6 +176,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/mcp/call", post(post_mcp_call))
         .route("/cas/{hash}", get(get_cas_blob));
     let api = sprint3::attach_sprint3_routes(api);
+    let api = sprint4::attach_sprint4_routes(api);
 
     Router::new()
         .nest("/api/v1", api)
@@ -326,15 +328,19 @@ async fn auth_and_security_headers(
 
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(CSP_HEADER_VALUE),
-    );
+    if !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(CSP_HEADER_VALUE),
+        );
+    }
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    if !headers.contains_key(header::X_FRAME_OPTIONS) {
+        headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    }
     headers.insert(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),

@@ -1,0 +1,13 @@
+{
+  "id": "kv-01-30turn-multitool-merkle-stability",
+  "turns": 30,
+  "tier0_max_tokens": 2500,
+  "min_cache_hit_rate": 0.85,
+  "pinned_profile_claims": [
+    "User prefers concise Rust & systems answers in America/Toronto timezone.",
+    "Primary production cluster is prod-core in ca-central-1."
+  ],
+  "initial_prompt_for_premount": "Check k8s pod logs and victorialogs errors for auth-proxy",
+  "monotonic_mount_tools": ["linear.ListIssues", "victoriametrics.query"],
+  "loaded_skills": ["incident-triage"]
+}

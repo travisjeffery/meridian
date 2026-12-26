@@ -1,15 +1,19 @@
 <script lang="ts">
   import {
     approveIntent,
+    dismissReflectorProposal,
     editApprovalDraft,
     isStepUpRequiredError,
     panicFreezeLeases,
+    promoteReflectorProposal,
     rejectIntent,
     resolveDeadLetter,
+    runReflector,
   } from '../lib/api';
   import type {
     CapabilityLeaseRecord,
     OutboxIntentRecord,
+    ReflectorProposalRecord,
     StepUpRequiredError,
   } from '../lib/types';
   import {
@@ -21,20 +25,26 @@
   interface Props {
     approvals: OutboxIntentRecord[];
     leases: CapabilityLeaseRecord[];
+    reflectorProposals?: ReflectorProposalRecord[];
     highlightedIntentId: string | null;
     vapidPublicKey: string;
     webauthnEnrolled: boolean;
     onRefresh: () => Promise<void>;
+    onRefreshReflector?: () => Promise<void>;
+    onInspectProvenance?: (targetId: string) => void;
     onPasskeyEnrolled: () => void;
   }
 
   let {
     approvals,
     leases,
+    reflectorProposals = [],
     highlightedIntentId,
     vapidPublicKey,
     webauthnEnrolled,
     onRefresh,
+    onRefreshReflector,
+    onInspectProvenance,
     onPasskeyEnrolled,
   }: Props = $props();
 
@@ -272,6 +282,59 @@
       await onRefresh();
     } catch (e) {
       feedback = { tone: 'err', text: e instanceof Error ? e.message : String(e) };
+    }
+  }
+
+  let reflectorBusy = $state(false);
+  const pendingReflectorProposals = $derived(
+    reflectorProposals.filter((p) => p.status === 'pending'),
+  );
+
+  async function handleRunReflector() {
+    reflectorBusy = true;
+    feedback = null;
+    try {
+      const res = await runReflector();
+      feedback = {
+        tone: 'ok',
+        text: `Weekly Reflector analyzed ${res.report.feedback_analyzed} signal(s) and staged ${res.staged_proposals.length} sandbox-verified proposal(s).`,
+      };
+      await onRefreshReflector?.();
+    } catch (e) {
+      feedback = { tone: 'err', text: e instanceof Error ? e.message : String(e) };
+    } finally {
+      reflectorBusy = false;
+    }
+  }
+
+  async function handlePromoteProposal(item: ReflectorProposalRecord) {
+    busyId = item.proposal_id;
+    feedback = null;
+    try {
+      await promoteReflectorProposal(item.proposal_id, 'Promoted from Inbox');
+      feedback = {
+        tone: 'ok',
+        text: `Promoted skill refinement '${item.title}' after explicit review.`,
+      };
+      await onRefreshReflector?.();
+    } catch (e) {
+      feedback = { tone: 'err', text: e instanceof Error ? e.message : String(e) };
+    } finally {
+      busyId = null;
+    }
+  }
+
+  async function handleDismissProposal(item: ReflectorProposalRecord) {
+    busyId = item.proposal_id;
+    feedback = null;
+    try {
+      await dismissReflectorProposal(item.proposal_id, 'Dismissed in Inbox');
+      feedback = { tone: 'ok', text: `Dismissed reflector proposal '${item.title}'.` };
+      await onRefreshReflector?.();
+    } catch (e) {
+      feedback = { tone: 'err', text: e instanceof Error ? e.message : String(e) };
+    } finally {
+      busyId = null;
     }
   }
 
@@ -579,6 +642,16 @@
             >
               Reject
             </button>
+            {#if onInspectProvenance}
+              <button
+                type="button"
+                data-testid="approval-provenance-btn"
+                class="touch-target rounded-xl border border-slate-700/80 bg-slate-900/70 px-3 text-xs font-medium text-teal-200 hover:border-teal-400/60"
+                onclick={() => onInspectProvenance?.(item.intent_id)}
+              >
+                Provenance
+              </button>
+            {/if}
           </div>
         {:else if item.outbox_state === 'dead_lettered'}
           <div class="flex flex-wrap items-center gap-2 pt-1">
@@ -611,6 +684,102 @@
       </article>
     {/each}
   {/if}
+
+  <!-- Weekly Reflector Self-Improvement Proposals (Inbox-Gated Promotion) -->
+  <section
+    data-testid="reflector-proposals-section"
+    class="rounded-2xl border border-slate-800/80 bg-[#10151f] p-3.5 space-y-3"
+  >
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <div class="min-w-0">
+        <div class="text-xs font-semibold text-slate-100">
+          Weekly Reflector · Skill &amp; Eval Proposals ({pendingReflectorProposals.length} pending)
+        </div>
+        <div class="text-[11px] text-slate-400">
+          Sandbox-verified against 5-axis evals; never promoted without explicit approval.
+        </div>
+      </div>
+      <button
+        type="button"
+        data-testid="run-reflector-btn"
+        disabled={reflectorBusy}
+        class="touch-target shrink-0 rounded-xl border border-teal-400/60 bg-teal-500/15 px-3 text-xs font-semibold text-teal-100 hover:bg-teal-500/25 disabled:opacity-40"
+        onclick={() => void handleRunReflector()}
+      >
+        {reflectorBusy ? 'Analyzing...' : 'Run Reflector'}
+      </button>
+    </div>
+
+    {#if reflectorProposals.length === 0}
+      <p class="text-xs text-slate-400">
+        No skill or eval proposals staged yet. Capture thumbs-down or correction feedback in Chat, then run the Weekly Reflector.
+      </p>
+    {:else}
+      <div class="space-y-2.5">
+        {#each reflectorProposals as prop (prop.proposal_id)}
+          <article
+            data-testid="reflector-proposal-card"
+            class="rounded-xl border border-slate-800 bg-[#0b0e13] p-3 space-y-2"
+          >
+            <div class="flex flex-wrap items-start justify-between gap-2">
+              <div class="min-w-0 flex-1 space-y-1">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="rounded border border-teal-500/40 bg-teal-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-teal-200">
+                    {prop.sandbox_verified ? 'Sandbox Verified ✓' : 'Unverified'}
+                  </span>
+                  <span class="font-mono text-[10px] text-slate-400">
+                    eval {(prop.baseline_pass_bps / 100).toFixed(1)}% → {(prop.candidate_pass_bps / 100).toFixed(1)}%
+                  </span>
+                  <span class="rounded border px-1.5 py-0.5 text-[10px] uppercase {stateBadgeTone(prop.status)}">
+                    {prop.status}
+                  </span>
+                </div>
+                <div class="text-xs font-semibold text-slate-100 break-words">{prop.title}</div>
+                <p class="text-xs text-slate-300 break-words">{prop.summary}</p>
+              </div>
+              {#if onInspectProvenance}
+                <button
+                  type="button"
+                  data-testid="reflector-provenance-btn"
+                  class="touch-target shrink-0 rounded-xl border border-slate-700/80 bg-slate-900/70 px-3 text-xs font-medium text-teal-200"
+                  onclick={() => onInspectProvenance?.(prop.proposal_id)}
+                >
+                  Provenance
+                </button>
+              {/if}
+            </div>
+
+            {#if prop.skill_diff_text}
+              <pre class="max-h-40 max-w-full overflow-x-auto rounded-lg border border-slate-800 bg-[#080b10] p-2 font-mono text-[11px] leading-relaxed text-emerald-200">{prop.skill_diff_text}</pre>
+            {/if}
+
+            {#if prop.status === 'pending'}
+              <div class="flex flex-wrap items-center gap-2 pt-0.5">
+                <button
+                  type="button"
+                  data-testid="reflector-promote-btn"
+                  disabled={busyId === prop.proposal_id}
+                  class="touch-target rounded-xl bg-teal-400 px-3.5 text-xs font-semibold text-slate-950 hover:bg-teal-300 disabled:opacity-40"
+                  onclick={() => void handlePromoteProposal(prop)}
+                >
+                  Promote Skill
+                </button>
+                <button
+                  type="button"
+                  data-testid="reflector-dismiss-btn"
+                  disabled={busyId === prop.proposal_id}
+                  class="touch-target rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 text-xs font-medium text-rose-200"
+                  onclick={() => void handleDismissProposal(prop)}
+                >
+                  Dismiss
+                </button>
+              </div>
+            {/if}
+          </article>
+        {/each}
+      </div>
+    {/if}
+  </section>
 </div>
 
 <!-- WebAuthn Passkey Step-Up Modal (HTTP 428 StepUpRequired) -->

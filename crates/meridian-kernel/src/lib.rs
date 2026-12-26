@@ -6,6 +6,7 @@ pub mod mailbox;
 pub mod policy;
 pub mod proactive;
 pub mod progressive;
+pub mod provenance;
 pub mod wheel;
 
 pub use compaction::{
@@ -40,19 +41,22 @@ pub use progressive::{
     ProgressiveToolCatalog, ServerDirectoryEntry, SkillRegistry, TIER0_MAX_TOKENS,
     compact_server_directory, default_allowed_server_set, render_stage0_directory_block,
 };
+pub use provenance::{DEFAULT_PROVENANCE_MAX_HOPS, compute_provenance_slice, is_root_trigger};
 pub use wheel::{
     ExpiredTimer, L0_SLOTS, L1_SLOTS, L2_SLOTS, L3_SLOTS, TimerToken, TimingWheel,
     TimingWheelStats, WHEEL_TICK_MS,
 };
 
 use meridian_types::{
-    ApprovalState, BudgetEnvelope, BudgetError, BudgetUsage, CallId, CapabilityClass,
-    CapabilityMask, CasHash, CasPointerStub, CompactionId, CompactionNode, CriticVerdict,
-    DEFAULT_ALLOWED_SERVERS, DeadLetterResolution, EdgeCondition, EventActor, EventEnvelope,
-    EventId, EventPayload, HarnessKind, KvCacheTelemetry, LeaseId, MAX_CRITIC_REVISIONS,
-    MAX_WORKER_DEPTH, MessageId, ModelFamily, ModelTier, NodeId, NodeKind, NotificationId,
-    NotificationUrgency, OutboxIntentId, OutboxState, ReconcileOutcome, SecurityLayer, ThreadId,
-    TimestampMs, ToolState, TraceId, TurnId, TurnState, WorkerState, canonicalize_json_str,
+    ApprovalState, ArtifactId, ArtifactRecord, BudgetEnvelope, BudgetError, BudgetUsage, CallId,
+    CapabilityClass, CapabilityMask, CasHash, CasPointerStub, CompactionId, CompactionNode,
+    CriticVerdict, DEFAULT_ALLOWED_SERVERS, DeadLetterResolution, EdgeCondition, EventActor,
+    EventEnvelope, EventId, EventPayload, FeedbackId, FeedbackRecord, FeedbackSignalKind,
+    HarnessKind, KvCacheTelemetry, LeaseId, MAX_CRITIC_REVISIONS, MAX_WORKER_DEPTH, MessageId,
+    ModelFamily, ModelTier, NodeId, NodeKind, NotificationId, NotificationUrgency, OutboxIntentId,
+    OutboxState, ReconcileOutcome, ReflectorProposalId, ReflectorProposalKind,
+    ReflectorProposalRecord, ReflectorProposalStatus, SecurityLayer, ThreadId, TimestampMs,
+    ToolState, TraceId, TurnId, TurnState, WorkerState, canonicalize_json_str,
     derive_idempotency_key, is_forbidden_server, is_high_risk_action, normalize_server_name,
 };
 use serde::{Deserialize, Serialize};
@@ -135,6 +139,18 @@ impl DeterministicRng {
     pub fn next_compaction_id(&mut self, now_ms: TimestampMs) -> CompactionId {
         CompactionId::from_parts(now_ms.max(0) as u64, self.next_u128_80bit())
     }
+
+    pub fn next_artifact_id(&mut self, now_ms: TimestampMs) -> ArtifactId {
+        ArtifactId::from_parts(now_ms.max(0) as u64, self.next_u128_80bit())
+    }
+
+    pub fn next_feedback_id(&mut self, now_ms: TimestampMs) -> FeedbackId {
+        FeedbackId::from_parts(now_ms.max(0) as u64, self.next_u128_80bit())
+    }
+
+    pub fn next_reflector_proposal_id(&mut self, now_ms: TimestampMs) -> ReflectorProposalId {
+        ReflectorProposalId::from_parts(now_ms.max(0) as u64, self.next_u128_80bit())
+    }
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -151,6 +167,8 @@ pub enum KernelError {
     NodeNotFound(NodeId),
     #[error("capability lease not found: {0}")]
     LeaseNotFound(LeaseId),
+    #[error("reflector proposal not found: {0}")]
+    ReflectorProposalNotFound(ReflectorProposalId),
     #[error("thread {thread_id} already has active turn {active_turn_id}")]
     ThreadBusy {
         thread_id: ThreadId,
@@ -352,11 +370,19 @@ pub struct KernelState {
     pub task_edges: BTreeMap<(NodeId, NodeId), TaskEdgeRecord>,
     pub critic_verdicts: Vec<CriticVerdictRecord>,
     pub notifications: Vec<NotificationRecord>,
+    pub artifacts: BTreeMap<ArtifactId, ArtifactRecord>,
+    pub feedback_signals: Vec<FeedbackRecord>,
+    pub reflector_proposals: BTreeMap<ReflectorProposalId, ReflectorProposalRecord>,
     pub causal_seq: BTreeMap<EventId, u64>,
     pub security_violations: Vec<SecurityViolationRecord>,
     pub allowed_servers: BTreeSet<String>,
     pub read_only_mode: bool,
     pub rng: DeterministicRng,
+    /// Transient in-memory context bundles carried from `SubmitUserMessage` into
+    /// `ToolCallCompleted` continuations for the same active turn. Excluded from
+    /// serialization and `canonical_hash()` so event-log replay remains bit-identical.
+    #[serde(skip)]
+    pub active_turn_contexts: BTreeMap<TurnId, TurnContextBundle>,
 }
 
 impl KernelState {
@@ -375,11 +401,15 @@ impl KernelState {
             task_edges: BTreeMap::new(),
             critic_verdicts: Vec::new(),
             notifications: Vec::new(),
+            artifacts: BTreeMap::new(),
+            feedback_signals: Vec::new(),
+            reflector_proposals: BTreeMap::new(),
             causal_seq: BTreeMap::new(),
             security_violations: Vec::new(),
             allowed_servers,
             read_only_mode,
             rng: DeterministicRng::new(seed),
+            active_turn_contexts: BTreeMap::new(),
         }
     }
 
@@ -408,6 +438,9 @@ impl KernelState {
             task_edges: Vec<&'a TaskEdgeRecord>,
             critic_verdicts: &'a [CriticVerdictRecord],
             notifications: &'a [NotificationRecord],
+            artifacts: &'a BTreeMap<ArtifactId, ArtifactRecord>,
+            feedback_signals: &'a [FeedbackRecord],
+            reflector_proposals: &'a BTreeMap<ReflectorProposalId, ReflectorProposalRecord>,
             security_violations: &'a [SecurityViolationRecord],
         }
         let snap = CanonicalSnapshot {
@@ -424,6 +457,9 @@ impl KernelState {
             task_edges: self.task_edges.values().collect(),
             critic_verdicts: &self.critic_verdicts,
             notifications: &self.notifications,
+            artifacts: &self.artifacts,
+            feedback_signals: &self.feedback_signals,
+            reflector_proposals: &self.reflector_proposals,
             security_violations: &self.security_violations,
         };
         let bytes =
@@ -761,6 +797,48 @@ pub enum KernelInput {
         actor: EventActor,
         payload: EventPayload,
     },
+    // =========================================================================
+    // Sprint 4: Rich Artifacts, Feedback Signals & Weekly Reflector Proposals
+    // =========================================================================
+    PublishArtifact {
+        thread_id: Option<ThreadId>,
+        turn_id: Option<TurnId>,
+        title: String,
+        media_type: String,
+        card_kind: Option<String>,
+        cas_hash: CasHash,
+        raw_bytes: u64,
+        metadata_json: String,
+        content_bytes: Option<Vec<u8>>,
+    },
+    RecordFeedback {
+        thread_id: Option<ThreadId>,
+        turn_id: Option<TurnId>,
+        target_event_id: Option<EventId>,
+        target_id: String,
+        signal: FeedbackSignalKind,
+        tag: Option<String>,
+        note: Option<String>,
+    },
+    StageReflectorProposal {
+        kind: ReflectorProposalKind,
+        title: String,
+        summary: String,
+        target_skill_id: Option<String>,
+        skill_diff_text: Option<String>,
+        diff_cas_hash: Option<CasHash>,
+        eval_case_json: Option<String>,
+        eval_case_cas_hash: Option<CasHash>,
+        source_feedback_ids: Vec<String>,
+        baseline_pass_bps: u16,
+        candidate_pass_bps: u16,
+        sandbox_verified: bool,
+    },
+    DecideReflectorProposal {
+        proposal_id: ReflectorProposalId,
+        approved: bool,
+        note: Option<String>,
+    },
     CrashRecover,
 }
 
@@ -1073,6 +1151,13 @@ impl Kernel {
                     context.prev_prefix_checkpoint.as_ref(),
                 );
                 let prefix_checkpoint = PrefixCacheCheckpoint::from_compiled(&compiled);
+
+                // Carry live turn context forward for any ToolCallCompleted continuation step
+                // on this turn so post-tool synthesis sees pinned profile, retrieved memory,
+                // mounted tool schemas, loaded skill docs, and the latest prefix checkpoint.
+                let mut carried_ctx = context;
+                carried_ctx.prev_prefix_checkpoint = Some(prefix_checkpoint.clone());
+                state.active_turn_contexts.insert(turn_id, carried_ctx);
 
                 out.effects.push(Effect::PersistCasBlob {
                     hash: compiled.prompt_cas_hash,
@@ -1669,24 +1754,35 @@ impl Kernel {
                          Synthesize the answer for the user based on this tool output.",
                         tc.server, tc.tool_name, output_preview
                     );
+                    let carried_ctx = state
+                        .active_turn_contexts
+                        .get(&turn_id)
+                        .cloned()
+                        .unwrap_or_default();
                     let ctx_req = ContextBuildRequest {
                         allowed_servers: &state.allowed_servers,
-                        pinned_profile_claims: &[],
+                        pinned_profile_claims: &carried_ctx.pinned_profile_claims,
                         mounted_tools: &thread.mounted_tools,
-                        mounted_tool_schemas: None,
+                        mounted_tool_schemas: carried_ctx.mounted_tool_schemas.as_deref(),
                         loaded_skills: &thread.mounted_skills,
-                        loaded_skill_docs: None,
+                        loaded_skill_docs: carried_ctx.loaded_skill_docs.as_deref(),
                         latest_compaction: latest_compaction.as_ref(),
                         history: &history,
-                        retrieved_memory_snippets: &[],
-                        active_work_summary: None,
+                        retrieved_memory_snippets: &carried_ctx.retrieved_memory_snippets,
+                        active_work_summary: carried_ctx.active_work_summary.as_deref(),
                         steers: &turn.steering_directives,
                         current_user_message: &tool_summary,
                         now_ms,
-                        budget: ContextBudgetConfig::default(),
+                        budget: carried_ctx.context_budget.unwrap_or_default(),
                     };
-                    let compiled = MerkleContextBuilder::build_v3(&ctx_req, None);
+                    let compiled = MerkleContextBuilder::build_v3(
+                        &ctx_req,
+                        carried_ctx.prev_prefix_checkpoint.as_ref(),
+                    );
                     let prefix_checkpoint = PrefixCacheCheckpoint::from_compiled(&compiled);
+                    if let Some(entry) = state.active_turn_contexts.get_mut(&turn_id) {
+                        entry.prev_prefix_checkpoint = Some(prefix_checkpoint.clone());
+                    }
                     out.effects.push(Effect::RunHarnessStep {
                         thread_id,
                         turn_id,
@@ -4322,7 +4418,258 @@ impl Kernel {
                 )?;
             }
 
+            KernelInput::PublishArtifact {
+                thread_id,
+                turn_id,
+                title,
+                media_type,
+                card_kind,
+                cas_hash,
+                raw_bytes,
+                metadata_json,
+                content_bytes,
+            } => {
+                if title.trim().is_empty() {
+                    return Err(KernelError::InvalidInput(
+                        "artifact title cannot be empty".to_string(),
+                    ));
+                }
+                if media_type.trim().is_empty() {
+                    return Err(KernelError::InvalidInput(
+                        "artifact media_type cannot be empty".to_string(),
+                    ));
+                }
+                if let Some(bytes) = content_bytes {
+                    out.effects.push(Effect::PersistCasBlob {
+                        hash: cas_hash,
+                        media_type: media_type.clone(),
+                        bytes,
+                    });
+                }
+                let artifact_id = state.rng.next_artifact_id(now_ms);
+                let (trace_id, parents, actor) = if let Some(tid) = turn_id {
+                    if let Some(turn) = state.turns.get(&tid) {
+                        (
+                            turn.trace_id,
+                            turn.last_event_id.into_iter().collect(),
+                            EventActor::Orchestrator { turn_id: tid },
+                        )
+                    } else {
+                        (
+                            state.rng.next_trace_id(now_ms),
+                            thread_id
+                                .and_then(|th| state.threads.get(&th).and_then(|t| t.last_event_id))
+                                .into_iter()
+                                .collect(),
+                            EventActor::System,
+                        )
+                    }
+                } else {
+                    (
+                        state.rng.next_trace_id(now_ms),
+                        thread_id
+                            .and_then(|th| state.threads.get(&th).and_then(|t| t.last_event_id))
+                            .into_iter()
+                            .collect(),
+                        EventActor::System,
+                    )
+                };
+                emit(
+                    state,
+                    &mut out,
+                    thread_id,
+                    trace_id,
+                    parents,
+                    now_ms,
+                    actor,
+                    EventPayload::ArtifactPublished {
+                        artifact_id,
+                        turn_id,
+                        title,
+                        media_type,
+                        card_kind,
+                        cas_hash,
+                        raw_bytes,
+                        metadata_json,
+                    },
+                )?;
+            }
+
+            KernelInput::RecordFeedback {
+                thread_id,
+                turn_id,
+                target_event_id,
+                target_id,
+                signal,
+                tag,
+                note,
+            } => {
+                if target_id.trim().is_empty() {
+                    return Err(KernelError::InvalidInput(
+                        "feedback target_id cannot be empty".to_string(),
+                    ));
+                }
+                let feedback_id = state.rng.next_feedback_id(now_ms);
+                let mut parents: SmallVec<[EventId; 2]> = SmallVec::new();
+                if let Some(ev_id) = target_event_id {
+                    if state.causal_seq.contains_key(&ev_id) {
+                        parents.push(ev_id);
+                    }
+                }
+                if parents.is_empty() {
+                    if let Some(tid) = turn_id {
+                        if let Some(p) = state.turns.get(&tid).and_then(|t| t.last_event_id) {
+                            parents.push(p);
+                        }
+                    } else if let Some(th) = thread_id {
+                        if let Some(p) = state.threads.get(&th).and_then(|t| t.last_event_id) {
+                            parents.push(p);
+                        }
+                    }
+                }
+                let trace_id = turn_id
+                    .and_then(|tid| state.turns.get(&tid).map(|t| t.trace_id))
+                    .unwrap_or_else(|| state.rng.next_trace_id(now_ms));
+                emit(
+                    state,
+                    &mut out,
+                    thread_id,
+                    trace_id,
+                    parents,
+                    now_ms,
+                    EventActor::User {
+                        device_id: "feedback".to_string(),
+                    },
+                    EventPayload::FeedbackRecorded {
+                        feedback_id,
+                        target_event_id,
+                        target_id,
+                        turn_id,
+                        signal,
+                        tag,
+                        note,
+                    },
+                )?;
+            }
+
+            KernelInput::StageReflectorProposal {
+                kind,
+                title,
+                summary,
+                target_skill_id,
+                skill_diff_text,
+                diff_cas_hash,
+                eval_case_json,
+                eval_case_cas_hash,
+                source_feedback_ids,
+                baseline_pass_bps,
+                candidate_pass_bps,
+                sandbox_verified,
+            } => {
+                if title.trim().is_empty() {
+                    return Err(KernelError::InvalidInput(
+                        "reflector proposal title cannot be empty".to_string(),
+                    ));
+                }
+                if let (Some(diff), Some(h)) = (&skill_diff_text, diff_cas_hash) {
+                    out.effects.push(Effect::PersistCasBlob {
+                        hash: h,
+                        media_type: "text/x-diff; charset=utf-8".to_string(),
+                        bytes: diff.as_bytes().to_vec(),
+                    });
+                }
+                if let (Some(eval_json), Some(h)) = (&eval_case_json, eval_case_cas_hash) {
+                    out.effects.push(Effect::PersistCasBlob {
+                        hash: h,
+                        media_type: "application/json".to_string(),
+                        bytes: eval_json.as_bytes().to_vec(),
+                    });
+                }
+                let proposal_id = state.rng.next_reflector_proposal_id(now_ms);
+                let trace_id = state.rng.next_trace_id(now_ms);
+                let mut parents: SmallVec<[EventId; 2]> = SmallVec::new();
+                for fid in &source_feedback_ids {
+                    if let Some(rec) = state
+                        .feedback_signals
+                        .iter()
+                        .find(|f| f.feedback_id.to_string() == *fid)
+                    {
+                        if parents.len() < 2 && state.causal_seq.contains_key(&rec.event_id) {
+                            parents.push(rec.event_id);
+                        }
+                    }
+                }
+                emit(
+                    state,
+                    &mut out,
+                    None,
+                    trace_id,
+                    parents,
+                    now_ms,
+                    EventActor::Proactive {
+                        source_id: "weekly_reflector".to_string(),
+                    },
+                    EventPayload::ReflectorProposalStaged {
+                        proposal_id,
+                        proposal_kind: kind,
+                        title,
+                        summary,
+                        target_skill_id,
+                        skill_diff_text,
+                        diff_cas_hash,
+                        eval_case_json,
+                        eval_case_cas_hash,
+                        source_feedback_ids,
+                        baseline_pass_bps,
+                        candidate_pass_bps,
+                        sandbox_verified,
+                    },
+                )?;
+            }
+
+            KernelInput::DecideReflectorProposal {
+                proposal_id,
+                approved,
+                note,
+            } => {
+                let prop = state
+                    .reflector_proposals
+                    .get(&proposal_id)
+                    .ok_or(KernelError::ReflectorProposalNotFound(proposal_id))?
+                    .clone();
+                if prop.status != ReflectorProposalStatus::Pending {
+                    return Err(KernelError::InvalidInput(format!(
+                        "reflector proposal {proposal_id} is already {:?}",
+                        prop.status
+                    )));
+                }
+                let trace_id = state.rng.next_trace_id(now_ms);
+                let parents: SmallVec<[EventId; 2]> =
+                    if state.causal_seq.contains_key(&prop.origin_event_id) {
+                        smallvec![prop.origin_event_id]
+                    } else {
+                        SmallVec::new()
+                    };
+                emit(
+                    state,
+                    &mut out,
+                    None,
+                    trace_id,
+                    parents,
+                    now_ms,
+                    EventActor::User {
+                        device_id: "inbox".to_string(),
+                    },
+                    EventPayload::ReflectorProposalDecided {
+                        proposal_id,
+                        approved,
+                        note,
+                    },
+                )?;
+            }
+
             KernelInput::CrashRecover => {
+                state.active_turn_contexts.clear();
                 // 1. Recover active task nodes (docs/DESIGN.md §6.2):
                 // Any node in Provisioning / Running / Verifying from a prior epoch fails cleanly
                 // and reaps its budget lease.
@@ -4678,6 +5025,7 @@ impl Kernel {
                 turn.updated_at_ms = event.occurred_at_ms;
                 let thread_id = turn.thread_id;
                 if to.is_terminal() {
+                    state.active_turn_contexts.remove(turn_id);
                     if let Some(thread) = state.threads.get_mut(&thread_id) {
                         if thread.active_turn_id == Some(*turn_id) {
                             thread.active_turn_id = None;
@@ -5343,6 +5691,119 @@ impl Kernel {
                             tokens_after: *tokens_after,
                             created_at_ms: event.occurred_at_ms,
                         });
+                }
+            }
+
+            EventPayload::ArtifactPublished {
+                artifact_id,
+                turn_id,
+                title,
+                media_type,
+                card_kind,
+                cas_hash,
+                raw_bytes,
+                metadata_json,
+            } => {
+                state.artifacts.insert(
+                    *artifact_id,
+                    ArtifactRecord {
+                        artifact_id: *artifact_id,
+                        thread_id: event.thread_id,
+                        turn_id: *turn_id,
+                        origin_event_id: Some(event.event_id),
+                        title: title.clone(),
+                        media_type: media_type.clone(),
+                        card_kind: card_kind.clone(),
+                        cas_hash: *cas_hash,
+                        raw_bytes: *raw_bytes,
+                        metadata_json: metadata_json.clone(),
+                        created_at_ms: event.occurred_at_ms,
+                    },
+                );
+                if let Some(tid) = turn_id {
+                    if let Some(turn) = state.turns.get_mut(tid) {
+                        turn.last_event_id = Some(event.event_id);
+                        turn.updated_at_ms = event.occurred_at_ms;
+                    }
+                }
+            }
+
+            EventPayload::FeedbackRecorded {
+                feedback_id,
+                target_event_id,
+                target_id,
+                turn_id,
+                signal,
+                tag,
+                note,
+            } => {
+                state.feedback_signals.push(FeedbackRecord {
+                    feedback_id: *feedback_id,
+                    event_id: event.event_id,
+                    target_event_id: *target_event_id,
+                    target_id: target_id.clone(),
+                    thread_id: event.thread_id,
+                    turn_id: *turn_id,
+                    signal: *signal,
+                    tag: tag.clone(),
+                    note: note.clone(),
+                    created_at_ms: event.occurred_at_ms,
+                });
+            }
+
+            EventPayload::ReflectorProposalStaged {
+                proposal_id,
+                proposal_kind,
+                title,
+                summary,
+                target_skill_id,
+                skill_diff_text,
+                diff_cas_hash,
+                eval_case_json,
+                eval_case_cas_hash,
+                source_feedback_ids,
+                baseline_pass_bps,
+                candidate_pass_bps,
+                sandbox_verified,
+            } => {
+                state.reflector_proposals.insert(
+                    *proposal_id,
+                    ReflectorProposalRecord {
+                        proposal_id: *proposal_id,
+                        origin_event_id: event.event_id,
+                        kind: *proposal_kind,
+                        title: title.clone(),
+                        summary: summary.clone(),
+                        target_skill_id: target_skill_id.clone(),
+                        skill_diff_text: skill_diff_text.clone(),
+                        diff_cas_hash: *diff_cas_hash,
+                        eval_case_json: eval_case_json.clone(),
+                        eval_case_cas_hash: *eval_case_cas_hash,
+                        source_feedback_ids: source_feedback_ids.clone(),
+                        baseline_pass_bps: *baseline_pass_bps,
+                        candidate_pass_bps: *candidate_pass_bps,
+                        sandbox_verified: *sandbox_verified,
+                        status: ReflectorProposalStatus::Pending,
+                        review_note: None,
+                        created_at_ms: event.occurred_at_ms,
+                        reviewed_at_ms: None,
+                    },
+                );
+            }
+
+            EventPayload::ReflectorProposalDecided {
+                proposal_id,
+                approved,
+                note,
+            } => {
+                if let Some(prop) = state.reflector_proposals.get_mut(proposal_id) {
+                    prop.status = if *approved {
+                        ReflectorProposalStatus::Promoted
+                    } else {
+                        ReflectorProposalStatus::Dismissed
+                    };
+                    prop.review_note = note.clone();
+                    prop.reviewed_at_ms = Some(event.occurred_at_ms);
                 }
             }
 
@@ -7370,5 +7831,217 @@ mod tests {
             state.outbox_intents[&intent_id].outbox_state,
             OutboxState::Confirmed
         );
+    }
+
+    #[test]
+    fn tool_completed_carries_forward_live_turn_context_into_build_v3() {
+        let mut state = KernelState::with_defaults(777);
+        let t_out = Kernel::step(
+            &mut state,
+            KernelInput::CreateThread {
+                title: "Context Carryover".into(),
+                default_tier: ModelTier::T1Balanced,
+                harness_kind: HarnessKind::Mock,
+            },
+            1_000,
+        )
+        .unwrap();
+        let thread_id = t_out.events[0].thread_id.unwrap();
+
+        let bundle = TurnContextBundle {
+            pinned_profile_claims: vec!["Travis prefers America/Toronto timestamps".into()],
+            mounted_tool_schemas: Some(
+                "kubernetes.pods_list: {\"type\":\"object\",\"properties\":{\"namespace\":{\"type\":\"string\"}}}"
+                    .into(),
+            ),
+            loaded_skill_docs: Some("## Incident Triage Skill\nCheck pod restarts first.".into()),
+            retrieved_memory_snippets: vec![
+                "prod-core cluster runs on ca-central-1 since Dec 2026".into(),
+            ],
+            active_work_summary: Some("0 active background workers".into()),
+            context_budget: None,
+            prev_prefix_checkpoint: None,
+        };
+
+        let sub = Kernel::step(
+            &mut state,
+            KernelInput::SubmitUserMessage {
+                thread_id,
+                text: "Inspect crashing pods".into(),
+                attachment_hashes: vec![],
+                budget: BudgetEnvelope::default(),
+                device_id: "desktop".into(),
+                harness_override: None,
+                context: bundle,
+            },
+            2_000,
+        )
+        .unwrap();
+        let turn_id = state.threads[&thread_id].active_turn_id.unwrap();
+        let initial_t1_hash = sub
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::RunHarnessStep { prefix_hash_t1, .. } => Some(*prefix_hash_t1),
+                _ => None,
+            })
+            .expect("initial harness step");
+
+        Kernel::step(
+            &mut state,
+            KernelInput::RequestToolCall {
+                thread_id,
+                turn_id,
+                server: "kubernetes".into(),
+                tool: "pods_list".into(),
+                cap: CapabilityClass::R2ReadExternal,
+                args_json: r#"{"namespace":"prod-core"}"#.into(),
+            },
+            2_200,
+        )
+        .unwrap();
+        let call_id = state.tool_calls.keys().next().copied().unwrap();
+
+        let cont = Kernel::step(
+            &mut state,
+            KernelInput::ToolCallCompleted {
+                thread_id,
+                turn_id,
+                call_id,
+                output_preview: "auth-proxy-7f9b8c CrashLoopBackOff restarts=7".into(),
+                output_cas_hash: None,
+                continue_turn: true,
+            },
+            2_500,
+        )
+        .unwrap();
+
+        let (compiled_prompt, cont_t1_hash, telemetry) = cont
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::RunHarnessStep {
+                    compiled_prompt,
+                    prefix_hash_t1,
+                    telemetry,
+                    ..
+                } => Some((compiled_prompt.clone(), *prefix_hash_t1, telemetry.clone())),
+                _ => None,
+            })
+            .expect("continuation harness step");
+
+        assert!(compiled_prompt.contains("Travis prefers America/Toronto timestamps"));
+        assert!(compiled_prompt.contains("kubernetes.pods_list:"));
+        assert!(compiled_prompt.contains("## Incident Triage Skill"));
+        assert!(compiled_prompt.contains("prod-core cluster runs on ca-central-1"));
+        assert!(compiled_prompt.contains("auth-proxy-7f9b8c CrashLoopBackOff"));
+        assert_eq!(cont_t1_hash, initial_t1_hash);
+        assert!(telemetry.t0_cache_hit);
+        assert!(telemetry.t1_cache_hit);
+    }
+
+    #[test]
+    fn sprint4_artifact_feedback_and_reflector_replay_equivalence() {
+        let mut state = KernelState::with_defaults(909);
+        let mut log = Vec::new();
+
+        let s1 = Kernel::step(
+            &mut state,
+            KernelInput::CreateThread {
+                title: "S4 Replay".into(),
+                default_tier: ModelTier::T1Balanced,
+                harness_kind: HarnessKind::Mock,
+            },
+            1_000,
+        )
+        .unwrap();
+        let thread_id = s1.events[0].thread_id.unwrap();
+        log.extend(s1.events);
+
+        let art_bytes = b"<html><body><h1>Dashboard</h1></body></html>";
+        let art_hash = CasHash::from_bytes(art_bytes);
+        let s2 = Kernel::step(
+            &mut state,
+            KernelInput::PublishArtifact {
+                thread_id: Some(thread_id),
+                turn_id: None,
+                title: "Latency Dashboard".into(),
+                media_type: "text/html".into(),
+                card_kind: None,
+                cas_hash: art_hash,
+                raw_bytes: art_bytes.len() as u64,
+                metadata_json: "{}".into(),
+                content_bytes: Some(art_bytes.to_vec()),
+            },
+            2_000,
+        )
+        .unwrap();
+        let art_evt = s2.events[0].event_id;
+        let art_id = state.artifacts.keys().next().copied().unwrap();
+        log.extend(s2.events);
+
+        let s3 = Kernel::step(
+            &mut state,
+            KernelInput::RecordFeedback {
+                thread_id: Some(thread_id),
+                turn_id: None,
+                target_event_id: Some(art_evt),
+                target_id: art_id.to_string(),
+                signal: FeedbackSignalKind::ThumbsDown,
+                tag: Some("victorialogs".into()),
+                note: Some("Filter by namespace=prod first".into()),
+            },
+            3_000,
+        )
+        .unwrap();
+        let fb_id = state.feedback_signals[0].feedback_id;
+        log.extend(s3.events);
+
+        let diff_text = "--- a/skills/incident-triage.md\n+++ b/skills/incident-triage.md\n@@ -1 +1,2 @@\n+Always filter VictoriaLogs by namespace=prod first.\n";
+        let diff_hash = CasHash::from_bytes(diff_text.as_bytes());
+        let s4 = Kernel::step(
+            &mut state,
+            KernelInput::StageReflectorProposal {
+                kind: ReflectorProposalKind::SkillPackDiff,
+                title: "Filter prod namespace first".into(),
+                summary: "Derived from user thumbs-down feedback".into(),
+                target_skill_id: Some("incident-triage".into()),
+                skill_diff_text: Some(diff_text.into()),
+                diff_cas_hash: Some(diff_hash),
+                eval_case_json: None,
+                eval_case_cas_hash: None,
+                source_feedback_ids: vec![fb_id.to_string()],
+                baseline_pass_bps: 9600,
+                candidate_pass_bps: 9800,
+                sandbox_verified: true,
+            },
+            4_000,
+        )
+        .unwrap();
+        let prop_id = state.reflector_proposals.keys().next().copied().unwrap();
+        log.extend(s4.events);
+
+        let s5 = Kernel::step(
+            &mut state,
+            KernelInput::DecideReflectorProposal {
+                proposal_id: prop_id,
+                approved: true,
+                note: Some("Looks good".into()),
+            },
+            5_000,
+        )
+        .unwrap();
+        log.extend(s5.events);
+
+        assert_eq!(
+            state.reflector_proposals[&prop_id].status,
+            ReflectorProposalStatus::Promoted
+        );
+
+        let mut replayed = KernelState::with_defaults(12345);
+        for ev in &log {
+            Kernel::apply_event(&mut replayed, ev).unwrap();
+        }
+        assert_eq!(state.canonical_hash(), replayed.canonical_hash());
     }
 }

@@ -1,10 +1,11 @@
+use crate::artifacts::{FeedbackSignalKind, ReflectorProposalKind};
 use crate::budget::{BudgetEnvelope, BudgetUsage};
 use crate::dag::{CriticVerdict, EdgeCondition, ModelFamily, NodeKind};
 use crate::fsm::{ApprovalState, OutboxState, ToolState, TurnState, WorkerState};
 use crate::ids::{
-    CadenceId, CallId, CasHash, ClaimId, CompactionId, EntityId, EventId, LeaseId, MessageId,
-    NodeId, NotificationId, OutboxIntentId, ProposalId, SentinelId, ThreadId, TimestampMs, TraceId,
-    TurnId,
+    ArtifactId, CadenceId, CallId, CasHash, ClaimId, CompactionId, EntityId, EventId, FeedbackId,
+    LeaseId, MessageId, NodeId, NotificationId, OutboxIntentId, ProposalId, ReflectorProposalId,
+    SentinelId, ThreadId, TimestampMs, TraceId, TurnId,
 };
 use crate::memory::{EntityKind, MemorySourceKind};
 use crate::notify::NotificationUrgency;
@@ -363,6 +364,48 @@ pub enum EventPayload {
         dry_run: bool,
         summary: String,
     },
+    // =========================================================================
+    // Sprint 4: Rich Artifacts, Feedback Signals & Weekly Reflector Proposals
+    // =========================================================================
+    ArtifactPublished {
+        artifact_id: ArtifactId,
+        turn_id: Option<TurnId>,
+        title: String,
+        media_type: String,
+        card_kind: Option<String>,
+        cas_hash: CasHash,
+        raw_bytes: u64,
+        metadata_json: String,
+    },
+    FeedbackRecorded {
+        feedback_id: FeedbackId,
+        target_event_id: Option<EventId>,
+        target_id: String,
+        turn_id: Option<TurnId>,
+        signal: FeedbackSignalKind,
+        tag: Option<String>,
+        note: Option<String>,
+    },
+    ReflectorProposalStaged {
+        proposal_id: ReflectorProposalId,
+        proposal_kind: ReflectorProposalKind,
+        title: String,
+        summary: String,
+        target_skill_id: Option<String>,
+        skill_diff_text: Option<String>,
+        diff_cas_hash: Option<CasHash>,
+        eval_case_json: Option<String>,
+        eval_case_cas_hash: Option<CasHash>,
+        source_feedback_ids: Vec<String>,
+        baseline_pass_bps: u16,
+        candidate_pass_bps: u16,
+        sandbox_verified: bool,
+    },
+    ReflectorProposalDecided {
+        proposal_id: ReflectorProposalId,
+        approved: bool,
+        note: Option<String>,
+    },
 }
 
 impl EventPayload {
@@ -405,6 +448,10 @@ impl EventPayload {
             Self::CadenceFired { .. } => "cadence_fired",
             Self::SentinelUpserted { .. } => "sentinel_upserted",
             Self::SentinelEvaluated { .. } => "sentinel_evaluated",
+            Self::ArtifactPublished { .. } => "artifact_published",
+            Self::FeedbackRecorded { .. } => "feedback_recorded",
+            Self::ReflectorProposalStaged { .. } => "reflector_proposal_staged",
+            Self::ReflectorProposalDecided { .. } => "reflector_proposal_decided",
         }
     }
 }

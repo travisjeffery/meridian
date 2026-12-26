@@ -361,6 +361,8 @@ export interface StreamFrame {
     | 'security_violation'
     | 'thread_updated'
     | 'kv_telemetry'
+    | 'artifact_published'
+    | 'reflector_proposal_updated'
     | 'resync'
     | 'ping';
   global_seq?: number;
@@ -719,4 +721,254 @@ export interface McpHealthResponse {
   admitter_excluded_layers: number;
   token_health: McpTokenHealth;
   servers: McpServerHealthRow[];
+}
+
+// =============================================================================
+// Sprint 4: Rich Artifacts, Causal Provenance, Feedback & Weekly Reflector
+// =============================================================================
+
+export interface IncidentLogExcerpt {
+  timestamp: string;
+  level: string;
+  source: string;
+  message: string;
+  cas_hash?: string | null;
+}
+
+export interface CardAction {
+  id: string;
+  label: string;
+  kind: string;
+  payload?: string | null;
+}
+
+export interface IncidentCardData {
+  card_type: 'incident_card';
+  severity: string;
+  title: string;
+  summary: string;
+  affected_services: string[];
+  sparkline_label?: string | null;
+  sparkline_points: number[];
+  log_excerpts: IncidentLogExcerpt[];
+  actions?: CardAction[];
+}
+
+export interface DiffLine {
+  kind: 'context' | 'add' | 'del' | string;
+  old_line?: number | null;
+  new_line?: number | null;
+  text: string;
+}
+
+export interface DiffHunk {
+  header: string;
+  lines: DiffLine[];
+}
+
+export interface DiffCardData {
+  card_type: 'diff_card';
+  title: string;
+  file_path: string;
+  base_ref?: string | null;
+  head_ref?: string | null;
+  additions: number;
+  deletions: number;
+  hunks: DiffHunk[];
+}
+
+export interface TableColumn {
+  key: string;
+  label: string;
+  numeric?: boolean;
+}
+
+export interface TableCardData {
+  card_type: 'table_card';
+  title: string;
+  subtitle?: string | null;
+  columns: TableColumn[];
+  rows: string[][];
+  sortable?: boolean;
+  filterable?: boolean;
+}
+
+export interface DecisionOption {
+  id: string;
+  label: string;
+  summary: string;
+  pros: string[];
+  cons: string[];
+  recommended?: boolean;
+}
+
+export interface DecisionCardData {
+  card_type: 'decision_card';
+  title: string;
+  prompt: string;
+  status: string;
+  selected_option_id?: string | null;
+  options: DecisionOption[];
+}
+
+export type MeridianCard =
+  | IncidentCardData
+  | DiffCardData
+  | TableCardData
+  | DecisionCardData;
+
+export interface ArtifactRecord {
+  artifact_id: string;
+  thread_id: string | null;
+  turn_id: string | null;
+  origin_event_id: string | null;
+  title: string;
+  media_type: string;
+  card_kind: string | null;
+  cas_hash: string;
+  raw_bytes: number;
+  metadata_json: string;
+  created_at_ms: number;
+  content?: string | null;
+  card?: MeridianCard | null;
+}
+
+export interface ProvenanceEdge {
+  parent_event_id: string;
+  child_event_id: string;
+}
+
+export interface ProvenanceEventNode {
+  event_id: string;
+  global_seq: number;
+  stream_seq: number | null;
+  trace_id: string;
+  thread_id: string | null;
+  occurred_at_ms: number;
+  actor_label: string;
+  kind: string;
+  category: string;
+  summary: string;
+  causal_parents: string[];
+  cas_hashes: string[];
+  hop_distance: number;
+}
+
+export interface ProvenanceMcpEvidence {
+  event_id: string;
+  call_id: string;
+  server: string;
+  tool: string;
+  capability_class: CapabilityClass;
+  output_cas_hash: string | null;
+  output_preview: string | null;
+  occurred_at_ms: number;
+}
+
+export interface ProvenanceMemoryClaim {
+  event_id: string;
+  claim_id: string;
+  entity_name: string;
+  predicate: string;
+  content_text: string;
+  source_kind: string;
+  occurred_at_ms: number;
+}
+
+export interface ProvenanceCompactionRef {
+  event_id: string;
+  compaction_id: string;
+  span_start_seq: number;
+  span_end_seq: number;
+  summary_cas_hash: string;
+  tokens_before: number;
+  tokens_after: number;
+  pointer_count: number;
+  occurred_at_ms: number;
+}
+
+export interface ProvenanceOutboxRecord {
+  event_id: string;
+  intent_id: string;
+  server: string;
+  tool_name: string;
+  approval_state: ApprovalState;
+  outbox_state: OutboxState;
+  payload_blake3: string;
+  revision: number;
+  remote_ref: string | null;
+  occurred_at_ms: number;
+}
+
+export interface ProvenanceArtifactRef {
+  event_id: string;
+  artifact_id: string;
+  title: string;
+  media_type: string;
+  card_kind: string | null;
+  cas_hash: string;
+  occurred_at_ms: number;
+}
+
+export interface ProvenanceSlice {
+  target_id: string;
+  target_kind: string;
+  origin_event_id: string;
+  trace_id: string;
+  thread_id: string | null;
+  turn_id: string | null;
+  root_triggers: ProvenanceEventNode[];
+  timeline: ProvenanceEventNode[];
+  edges: ProvenanceEdge[];
+  mcp_evidence: ProvenanceMcpEvidence[];
+  memory_claims: ProvenanceMemoryClaim[];
+  compaction_pointers: ProvenanceCompactionRef[];
+  outbox_records: ProvenanceOutboxRecord[];
+  artifacts: ProvenanceArtifactRef[];
+  max_hops: number;
+  truncated: boolean;
+}
+
+export type FeedbackSignalKind = 'thumbs_up' | 'thumbs_down' | 'edit' | 'reject' | 'correction';
+
+export interface FeedbackRecord {
+  feedback_id: string;
+  event_id: string;
+  target_event_id: string | null;
+  target_id: string;
+  thread_id: string | null;
+  turn_id: string | null;
+  signal: FeedbackSignalKind;
+  tag: string | null;
+  note: string | null;
+  created_at_ms: number;
+}
+
+export interface ReflectorProposalRecord {
+  proposal_id: string;
+  origin_event_id: string;
+  kind: 'skill_pack_diff' | 'eval_regression_case' | 'combined';
+  title: string;
+  summary: string;
+  target_skill_id: string | null;
+  skill_diff_text: string | null;
+  diff_cas_hash: string | null;
+  eval_case_json: string | null;
+  eval_case_cas_hash: string | null;
+  source_feedback_ids: string[];
+  baseline_pass_bps: number;
+  candidate_pass_bps: number;
+  sandbox_verified: boolean;
+  status: 'pending' | 'promoted' | 'dismissed';
+  review_note: string | null;
+  created_at_ms: number;
+  reviewed_at_ms: number | null;
+}
+
+export interface ReflectorRunReport {
+  feedback_analyzed: number;
+  negative_signals_clustered: number;
+  baseline_eval_passed: boolean;
+  baseline_pass_bps: number;
+  rejected_unsafe_candidates: number;
 }

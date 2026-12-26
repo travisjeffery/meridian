@@ -833,6 +833,32 @@ impl SkillRegistry {
         parts.join("\n\n")
     }
 
+    /// Returns a cloned registry with additional Markdown appended to `skill_id` in memory
+    /// (used for sandboxed reflector evaluation without touching files on disk).
+    pub fn with_appended_markdown(&self, skill_id: &str, added_markdown: &str) -> Self {
+        let mut next = self.clone();
+        let key = skill_id.trim();
+        if let Some(doc) = next.skills.get_mut(key) {
+            if !doc.body_markdown.is_empty() && !doc.body_markdown.ends_with('\n') {
+                doc.body_markdown.push('\n');
+            }
+            doc.body_markdown.push_str(added_markdown);
+        } else {
+            next.skills.insert(
+                key.to_string(),
+                SkillDocument {
+                    skill_id: key.to_string(),
+                    title: format!("Meridian Skill: {key}"),
+                    description: "Sandbox candidate skill refinement".to_string(),
+                    tags: vec!["reflected".into()],
+                    body_markdown: added_markdown.to_string(),
+                    source_path: None,
+                },
+            );
+        }
+        next
+    }
+
     fn seed_builtin_skills(&mut self) {
         let builtins = [
             SkillDocument {

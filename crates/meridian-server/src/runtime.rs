@@ -60,6 +60,10 @@ pub struct StreamFrame {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notification: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reflector_proposal: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
@@ -83,6 +87,8 @@ impl StreamFrame {
             work_node: None,
             work_edge: None,
             notification: None,
+            artifact: None,
+            reflector_proposal: None,
             server: None,
             tool: None,
             rule: None,
@@ -903,6 +909,86 @@ impl RuntimeHandle {
             let _ = tokio::time::timeout(Duration::from_secs(6), rx).await;
         }
         let _ = self.storage.checkpoint_wal();
+    }
+
+    pub async fn step_data(&self, input: KernelInput) -> Result<Vec<EventEnvelope>, RuntimeError> {
+        self.send_data(input).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn publish_artifact(
+        &self,
+        thread_id: Option<ThreadId>,
+        turn_id: Option<TurnId>,
+        title: String,
+        media_type: String,
+        card_kind: Option<String>,
+        cas_hash: CasHash,
+        raw_bytes: u64,
+        metadata_json: String,
+    ) -> Result<meridian_types::ArtifactRecord, RuntimeError> {
+        let events = self
+            .send_data(KernelInput::PublishArtifact {
+                thread_id,
+                turn_id,
+                title,
+                media_type,
+                card_kind,
+                cas_hash,
+                raw_bytes,
+                metadata_json,
+                content_bytes: None,
+            })
+            .await?;
+        for ev in events {
+            if let EventPayload::ArtifactPublished { artifact_id, .. } = ev.payload {
+                if let Some(rec) = self.storage.get_artifact(artifact_id)? {
+                    return Ok(rec);
+                }
+            }
+        }
+        Err(RuntimeError::Kernel(KernelError::InvalidInput(
+            "artifact publish event missing".into(),
+        )))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_feedback(
+        &self,
+        thread_id: Option<ThreadId>,
+        turn_id: Option<TurnId>,
+        target_event_id: Option<meridian_types::EventId>,
+        target_id: String,
+        signal: meridian_types::FeedbackSignalKind,
+        tag: Option<String>,
+        note: Option<String>,
+    ) -> Result<meridian_types::FeedbackRecord, RuntimeError> {
+        let events = self
+            .send_data(KernelInput::RecordFeedback {
+                thread_id,
+                turn_id,
+                target_event_id,
+                target_id,
+                signal,
+                tag,
+                note,
+            })
+            .await?;
+        for ev in events {
+            if let EventPayload::FeedbackRecorded { feedback_id, .. } = ev.payload {
+                if let Some(rec) = self
+                    .storage
+                    .list_feedback_signals(thread_id, 500)?
+                    .into_iter()
+                    .find(|f| f.feedback_id == feedback_id)
+                {
+                    return Ok(rec);
+                }
+            }
+        }
+        Err(RuntimeError::Kernel(KernelError::InvalidInput(
+            "feedback event missing".into(),
+        )))
     }
 
     async fn send_data(&self, input: KernelInput) -> Result<Vec<EventEnvelope>, RuntimeError> {
@@ -2901,6 +2987,31 @@ pub fn event_to_stream_frame(state: &KernelState, ev: &EventEnvelope) -> Option<
                 .and_then(|rec| serde_json::to_value(rec).ok());
             Some(f)
         }
+        EventPayload::ArtifactPublished {
+            artifact_id,
+            turn_id,
+            ..
+        } => {
+            let mut f = StreamFrame::empty("artifact_published");
+            f.global_seq = Some(ev.global_seq);
+            f.thread_id = ev.thread_id;
+            f.turn_id = *turn_id;
+            f.artifact = state
+                .artifacts
+                .get(artifact_id)
+                .and_then(|rec| serde_json::to_value(rec).ok());
+            Some(f)
+        }
+        EventPayload::ReflectorProposalStaged { proposal_id, .. }
+        | EventPayload::ReflectorProposalDecided { proposal_id, .. } => {
+            let mut f = StreamFrame::empty("reflector_proposal_updated");
+            f.global_seq = Some(ev.global_seq);
+            f.reflector_proposal = state
+                .reflector_proposals
+                .get(proposal_id)
+                .and_then(|rec| serde_json::to_value(rec).ok());
+            Some(f)
+        }
         EventPayload::SecurityPolicyViolation {
             attempted_server,
             attempted_tool,
@@ -3009,6 +3120,25 @@ pub fn event_to_replay_frame(ev: &EventEnvelope) -> Option<StreamFrame> {
             f.thread_id = ev.thread_id;
             f.turn_id = Some(*turn_id);
             f.work_node = Some(serde_json::json!({ "node_id": node_id }));
+            Some(f)
+        }
+        EventPayload::ArtifactPublished {
+            artifact_id,
+            turn_id,
+            ..
+        } => {
+            let mut f = StreamFrame::empty("artifact_published");
+            f.global_seq = Some(ev.global_seq);
+            f.thread_id = ev.thread_id;
+            f.turn_id = *turn_id;
+            f.artifact = Some(serde_json::json!({ "artifact_id": artifact_id }));
+            Some(f)
+        }
+        EventPayload::ReflectorProposalStaged { proposal_id, .. }
+        | EventPayload::ReflectorProposalDecided { proposal_id, .. } => {
+            let mut f = StreamFrame::empty("reflector_proposal_updated");
+            f.global_seq = Some(ev.global_seq);
+            f.reflector_proposal = Some(serde_json::json!({ "proposal_id": proposal_id }));
             Some(f)
         }
         EventPayload::SecurityPolicyViolation {

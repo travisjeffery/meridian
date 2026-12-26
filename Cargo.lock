@@ -1329,6 +1329,9 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "futures-util",
+ "libc",
+ "meridian-eval",
+ "meridian-kernel",
  "meridian-mcp",
  "meridian-storage",
  "meridian-types",
@@ -1336,6 +1339,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "toml",
 ]
 
 [[package]]
@@ -1344,16 +1348,35 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "clap",
+ "meridian-kernel",
  "meridian-mcp",
  "meridian-server",
  "meridian-storage",
  "meridian-types",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "toml",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "meridian-eval"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "meridian-kernel",
+ "meridian-mcp",
+ "meridian-memory",
+ "meridian-storage",
+ "meridian-types",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "ulid",
 ]
 
 [[package]]
@@ -1463,6 +1486,7 @@ dependencies = [
  "futures-util",
  "hex",
  "http",
+ "meridian-eval",
  "meridian-harness",
  "meridian-kernel",
  "meridian-mcp",

@@ -20,9 +20,11 @@
     turns: TurnSummary[];
     limits: ConcurrencyLimits | null;
     onRefresh: () => Promise<void>;
+    onInspectProvenance?: (targetId: string) => void;
   }
 
-  let { nodes, edges, criticVerdicts, turns, limits, onRefresh }: Props = $props();
+  let { nodes, edges, criticVerdicts, turns, limits, onRefresh, onInspectProvenance }: Props =
+    $props();
 
   let steerTextByNode = $state<Record<string, string>>({});
   let turnSteerText = $state('');
@@ -471,6 +473,16 @@
                         onclick={() => handlePromoteNode(item.node, graph.threadId)}
                       >
                         Promote Result
+                      </button>
+                    {/if}
+                    {#if onInspectProvenance}
+                      <button
+                        type="button"
+                        data-testid="worker-provenance-button"
+                        class="touch-target rounded-xl border border-slate-700/80 bg-slate-900/70 px-3 text-xs font-medium text-teal-200 hover:border-teal-400/60"
+                        onclick={() => onInspectProvenance?.(item.node.node_id)}
+                      >
+                        Provenance
                       </button>
                     {/if}
                   </div>

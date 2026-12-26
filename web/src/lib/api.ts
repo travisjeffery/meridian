@@ -1,10 +1,13 @@
 import type {
   ApprovalsListResponse,
+  ArtifactRecord,
   CadenceRecord,
   CatalogToolsResponse,
   CompactionNode,
   ConsolidationReport,
   EntityKind,
+  FeedbackRecord,
+  FeedbackSignalKind,
   HarnessKind,
   HealthResponse,
   McpHealthResponse,
@@ -14,8 +17,12 @@ import type {
   MemoryGraphSnapshot,
   MemoryProposal,
   MemorySearchResponse,
+  MeridianCard,
   OutboxIntentRecord,
   ProactiveRunRecord,
+  ProvenanceSlice,
+  ReflectorProposalRecord,
+  ReflectorRunReport,
   ScheduleExpr,
   SentinelRecord,
   SkillSummary,
@@ -836,4 +843,104 @@ export function subscribeEventStream(
       es = null;
     },
   };
+}
+
+// =============================================================================
+// Sprint 4: Rich Artifacts, Causal Provenance, Feedback & Weekly Reflector
+// =============================================================================
+
+export async function listArtifacts(threadId?: string | null): Promise<ArtifactRecord[]> {
+  const qs = threadId ? `?thread_id=${encodeURIComponent(threadId)}` : '';
+  const data = await apiFetch<{ artifacts: ArtifactRecord[] }>(`/api/v1/artifacts${qs}`);
+  return data.artifacts;
+}
+
+export async function getArtifact(artifactId: string): Promise<ArtifactRecord> {
+  const data = await apiFetch<{ artifact: ArtifactRecord }>(
+    `/api/v1/artifacts/${encodeURIComponent(artifactId)}`,
+  );
+  return data.artifact;
+}
+
+export async function createArtifact(payload: {
+  thread_id?: string | null;
+  turn_id?: string | null;
+  title: string;
+  media_type?: string;
+  card?: MeridianCard;
+  content?: string;
+  metadata?: Record<string, unknown>;
+}): Promise<ArtifactRecord> {
+  const data = await apiFetch<{ artifact: ArtifactRecord }>('/api/v1/artifacts', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  return data.artifact;
+}
+
+export async function getProvenance(targetId: string, maxHops = 64): Promise<ProvenanceSlice> {
+  const data = await apiFetch<{ provenance: ProvenanceSlice }>(
+    `/api/v1/provenance/${encodeURIComponent(targetId)}?max_hops=${maxHops}`,
+  );
+  return data.provenance;
+}
+
+export async function listFeedback(threadId?: string | null): Promise<FeedbackRecord[]> {
+  const qs = threadId ? `?thread_id=${encodeURIComponent(threadId)}` : '';
+  const data = await apiFetch<{ feedback: FeedbackRecord[] }>(`/api/v1/feedback${qs}`);
+  return data.feedback;
+}
+
+export async function recordFeedback(payload: {
+  target_id: string;
+  target_event_id?: string | null;
+  thread_id?: string | null;
+  turn_id?: string | null;
+  signal: FeedbackSignalKind;
+  tag?: string;
+  note?: string;
+}): Promise<FeedbackRecord> {
+  const data = await apiFetch<{ feedback: FeedbackRecord }>('/api/v1/feedback', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  return data.feedback;
+}
+
+export async function listReflectorProposals(status?: string): Promise<{
+  proposals: ReflectorProposalRecord[];
+  pending_count: number;
+}> {
+  const qs = status ? `?status=${encodeURIComponent(status)}` : '';
+  return apiFetch(`/api/v1/reflector/proposals${qs}`);
+}
+
+export async function runReflector(): Promise<{
+  report: ReflectorRunReport;
+  staged_proposals: ReflectorProposalRecord[];
+}> {
+  return apiFetch('/api/v1/reflector/run', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export async function promoteReflectorProposal(
+  proposalId: string,
+  note?: string,
+): Promise<{ proposal: ReflectorProposalRecord; written_skill_path?: string | null }> {
+  return apiFetch(`/api/v1/reflector/proposals/${encodeURIComponent(proposalId)}/promote`, {
+    method: 'POST',
+    body: JSON.stringify({ note }),
+  });
+}
+
+export async function dismissReflectorProposal(
+  proposalId: string,
+  note?: string,
+): Promise<{ proposal: ReflectorProposalRecord }> {
+  return apiFetch(`/api/v1/reflector/proposals/${encodeURIComponent(proposalId)}/dismiss`, {
+    method: 'POST',
+    body: JSON.stringify({ note }),
+  });
 }

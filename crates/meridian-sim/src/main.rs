@@ -1,6 +1,21 @@
-use clap::Parser;
-use meridian_sim::{SeedReport, run_seed};
+use clap::{Parser, ValueEnum};
+use meridian_sim::{FaultRate, SeedReport, SimWorkspace, run_seed_in_workspace};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliFaultRate {
+    Normal,
+    High,
+}
+
+impl From<CliFaultRate> for FaultRate {
+    fn from(value: CliFaultRate) -> Self {
+        match value {
+            CliFaultRate::Normal => FaultRate::Normal,
+            CliFaultRate::High => FaultRate::High,
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -16,13 +31,19 @@ struct Cli {
     #[arg(long, default_value_t = 1)]
     start_seed: u64,
 
+    /// Fault injection intensity (normal | high)
+    #[arg(long, value_enum, default_value_t = CliFaultRate::Normal)]
+    fault_rate: CliFaultRate,
+
     /// Worker thread count (0 = automatic based on available parallelism)
     #[arg(long, default_value_t = 0)]
     threads: usize,
 }
 
 fn main() {
+    meridian_storage::configure_sqlite_for_parallel_dst();
     let cli = Cli::parse();
+    let fault_rate: FaultRate = cli.fault_rate.into();
     let start = std::time::Instant::now();
     let end_seed = cli.start_seed.saturating_add(cli.seeds);
     let worker_count = if cli.threads > 0 {
@@ -41,13 +62,14 @@ fn main() {
             .map(|_| {
                 let next_seed_ref = &next_seed;
                 scope.spawn(move || {
+                    let mut ws = SimWorkspace::new();
                     let mut local = Vec::new();
                     loop {
                         let seed = next_seed_ref.fetch_add(1, Ordering::Relaxed);
                         if seed >= end_seed {
                             break;
                         }
-                        local.push(run_seed(seed));
+                        local.push(run_seed_in_workspace(&mut ws, seed, fault_rate));
                     }
                     local
                 })
@@ -89,8 +111,9 @@ fn main() {
     }
 
     println!(
-        "PASS: {} seeds completed in {:.2}s (events={}, crashes_survived={}, outbox_intents={}, outbox_reconciliations={}, dag_nodes={}, critic_verdicts={}, memory_checks={}, compactions={}, proactive_ticks={}, security_violations_caught={}, invariant_violations=0)",
+        "PASS: {} seeds (fault_rate={}) completed in {:.2}s (events={}, crashes_survived={}, outbox_intents={}, outbox_reconciliations={}, dag_nodes={}, critic_verdicts={}, memory_checks={}, compactions={}, proactive_ticks={}, security_violations_caught={}, invariant_violations=0)",
         cli.seeds,
+        fault_rate.as_str(),
         start.elapsed().as_secs_f64(),
         events,
         crashes,

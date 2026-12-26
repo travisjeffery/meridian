@@ -62,7 +62,7 @@ pub struct WakeBudgetSnapshot {
 pub struct AtlasServices {
     memory: MemoryGraph,
     catalog: Arc<RwLock<ProgressiveToolCatalog>>,
-    skills: Arc<SkillRegistry>,
+    skills: Arc<RwLock<SkillRegistry>>,
     wheel: Arc<Mutex<TimingWheel<WheelJob>>>,
     wake_guard: Arc<Mutex<WakeBudgetGuard>>,
     prefix_checkpoints: Arc<Mutex<HashMap<ThreadId, PrefixCacheCheckpoint>>>,
@@ -83,7 +83,9 @@ impl AtlasServices {
         let catalog = Arc::new(RwLock::new(ProgressiveToolCatalog::with_defaults(
             config.mcp.allowed_servers.clone(),
         )));
-        let skills = Arc::new(SkillRegistry::load(Some(&config.skills.skills_dir)));
+        let skills = Arc::new(RwLock::new(SkillRegistry::load(Some(
+            &config.skills.skills_dir,
+        ))));
         let wheel = Arc::new(Mutex::new(TimingWheel::new(now_ms)));
         let wake_guard = Arc::new(Mutex::new(WakeBudgetGuard::new(
             config.proactive.wake_budget,
@@ -111,8 +113,17 @@ impl AtlasServices {
         &self.catalog
     }
 
-    pub fn skills(&self) -> &Arc<SkillRegistry> {
-        &self.skills
+    pub fn skills(&self) -> std::sync::RwLockReadGuard<'_, SkillRegistry> {
+        self.skills.read().expect("skills lock")
+    }
+
+    pub fn skills_snapshot(&self) -> SkillRegistry {
+        self.skills.read().expect("skills lock").clone()
+    }
+
+    pub fn reload_skills(&self, skills_dir: &std::path::Path) {
+        let fresh = SkillRegistry::load(Some(skills_dir));
+        *self.skills.write().expect("skills lock") = fresh;
     }
 
     pub fn wheel_stats(&self) -> TimingWheelStats {
@@ -421,7 +432,11 @@ impl AtlasServices {
             let cat = self.catalog.read().expect("catalog lock");
             cat.render_mounted_schemas(&mounted_tools)
         };
-        let loaded_skill_docs = self.skills.render_loaded_skills(&mounted_skills);
+        let loaded_skill_docs = self
+            .skills
+            .read()
+            .expect("skills lock")
+            .render_loaded_skills(&mounted_skills);
 
         // Fetch active pinned profile claims in deterministic monotonic order for Tier-1 stability.
         let pinned_claims = self
@@ -586,6 +601,8 @@ impl AtlasServices {
                     .unwrap_or_default();
                 let (_, doc) = self
                     .skills
+                    .read()
+                    .expect("skills lock")
                     .load_skill_monotonic(skill_id, &current)
                     .map_err(|e| e.to_string())?;
                 let text = serde_json::to_string_pretty(&doc).unwrap_or_default();
@@ -703,6 +720,23 @@ impl AtlasServices {
                     report.claims_superseded,
                     report.conflicts_staged_for_review,
                     report.claims_decayed
+                ),
+            )
+        } else if spec.name.to_ascii_lowercase().contains("reflection")
+            || spec.name.to_ascii_lowercase().contains("reflector")
+        {
+            let (report, staged) =
+                crate::sprint4::run_reflector_and_stage_proposals(runtime).await?;
+            (
+                "succeeded".to_string(),
+                format!(
+                    "Weekly Reflector analyzed {} feedback signals ({} clustered), baseline eval pass={} ({:.1}%), staged {} sandbox-verified proposal(s) to Inbox (rejected {} unsafe).",
+                    report.feedback_analyzed,
+                    report.negative_signals_clustered,
+                    report.baseline_eval_passed,
+                    (report.baseline_pass_bps as f64) / 100.0,
+                    staged.len(),
+                    report.rejected_unsafe_candidates
                 ),
             )
         } else {

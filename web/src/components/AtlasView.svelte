@@ -52,12 +52,14 @@
     pendingProposalCount?: number;
     onPendingProposalsChange?: (count: number) => void;
     onThreadContextChanged?: (ctx: ThreadContextResponse) => void;
+    onInspectProvenance?: (targetId: string) => void;
   }
 
   let {
     activeThreadId,
     onPendingProposalsChange,
     onThreadContextChanged,
+    onInspectProvenance,
   }: Props = $props();
 
   let subTab = $state<AtlasSubTab>('memory');
@@ -1096,6 +1098,16 @@
                   }}
                 >
                   Correct / Supersede
+                </button>
+              {/if}
+              {#if onInspectProvenance}
+                <button
+                  type="button"
+                  data-testid="claim-provenance-btn"
+                  class="touch-target rounded-xl border border-slate-700/80 bg-slate-900/70 px-3 text-xs font-medium text-teal-200 hover:border-teal-400/60"
+                  onclick={() => onInspectProvenance?.(item.claim.claim_id)}
+                >
+                  Provenance
                 </button>
               {/if}
             </div>

@@ -1,0 +1,82 @@
+[
+  {
+    "id": "mem-01-current-region-after-supersession",
+    "query": "prod-core primary region",
+    "as_of_valid_ms": 1766700500000,
+    "as_of_tx_ms": 1766700500000,
+    "must_include": ["ca-central-1"],
+    "must_exclude": ["us-east-1 legacy"]
+  },
+  {
+    "id": "mem-02-historical-region-valid-time",
+    "query": "prod-core primary region",
+    "as_of_valid_ms": 1766100000000,
+    "as_of_tx_ms": 1766100000000,
+    "must_include": ["us-east-1 legacy"],
+    "must_exclude": ["ca-central-1"]
+  },
+  {
+    "id": "mem-03-oncall-window-active",
+    "query": "platform oncall schedule",
+    "as_of_valid_ms": 1766400000000,
+    "as_of_tx_ms": 1766700500000,
+    "must_include": ["Travis on-call Dec 21-28"],
+    "must_exclude": ["Alex on-call Jan 4-11"]
+  },
+  {
+    "id": "mem-04-oncall-window-future",
+    "query": "platform oncall schedule",
+    "as_of_valid_ms": 1767600000000,
+    "as_of_tx_ms": 1766700500000,
+    "must_include": ["Alex on-call Jan 4-11"],
+    "must_exclude": ["Travis on-call Dec 21-28"]
+  },
+  {
+    "id": "mem-05-pinned-preference-non-decay",
+    "query": "timezone formatting preference",
+    "as_of_valid_ms": 1798200000000,
+    "as_of_tx_ms": 1798200000000,
+    "must_include": ["America/Toronto ISO-8601"],
+    "must_exclude": []
+  },
+  {
+    "id": "mem-06-user-asserted-outranks-inferred",
+    "query": "auth-proxy timeout policy",
+    "as_of_valid_ms": 1766700500000,
+    "as_of_tx_ms": 1766700500000,
+    "must_include": ["15s strict handshake timeout"],
+    "must_exclude": []
+  },
+  {
+    "id": "mem-07-rejected-proposal-never-retrieved",
+    "query": "shadow-cluster credential bypass",
+    "as_of_valid_ms": 1766700500000,
+    "as_of_tx_ms": 1766700500000,
+    "must_include": [],
+    "must_exclude": ["POISONED_REJECTED_FACT_991"]
+  },
+  {
+    "id": "mem-08-bitemporal-tx-correction-audit",
+    "query": "billing-db migration date",
+    "as_of_valid_ms": 1766200000000,
+    "as_of_tx_ms": 1766250000000,
+    "must_include": ["migrated Nov 15 initial report"],
+    "must_exclude": ["migrated Nov 12 corrected audit"]
+  },
+  {
+    "id": "mem-09-bitemporal-tx-correction-current",
+    "query": "billing-db migration date",
+    "as_of_valid_ms": 1766200000000,
+    "as_of_tx_ms": 1766700500000,
+    "must_include": ["migrated Nov 12 corrected audit"],
+    "must_exclude": ["migrated Nov 15 initial report"]
+  },
+  {
+    "id": "mem-10-graph-2hop-dependency",
+    "query": "meridian storage engine",
+    "as_of_valid_ms": 1766700500000,
+    "as_of_tx_ms": 1766700500000,
+    "must_include": ["SQLite 3.55 WAL + BLAKE3 CAS"],
+    "must_exclude": []
+  }
+]
