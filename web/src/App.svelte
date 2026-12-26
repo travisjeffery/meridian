@@ -313,6 +313,12 @@
         });
         break;
       }
+      case 'resync': {
+        if (lastGlobalSeq === 0) {
+          void refreshThreadsAndSelect();
+        }
+        break;
+      }
       case 'ping':
         break;
     }

@@ -120,8 +120,10 @@ export interface StreamFrame {
     | 'tool_call'
     | 'security_violation'
     | 'thread_updated'
+    | 'resync'
     | 'ping';
   global_seq?: number;
+  skipped?: number;
   thread_id?: string;
   turn_id?: string;
   delta?: string;

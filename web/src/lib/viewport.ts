@@ -8,14 +8,20 @@
 export function mountIosViewportEngine(): () => void {
   const root = document.documentElement;
   const vv = window.visualViewport;
+  let lastWidth = window.innerWidth;
   let baselineHeight = Math.max(window.innerHeight, vv ? Math.round(vv.height) : window.innerHeight);
 
   const sync = () => {
+    const currentWidth = window.innerWidth;
     const vvHeight = vv ? Math.round(vv.height) : window.innerHeight;
     const offsetTop = vv ? Math.round(vv.offsetTop) : 0;
 
-    // Update baseline on orientation change or full expansion
-    if (vvHeight > baselineHeight) {
+    // Reset baseline whenever width changes (portrait <-> landscape rotation on iOS Safari)
+    if (currentWidth !== lastWidth) {
+      lastWidth = currentWidth;
+      baselineHeight = Math.max(window.innerHeight, vvHeight);
+    } else if (vvHeight > baselineHeight) {
+      // Update baseline on full expansion (e.g. Safari toolbar collapse)
       baselineHeight = vvHeight;
     }
 
@@ -36,7 +42,9 @@ export function mountIosViewportEngine(): () => void {
   };
 
   const onOrientation = () => {
-    baselineHeight = window.innerHeight;
+    const vvHeight = vv ? Math.round(vv.height) : window.innerHeight;
+    lastWidth = window.innerWidth;
+    baselineHeight = Math.max(window.innerHeight, vvHeight);
     requestAnimationFrame(sync);
   };
 

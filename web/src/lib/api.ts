@@ -113,7 +113,13 @@ export async function callMcpTool(
   server: string,
   tool: string,
   argumentsJson: Record<string, unknown>,
-): Promise<{ ok: boolean; call_id?: string; output?: string; error?: string }> {
+): Promise<{
+  ok: boolean;
+  call_id?: string;
+  output?: string;
+  error?: string;
+  error_kind?: string;
+}> {
   return apiFetch('/api/v1/mcp/call', {
     method: 'POST',
     body: JSON.stringify({
@@ -129,6 +135,14 @@ export interface StreamHandle {
   close: () => void;
 }
 
+function parsePositiveSeq(raw: string | undefined): number | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
 export function subscribeEventStream(
   getAfterSeq: () => number,
   onFrame: (frame: StreamFrame) => void,
@@ -137,40 +151,102 @@ export function subscribeEventStream(
   let es: EventSource | null = null;
   let closed = false;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastSeenSeq = Math.max(0, getAfterSeq());
+
+  const currentAfterSeq = () => {
+    const external = getAfterSeq();
+    if (Number.isSafeInteger(external) && external > lastSeenSeq) {
+      lastSeenSeq = external;
+    }
+    return lastSeenSeq;
+  };
+
+  const clearRetryTimer = () => {
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  };
+
+  const scheduleReconnect = (delayMs: number) => {
+    if (closed) return;
+    clearRetryTimer();
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      connect();
+    }, delayMs);
+  };
 
   const connect = () => {
     if (closed) return;
+    clearRetryTimer();
     if (es) {
       es.close();
       es = null;
     }
-    const seq = getAfterSeq();
+    const seq = currentAfterSeq();
     const url = `/api/v1/stream?after_seq=${encodeURIComponent(String(seq))}`;
-    es = new EventSource(url);
+    const currentEs = new EventSource(url);
+    es = currentEs;
 
-    es.onopen = () => {
+    currentEs.onopen = () => {
+      if (closed || es !== currentEs) return;
       onStatus(true);
     };
 
-    es.onmessage = (ev) => {
+    currentEs.onmessage = (ev) => {
+      if (closed || es !== currentEs) return;
       try {
         const parsed = JSON.parse(ev.data) as StreamFrame;
+        const frameSeq =
+          typeof parsed.global_seq === 'number' &&
+          Number.isSafeInteger(parsed.global_seq) &&
+          parsed.global_seq > 0
+            ? parsed.global_seq
+            : null;
+
+        if (frameSeq !== null) {
+          if (frameSeq <= lastSeenSeq) {
+            return;
+          }
+          lastSeenSeq = frameSeq;
+        } else {
+          // Ephemeral frames (deltas/thinking/pings) have no global_seq; never reset cursor tracking.
+          const idSeq = parsePositiveSeq(ev.lastEventId);
+          if (idSeq !== null && idSeq > lastSeenSeq) {
+            lastSeenSeq = idSeq;
+          }
+        }
+
         onFrame(parsed);
       } catch {
         // ignore malformed keepalive frame
       }
     };
 
-    es.onerror = () => {
-      onStatus(false);
-      es?.close();
-      es = null;
-      if (!closed && !retryTimer) {
-        retryTimer = setTimeout(() => {
-          retryTimer = null;
-          connect();
-        }, 1500);
+    currentEs.addEventListener('resync', (ev) => {
+      if (closed || es !== currentEs) return;
+      let parsed: StreamFrame = { kind: 'resync', reason: 'lagged' };
+      try {
+        if (ev instanceof MessageEvent && typeof ev.data === 'string' && ev.data) {
+          parsed = JSON.parse(ev.data) as StreamFrame;
+        }
+      } catch {
+        // fall back to default lagged resync frame
       }
+      onFrame(parsed);
+      onStatus(false);
+      currentEs.close();
+      es = null;
+      scheduleReconnect(50);
+    });
+
+    currentEs.onerror = () => {
+      if (closed || es !== currentEs) return;
+      onStatus(false);
+      currentEs.close();
+      es = null;
+      scheduleReconnect(1500);
     };
   };
 
@@ -187,7 +263,7 @@ export function subscribeEventStream(
     close: () => {
       closed = true;
       document.removeEventListener('visibilitychange', onVis);
-      if (retryTimer) clearTimeout(retryTimer);
+      clearRetryTimer();
       es?.close();
       es = null;
     },

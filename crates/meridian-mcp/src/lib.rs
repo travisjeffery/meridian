@@ -295,12 +295,14 @@ impl McpMuxClient {
 
         if let Some(err) = resp.get("error") {
             let msg = self.scrubber.scrub(&err.to_string());
+            let scrubbed_err = serde_json::from_str::<Value>(&msg)
+                .unwrap_or_else(|_| Value::String(msg.clone()));
             return Ok(McpToolResult {
                 server: norm,
                 tool: tool.to_string(),
                 capability: cap,
                 content_text: msg,
-                raw_json: json!({ "error": err }),
+                raw_json: json!({ "error": scrubbed_err }),
                 is_error: true,
             });
         }
@@ -647,5 +649,81 @@ mod tests {
         let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[]}}\n\n";
         let val = parse_sse_jsonrpc(sse).unwrap();
         assert_eq!(val["result"]["tools"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn scrubs_secrets_in_jsonrpc_error_raw_json_and_content_text() {
+        let exact_token = "mcp-mux-canary-secret-token-987654";
+        let aws_key = "AKIAIOSFODNN7EXAMPLE";
+
+        let app = Router::new().route(
+            "/{server}/mcp",
+            post(move |axum::Json(req): axum::Json<Value>| async move {
+                if req["method"] == "initialize" {
+                    return axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": { "protocolVersion": "2025-03-26" }
+                    }));
+                }
+                axum::Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "error": {
+                        "code": -32000,
+                        "message": format!("upstream failed with token {exact_token} and key {aws_key}"),
+                        "data": {
+                            "header": format!("Bearer {exact_token}")
+                        }
+                    }
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = tempdir().unwrap();
+        let token_path = tmp.path().join("token");
+        std::fs::write(&token_path, exact_token).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let mut cfg = McpConfig::default();
+        cfg.base_url = format!("http://{addr}");
+        cfg.token_path = token_path;
+        let client = McpMuxClient::from_config(&cfg).unwrap();
+
+        let res = client
+            .call_tool("kubernetes", "pods_list", json!({}))
+            .await
+            .unwrap();
+        assert!(res.is_error);
+        assert!(!res.content_text.contains(exact_token));
+        assert!(!res.content_text.contains(aws_key));
+
+        let raw_serialized = res.raw_json.to_string();
+        assert!(!raw_serialized.contains(exact_token));
+        assert!(!raw_serialized.contains(aws_key));
+        assert_eq!(res.raw_json["error"]["code"], json!(-32000));
+        assert!(
+            res.raw_json["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("[REDACTED:exact_secret:")
+        );
+        assert!(
+            res.raw_json["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("[REDACTED:aws_access_key:")
+        );
+
+        server_task.abort();
     }
 }

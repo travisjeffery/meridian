@@ -290,3 +290,131 @@ test('desktop viewport (1440x900) shows persistent sidebar and zero overflow', a
   }));
   expect(overflow.scrollWidth).toBeLessThanOrEqual(overflow.innerWidth);
 });
+
+test('portrait to landscape rotation resets baselineHeight and does not falsely set data-kb-open="1"', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await mockMeridianApi(page);
+  await page.goto('/');
+
+  await expect(page.getByTestId('app-header')).toBeVisible();
+  await expect(page.getByTestId('composer-input')).toBeVisible();
+  await expect(page.locator('html')).toHaveAttribute('data-kb-open', '0');
+
+  // Simulate portrait (390x844) -> landscape (844x390) rotation without orientationchange event
+  await page.setViewportSize({ width: 844, height: 390 });
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event('resize'));
+  });
+
+  const landscapeState = await page.evaluate(() => ({
+    kbOpen: document.documentElement.dataset.kbOpen,
+    appHeight: document.documentElement.style.getPropertyValue('--app-height'),
+    kbInset: document.documentElement.style.getPropertyValue('--kb-inset'),
+    scrollWidth: document.documentElement.scrollWidth,
+    innerWidth: window.innerWidth,
+  }));
+  expect(landscapeState.kbOpen).not.toBe('1');
+  expect(landscapeState.kbOpen).toBe('0');
+  expect(landscapeState.appHeight).toBe('390px');
+  expect(landscapeState.kbInset).toBe('0px');
+  expect(landscapeState.scrollWidth).toBeLessThanOrEqual(landscapeState.innerWidth);
+
+  // Rotate back to portrait (390x844) and confirm baseline recovers cleanly
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event('resize'));
+  });
+  await expect(page.locator('html')).toHaveAttribute('data-kb-open', '0');
+});
+
+test('SSE client handles named resync event and reconnects from latest global_seq', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await mockMeridianApi(page);
+
+  const requestedAfterSeqs: string[] = [];
+  let attempt = 0;
+
+  // Override the default stream route so we can emit a persisted event, an ephemeral delta,
+  // and a named `resync` event on attempt 1, then verify attempt 2 reconnects with after_seq=5.
+  await page.unroute('**/api/v1/stream**');
+  await page.route('**/api/v1/stream**', async (route) => {
+    const url = new URL(route.request().url());
+    requestedAfterSeqs.push(url.searchParams.get('after_seq') ?? '');
+    attempt += 1;
+
+    if (attempt === 1) {
+      const body = [
+        'id: 5',
+        `data: ${JSON.stringify({
+          kind: 'message',
+          global_seq: 5,
+          thread_id: '01JH0000000000000000000001',
+          turn_id: '01JH0000000000000000000002',
+          message: {
+            message_id: '01JH0000000000000000000099',
+            thread_id: '01JH0000000000000000000001',
+            turn_id: '01JH0000000000000000000002',
+            role: 'assistant',
+            content_text: 'Initial streamed event before lag.',
+            harness_kind: 'mock',
+            model: 'mock',
+            stream_seq: 5,
+            created_at_ms: 1_700_000_002_000,
+          },
+        })}`,
+        '',
+        `data: ${JSON.stringify({ kind: 'ping' })}`,
+        '',
+        'event: resync',
+        `data: ${JSON.stringify({ kind: 'resync', reason: 'lagged', skipped: 1200 })}`,
+        '',
+        '',
+      ].join('\n');
+      await route.fulfill({
+        status: 200,
+        contentType: 'text/event-stream',
+        body,
+      });
+      return;
+    }
+
+    const replayBody = [
+      'id: 6',
+      `data: ${JSON.stringify({
+        kind: 'message',
+        global_seq: 6,
+        thread_id: '01JH0000000000000000000001',
+        turn_id: '01JH0000000000000000000002',
+        message: {
+          message_id: '01JH0000000000000000000100',
+          thread_id: '01JH0000000000000000000001',
+          turn_id: '01JH0000000000000000000002',
+          role: 'assistant',
+          content_text: 'Recovered missed event after resync.',
+          harness_kind: 'mock',
+          model: 'mock',
+          stream_seq: 6,
+          created_at_ms: 1_700_000_003_000,
+        },
+      })}`,
+      '',
+      '',
+    ].join('\n');
+    await route.fulfill({
+      status: 200,
+      contentType: 'text/event-stream',
+      body: replayBody,
+    });
+  });
+
+  await page.goto('/');
+  await expect(page.getByText('Initial streamed event before lag.')).toBeVisible();
+  await expect(page.getByText('Recovered missed event after resync.')).toBeVisible();
+
+  expect(requestedAfterSeqs[0]).toBe('0');
+  expect(requestedAfterSeqs[1]).toBe('5');
+});
