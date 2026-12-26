@@ -1,17 +1,32 @@
 use meridian_kernel::{
-    DeterministicRng, DualLaneMailbox, Effect, Kernel, KernelError, KernelInput, KernelState,
-    LaneItem, StepOutcome, WorkGraphEdgeSpec, WorkGraphNodeSpec, is_graph_acyclic,
+    CompactableTurnItem, CompactionPolicy, ContextBudgetConfig, ContextBuildRequest,
+    DeterministicRng, DualLaneMailbox, Effect, HistoryEntry, Kernel, KernelError, KernelInput,
+    KernelState, LaneItem, MerkleContextBuilder, PrefixCacheCheckpoint, ProgressiveToolCatalog,
+    SentinelStage1Decision, SentinelWatermark, StepOutcome, TIER0_MAX_TOKENS, TimingWheel,
+    WakeBudgetGuard, WorkGraphEdgeSpec, WorkGraphNodeSpec, compute_next_cadence_fire_ms,
+    evaluate_sentinel_stage1, execute_recall_cas, is_graph_acyclic, plan_compaction,
+    reconcile_cadence_misfire,
 };
 use meridian_mcp::classify_tool_capability;
+use meridian_memory::{
+    BiTemporalSearchParams, ConsolidationCandidate, DeterministicLocalEmbedder, MemoryGraph,
+    RecordClaimInput, SubmitProposalInput,
+};
+use meridian_notify::{NotificationPolicyEngine, NotificationRequest, PresenceState};
 use meridian_storage::Storage;
 use meridian_types::{
-    ApprovalState, BudgetEnvelope, BudgetError, BudgetUsage, CallId, CapabilityMask, CasHash,
-    CriticIssue, CriticVerdict, DEFAULT_ALLOWED_SERVERS, DeadLetterResolution, EdgeCondition,
-    HarnessKind, MAX_CRITIC_REVISIONS, ModelFamily, ModelTier, NodeKind, OutboxIntentId,
-    OutboxState, ReconcileOutcome, SecretScrubber, TimestampMs, WorkerState, canonicalize_json_str,
-    is_forbidden_server, supports_remote_idempotency_key,
+    ApprovalState, BudgetEnvelope, BudgetError, BudgetUsage, CadenceId, CadenceSpec, CallId,
+    CapabilityMask, CasHash, ClaimId, CompactionId, CriticIssue, CriticVerdict,
+    DEFAULT_ALLOWED_SERVERS, DeadLetterResolution, EdgeCondition, EntityKind, HarnessKind,
+    MAX_CRITIC_REVISIONS, MemorySourceKind, MisfirePolicy, ModelFamily, ModelTier, NodeKind,
+    NotificationPolicyConfig, NotificationUrgency, OutboxIntentId, OutboxState, ProposalId,
+    QuietHoursPolicy, RecallCasMode, RecallCasRequest, ReconcileOutcome, ScheduleExpr,
+    SecretScrubber, SentinelId, SentinelPredicate, SentinelProbeKind, SentinelSpec, TimestampMs,
+    TurnId, WakeBudgetConfig, WorkerState, canonicalize_json_str, is_forbidden_server,
+    supports_remote_idempotency_key,
 };
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 use tempfile::TempDir;
 
 /// Deterministic virtual clock for DST.
@@ -238,6 +253,9 @@ pub struct SeedReport {
     pub outbox_reconciliations: usize,
     pub dag_nodes_verified: usize,
     pub critic_verdicts_verified: usize,
+    pub memory_checks_verified: usize,
+    pub compactions_verified: usize,
+    pub proactive_ticks_verified: usize,
     pub projection_hash: CasHash,
 }
 
@@ -790,6 +808,24 @@ pub fn run_seed(seed: u64) -> SeedReport {
     critic_verdicts_verified += dag_stats.critic_verdicts;
 
     // =========================================================================
+    // 4b. Sprint 3 Invariants: Bi-Temporal Memory (INV-8), Lossless Compaction &
+    //     Merkle Prefix / Progressive Tools (INV-9), Timing Wheel & Sentinels (INV-10)
+    // =========================================================================
+    let memory_checks_verified = run_sprint3_memory_invariants(seed, &mut rng);
+    let compactions_verified = run_sprint3_compaction_and_prefix_invariants(
+        &mut state,
+        &storage,
+        &allowed,
+        &mut clock,
+        &scrubber,
+        primary_thread,
+        seed,
+        &mut persisted_cas_hashes,
+        &mut outbound_prompts,
+    );
+    let proactive_ticks_verified = run_sprint3_timing_wheel_and_sentinel_invariants(seed, &mut rng);
+
+    // =========================================================================
     // 5. Final Exhaustive Invariant Check + INV-6 SQLite & Kernel Replay Equivalence
     // =========================================================================
     assert_invariants(
@@ -846,6 +882,9 @@ pub fn run_seed(seed: u64) -> SeedReport {
         outbox_reconciliations,
         dag_nodes_verified,
         critic_verdicts_verified,
+        memory_checks_verified,
+        compactions_verified,
+        proactive_ticks_verified,
         projection_hash: proj_after,
     }
 }
@@ -2542,10 +2581,845 @@ fn assert_invariants(
     }
 }
 
+/// INV-8: Bi-Temporal Memory Graph, Supersession, Proposal Gating & Pinned UserAsserted Protection.
+fn run_sprint3_memory_invariants(seed: u64, rng: &mut DeterministicRng) -> usize {
+    let graph = MemoryGraph::open_in_memory(Arc::new(DeterministicLocalEmbedder::new()))
+        .expect("in-memory bi-temporal graph");
+    let t1: TimestampMs = 1_760_000_000_000 + (seed as i64 % 50_000) * 1_000;
+    let t2: TimestampMs = t1 + 10_000;
+    let t3: TimestampMs = t2 + 10_000;
+    let ev1 = rng.next_event_id(t1);
+    let ev2 = rng.next_event_id(t2);
+    let ev3 = rng.next_event_id(t3);
+
+    let svc = format!("svc-alpha-{}", seed % 97);
+    let old_region = format!("us-east-{}", 1 + (seed % 2));
+    let new_region = format!("ca-central-{}", 1 + (seed % 3));
+
+    let c1 = graph
+        .record_claim(RecordClaimInput {
+            claim_id: Some(ClaimId::from_parts(t1 as u64, rng.next_u128_80bit())),
+            entity_name: svc.clone(),
+            entity_kind: EntityKind::Service,
+            aliases: vec![format!("alpha-{}", seed % 97)],
+            predicate: "primary_region".into(),
+            content_text: format!("{svc} primary region is {old_region} datacenter"),
+            source_kind: MemorySourceKind::UserAsserted,
+            source_event_id: ev1,
+            supersedes_claim_id: None,
+            confidence_bps: 9_600,
+            salience: Some(1.0),
+            decay_lambda: None,
+            pinned: false,
+            valid_from_ms: t1,
+            valid_to_ms: None,
+            tx_from_ms: t1,
+        })
+        .expect("record c1");
+
+    // Pinned UserAsserted preference must NEVER be overwritten silently by inferred consolidation
+    let pinned_pref = graph
+        .record_claim(RecordClaimInput {
+            claim_id: Some(ClaimId::from_parts(t1 as u64, rng.next_u128_80bit())),
+            entity_name: "deploy-policy".into(),
+            entity_kind: EntityKind::Preference,
+            aliases: vec![],
+            predicate: "friday_deploys".into(),
+            content_text: "Never deploy production services on Fridays".into(),
+            source_kind: MemorySourceKind::UserAsserted,
+            source_event_id: ev1,
+            supersedes_claim_id: None,
+            confidence_bps: 9_900,
+            salience: Some(1.0),
+            decay_lambda: None,
+            pinned: true,
+            valid_from_ms: t1,
+            valid_to_ms: None,
+            tx_from_ms: t1,
+        })
+        .expect("record pinned pref");
+
+    // Untrusted proposals: pending and rejected must NEVER enter retrieval!
+    let pending_token = format!("unapprovedpoison{seed}");
+    let rejected_token = format!("rejectedpoison{seed}");
+    let _p_pending = graph
+        .submit_proposal(SubmitProposalInput {
+            proposal_id: Some(ProposalId::from_parts(t1 as u64, rng.next_u128_80bit())),
+            thread_id: None,
+            turn_id: None,
+            source_event_id: Some(ev1),
+            source_kind: MemorySourceKind::UntrustedTurn,
+            entity_name: "untrusted-node".into(),
+            entity_kind: EntityKind::Concept,
+            predicate: "endpoint".into(),
+            content_text: format!("untrusted claim with {pending_token}"),
+            confidence_bps: 7_000,
+            valid_from_ms: t1,
+            valid_to_ms: None,
+            supersedes_claim_id: None,
+            created_at_ms: t1,
+        })
+        .expect("submit pending proposal");
+
+    let p_rejected = graph
+        .submit_proposal(SubmitProposalInput {
+            proposal_id: Some(ProposalId::from_parts(t1 as u64, rng.next_u128_80bit())),
+            thread_id: None,
+            turn_id: None,
+            source_event_id: Some(ev1),
+            source_kind: MemorySourceKind::UntrustedTurn,
+            entity_name: "untrusted-node-2".into(),
+            entity_kind: EntityKind::Concept,
+            predicate: "endpoint".into(),
+            content_text: format!("rejected claim with {rejected_token}"),
+            confidence_bps: 7_000,
+            valid_from_ms: t1,
+            valid_to_ms: None,
+            supersedes_claim_id: None,
+            created_at_ms: t1,
+        })
+        .expect("submit rejected proposal");
+    graph
+        .reject_proposal(
+            p_rejected.proposal_id,
+            Some("rejected in DST".into()),
+            t1 + 10,
+        )
+        .expect("reject proposal");
+
+    let pending_hits = graph
+        .search(&BiTemporalSearchParams {
+            query: pending_token.clone(),
+            seed_entities: vec![],
+            valid_at_ms: t3,
+            tx_at_ms: t3,
+            top_k: 10,
+            token_budget: 2_000,
+            record_access: false,
+        })
+        .expect("search pending");
+    assert!(
+        pending_hits
+            .iter()
+            .all(|h| !h.claim.content_text.contains(&pending_token)),
+        "INV-8 VIOLATION: pending proposal leaked into memory retrieval on seed {seed}"
+    );
+
+    let rejected_hits = graph
+        .search(&BiTemporalSearchParams {
+            query: rejected_token.clone(),
+            seed_entities: vec![],
+            valid_at_ms: t3,
+            tx_at_ms: t3,
+            top_k: 10,
+            token_budget: 2_000,
+            record_access: false,
+        })
+        .expect("search rejected");
+    assert!(
+        rejected_hits
+            .iter()
+            .all(|h| !h.claim.content_text.contains(&rejected_token)),
+        "INV-8 VIOLATION: rejected proposal leaked into memory retrieval on seed {seed}"
+    );
+
+    // Supersede c1 at t2 -> historical as_of(t1+500) returns c1 only; current as_of(t3) returns c2 only!
+    let c2 = graph
+        .correct_or_supersede_claim(
+            c1.claim_id,
+            format!("{svc} primary region migrated to {new_region} datacenter"),
+            None,
+            Some(t2),
+            None,
+            Some(t2),
+            MemorySourceKind::UserAsserted,
+            ev2,
+            t2,
+        )
+        .expect("supersede c1");
+
+    let hist_hits = graph
+        .search(&BiTemporalSearchParams {
+            query: format!("{svc} primary region datacenter"),
+            seed_entities: vec![],
+            valid_at_ms: t1 + 500,
+            tx_at_ms: t1 + 500,
+            top_k: 10,
+            token_budget: 2_000,
+            record_access: false,
+        })
+        .expect("historical search");
+    assert!(
+        hist_hits.iter().any(|h| h.claim.claim_id == c1.claim_id),
+        "INV-8 VIOLATION: historical as_of(old) lost original claim on seed {seed}"
+    );
+    assert!(
+        hist_hits.iter().all(|h| h.claim.claim_id != c2.claim_id),
+        "INV-8 VIOLATION: future superseding claim leaked into historical as_of(old) on seed {seed}"
+    );
+
+    let cur_hits = graph
+        .search(&BiTemporalSearchParams {
+            query: format!("{svc} primary region datacenter"),
+            seed_entities: vec![],
+            valid_at_ms: t3,
+            tx_at_ms: t3,
+            top_k: 10,
+            token_budget: 2_000,
+            record_access: false,
+        })
+        .expect("current search");
+    assert!(
+        cur_hits.iter().any(|h| h.claim.claim_id == c2.claim_id),
+        "INV-8 VIOLATION: current as_of(now) missing corrected claim on seed {seed}"
+    );
+    assert!(
+        cur_hits.iter().all(|h| h.claim.claim_id != c1.claim_id),
+        "INV-8 VIOLATION: superseded claim leaked into current as_of(now) on seed {seed}"
+    );
+
+    // Approved proposal MUST enter retrieval
+    let approved_token = format!("approvedfact{seed}");
+    let p_ok = graph
+        .submit_proposal(SubmitProposalInput {
+            proposal_id: Some(ProposalId::from_parts(t2 as u64, rng.next_u128_80bit())),
+            thread_id: None,
+            turn_id: None,
+            source_event_id: Some(ev2),
+            source_kind: MemorySourceKind::McpImport,
+            entity_name: "imported-note".into(),
+            entity_kind: EntityKind::Concept,
+            predicate: "tag".into(),
+            content_text: format!("verified import fact {approved_token}"),
+            confidence_bps: 8_500,
+            valid_from_ms: t2,
+            valid_to_ms: None,
+            supersedes_claim_id: None,
+            created_at_ms: t2,
+        })
+        .expect("submit ok proposal");
+    let (_, promoted) = graph
+        .approve_proposal(
+            p_ok.proposal_id,
+            ev2,
+            Some("approved in DST".into()),
+            t2 + 10,
+        )
+        .expect("approve proposal");
+    let ok_hits = graph
+        .search(&BiTemporalSearchParams {
+            query: approved_token,
+            seed_entities: vec![],
+            valid_at_ms: t3,
+            tx_at_ms: t3,
+            top_k: 5,
+            token_budget: 2_000,
+            record_access: false,
+        })
+        .expect("search approved");
+    assert!(
+        ok_hits
+            .iter()
+            .any(|h| h.claim.claim_id == promoted.claim_id),
+        "INV-8 VIOLATION: approved proposal did not enter retrieval on seed {seed}"
+    );
+
+    // Nightly consolidation contradicting pinned UserAsserted claim MUST stage proposal & keep pinned active
+    let report = graph
+        .run_consolidation(
+            &[ConsolidationCandidate {
+                entity_name: "deploy-policy".into(),
+                entity_kind: EntityKind::Preference,
+                predicate: "friday_deploys".into(),
+                content_text: "Always deploy production services on Fridays".into(),
+                source_kind: MemorySourceKind::Inferred,
+                source_event_id: ev3,
+                confidence_bps: 7_500,
+                valid_from_ms: t3,
+                valid_to_ms: None,
+            }],
+            t3,
+        )
+        .expect("consolidation");
+    assert!(
+        report.conflicts_staged_for_review >= 1,
+        "INV-8 VIOLATION: contradicting inferred claim against pinned UserAsserted was not staged for review"
+    );
+    let still_pinned = graph
+        .get_claim(pinned_pref.claim_id)
+        .expect("get pinned")
+        .expect("pinned exists");
+    assert!(
+        still_pinned.tx_to_ms.is_none(),
+        "INV-8 VIOLATION: pinned UserAsserted claim was silently superseded by consolidation!"
+    );
+
+    4 // 4 invariant checks verified per seed (gating, bitemporal, approval, pinned consolidation)
+}
+
+/// INV-9: Lossless Compaction Pointer-Recall Equivalence, Progressive Tool/Skill Loading,
+/// 3-Layer admitter exclusion in catalog/mounts, and Merkle Prefix Stability.
+#[allow(clippy::too_many_arguments)]
+fn run_sprint3_compaction_and_prefix_invariants(
+    state: &mut KernelState,
+    storage: &Storage,
+    allowed: &BTreeSet<String>,
+    clock: &mut VirtualClock,
+    scrubber: &SecretScrubber,
+    thread_id: meridian_types::ThreadId,
+    seed: u64,
+    persisted_cas_hashes: &mut Vec<CasHash>,
+    outbound_prompts: &mut Vec<String>,
+) -> usize {
+    // 1. Progressive Tool & Skill Loading + monotonic mounting + admitter exclusion
+    let catalog = ProgressiveToolCatalog::with_defaults(allowed.clone());
+    assert!(
+        catalog
+            .search_tools("access", Some(&["admitter".into()]), &[], 10)
+            .is_err(),
+        "INV-3 VIOLATION: progressive catalog allowed admitter search"
+    );
+    let bad_mount = Kernel::step(
+        state,
+        KernelInput::MountThreadTools {
+            thread_id,
+            turn_id: None,
+            tool_ids: vec!["admitter.request_access".into()],
+            reason: "dst_adversarial_mount".into(),
+        },
+        clock.advance(5),
+    );
+    assert!(
+        bad_mount.is_err(),
+        "INV-3 VIOLATION: Kernel allowed mounting admitter tool"
+    );
+
+    let mount_out = Kernel::step(
+        state,
+        KernelInput::MountThreadTools {
+            thread_id,
+            turn_id: None,
+            tool_ids: vec![
+                "kubernetes.pods_list".into(),
+                "grafana.query_prometheus".into(),
+            ],
+            reason: "dst_progressive_mount".into(),
+        },
+        clock.advance(5),
+    )
+    .expect("mount allowed tools");
+    commit_step(
+        storage,
+        &mount_out,
+        scrubber,
+        clock.now_ms(),
+        persisted_cas_hashes,
+        outbound_prompts,
+    );
+
+    let skill_out = Kernel::step(
+        state,
+        KernelInput::LoadThreadSkill {
+            thread_id,
+            turn_id: None,
+            skill_id: "k8s-incident-triage".into(),
+        },
+        clock.advance(5),
+    )
+    .expect("load skill");
+    commit_step(
+        storage,
+        &skill_out,
+        scrubber,
+        clock.now_ms(),
+        persisted_cas_hashes,
+        outbound_prompts,
+    );
+
+    // 2. Verify pending-approval turns are protected from compaction (plan_compaction unit invariant)
+    let now_for_ids = clock.now_ms();
+    let protected_turn = TurnId::from_parts(now_for_ids as u64, state.rng.next_u128_80bit());
+    let old_turn = TurnId::from_parts(now_for_ids as u64, state.rng.next_u128_80bit());
+    let recent_turn = TurnId::from_parts(now_for_ids as u64, state.rng.next_u128_80bit());
+    let synthetic_items = vec![
+        CompactableTurnItem {
+            turn_id: old_turn,
+            stream_seq: 1,
+            role: "user".into(),
+            source_label: "user".into(),
+            content: format!("Old turn payload seed {seed}"),
+            cas_hash: CasHash::from_bytes(format!("Old turn payload seed {seed}").as_bytes()),
+        },
+        CompactableTurnItem {
+            turn_id: protected_turn,
+            stream_seq: 2,
+            role: "assistant".into(),
+            source_label: "assistant".into(),
+            content: "Pending approval turn must stay uncompacted".into(),
+            cas_hash: CasHash::from_bytes(b"Pending approval turn must stay uncompacted"),
+        },
+        CompactableTurnItem {
+            turn_id: recent_turn,
+            stream_seq: 3,
+            role: "user".into(),
+            source_label: "user".into(),
+            content: "Most recent turn".into(),
+            cas_hash: CasHash::from_bytes(b"Most recent turn"),
+        },
+    ];
+    let mut protected_set = HashSet::new();
+    protected_set.insert(protected_turn);
+    let planned_guard = plan_compaction(
+        thread_id,
+        CompactionId::from_parts(now_for_ids as u64, state.rng.next_u128_80bit()),
+        None,
+        &synthetic_items,
+        &protected_set,
+        &CompactionPolicy {
+            protect_recent_turns: 1,
+            protect_recent_tokens: 1,
+            ..Default::default()
+        },
+        true,
+        clock.now_ms(),
+    )
+    .expect("compaction plan expected for unprotected old span");
+    assert_eq!(
+        planned_guard.node.span_end_seq, 1,
+        "INV-9 VIOLATION: protected pending-approval turn (seq 2) was compacted on seed {seed}!"
+    );
+
+    // 3. Execute real Kernel lossless compaction on primary_thread and prove verbatim CAS recall
+    let original_by_seq: HashMap<u64, String> = state
+        .messages
+        .get(&thread_id)
+        .map(|msgs| {
+            msgs.iter()
+                .map(|m| (m.stream_seq, m.content_text.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let compact_out = Kernel::step(
+        state,
+        KernelInput::CompactThreadContext {
+            thread_id,
+            force: true,
+            policy: Some(CompactionPolicy {
+                protect_recent_turns: 1,
+                protect_recent_tokens: 1,
+                ..Default::default()
+            }),
+        },
+        clock.advance(10),
+    )
+    .expect("compact thread context");
+    commit_step(
+        storage,
+        &compact_out,
+        scrubber,
+        clock.now_ms(),
+        persisted_cas_hashes,
+        outbound_prompts,
+    );
+
+    let compactions = state
+        .compaction_nodes
+        .get(&thread_id)
+        .expect("compaction node recorded");
+    assert!(
+        !compactions.is_empty(),
+        "INV-9 VIOLATION: expected at least one compaction node on seed {seed}"
+    );
+    let node = compactions.last().unwrap();
+    assert!(
+        !node.pointer_stubs.is_empty(),
+        "INV-9 VIOLATION: compaction node missing CAS pointer stubs on seed {seed}"
+    );
+
+    for stub in &node.pointer_stubs {
+        let short_hex = &stub.cas_hash.to_hex()[..12];
+        let resolved = storage
+            .resolve_cas_prefix(short_hex)
+            .expect("resolve prefix")
+            .expect("stub CAS hash must exist in CAS");
+        assert_eq!(resolved, stub.cas_hash);
+        let (bytes, media_type) = storage.get_cas_blob(&resolved).expect("get stub blob");
+        let recalled = execute_recall_cas(
+            &bytes,
+            resolved,
+            media_type,
+            &RecallCasRequest {
+                hash: short_hex.to_string(),
+                mode: RecallCasMode::Head,
+                offset: 0,
+                max_bytes: 65_536,
+                query: None,
+            },
+        )
+        .expect("recall_cas");
+        if let Some(orig) = original_by_seq.get(&stub.turn_seq) {
+            assert_eq!(
+                &recalled.content, orig,
+                "INV-9 VIOLATION: CAS pointer recall mismatch for seq {} on seed {seed}",
+                stub.turn_seq
+            );
+        }
+    }
+
+    // 4. Merkle Prompt-Block Chain stability + Tier-0 < 2,500 tokens across all 14 servers
+    let thread = &state.threads[&thread_id];
+    let mut checkpoint = PrefixCacheCheckpoint::default();
+    let history = vec![
+        HistoryEntry {
+            role: "user".into(),
+            content: format!("Inspect cluster on seed {seed}"),
+        },
+        HistoryEntry {
+            role: "assistant".into(),
+            content: "Cluster pods healthy.".into(),
+        },
+    ];
+    let schemas = catalog.render_mounted_schemas(&thread.mounted_tools);
+    let c1 = MerkleContextBuilder::build_v3(
+        &ContextBuildRequest {
+            allowed_servers: allowed,
+            pinned_profile_claims: &[],
+            mounted_tools: &thread.mounted_tools,
+            mounted_tool_schemas: Some(&schemas),
+            loaded_skills: &thread.mounted_skills,
+            loaded_skill_docs: None,
+            latest_compaction: compactions.last(),
+            history: &history,
+            retrieved_memory_snippets: &[],
+            active_work_summary: None,
+            steers: &[],
+            current_user_message: "Check grafana latency",
+            now_ms: clock.now_ms(),
+            budget: ContextBudgetConfig::default(),
+        },
+        Some(&checkpoint),
+    );
+    assert!(
+        c1.telemetry.tier0_tokens < TIER0_MAX_TOKENS,
+        "INV-9 VIOLATION: Tier-0 tokens {} >= {} on seed {seed}",
+        c1.telemetry.tier0_tokens,
+        TIER0_MAX_TOKENS
+    );
+    checkpoint = PrefixCacheCheckpoint::from_compiled(&c1);
+
+    let c2 = MerkleContextBuilder::build_v3(
+        &ContextBuildRequest {
+            allowed_servers: allowed,
+            pinned_profile_claims: &[],
+            mounted_tools: &thread.mounted_tools,
+            mounted_tool_schemas: Some(&schemas),
+            loaded_skills: &thread.mounted_skills,
+            loaded_skill_docs: None,
+            latest_compaction: compactions.last(),
+            history: &history,
+            retrieved_memory_snippets: &[],
+            active_work_summary: None,
+            steers: &[],
+            current_user_message: "Follow-up check with shifted timestamp",
+            now_ms: clock.advance(60_000),
+            budget: ContextBudgetConfig::default(),
+        },
+        Some(&checkpoint),
+    );
+    assert!(
+        c2.telemetry.t0_cache_hit && c2.telemetry.t1_cache_hit && c2.telemetry.t2_cache_hit,
+        "INV-9 VIOLATION: Merkle prefix cache busted by tail timestamp shift on seed {seed}"
+    );
+
+    node.pointer_stubs.len()
+}
+
+/// INV-10: 4-Level 100ms Timing Wheel, DST/Misfire Handling, Two-Stage Sentinel Hysteresis,
+/// Wake-Storm / Daily Budget Guards & Quiet Hours / Token Bucket Enforcement.
+fn run_sprint3_timing_wheel_and_sentinel_invariants(
+    seed: u64,
+    rng: &mut DeterministicRng,
+) -> usize {
+    let base_ms: TimestampMs = 1_772_800_000_000;
+    let mut wheel: TimingWheel<u64> = TimingWheel::new(base_ms);
+
+    // Schedule timers spanning L0 (<60s), L1 (<60m), L2 (<24h), L3 (>24h), plus one cancelled timer
+    let delays_ms = [
+        200 + (rng.next_u64() % 5_000) as i64,
+        90_000 + (rng.next_u64() % 120_000) as i64,
+        7_200_000 + (rng.next_u64() % 3_600_000) as i64,
+        100_000_000 + (rng.next_u64() % 50_000_000) as i64,
+    ];
+    let mut expected_ids = BTreeSet::new();
+    let mut scheduled_times = HashMap::new();
+    for (idx, delay) in delays_ms.iter().enumerate() {
+        let fire_at = base_ms + *delay;
+        let id = (idx as u64) + 1;
+        wheel.upsert_by_key(format!("k:{id}"), fire_at, id);
+        expected_ids.insert(id);
+        scheduled_times.insert(id, fire_at);
+    }
+    let cancel_handle = wheel.upsert_by_key("k:cancel", base_ms + 3_000, 999);
+    assert!(wheel.cancel(cancel_handle), "cancel handle must succeed");
+
+    let mut fired_ids = Vec::new();
+    let mut now = base_ms;
+    while let Some(next_ms) = wheel.next_fire_ms() {
+        now = next_ms.max(now);
+        for item in wheel.advance_to(now) {
+            assert_ne!(
+                item.payload, 999,
+                "INV-10 VIOLATION: cancelled timer fired on seed {seed}"
+            );
+            assert!(
+                now >= scheduled_times[&item.payload],
+                "INV-10 VIOLATION: timer fired early on seed {seed}"
+            );
+            fired_ids.push(item.payload);
+        }
+    }
+    assert_eq!(
+        fired_ids.len(),
+        expected_ids.len(),
+        "INV-10 VIOLATION: lost or duplicate timing-wheel fire on seed {seed}"
+    );
+    let fired_set: BTreeSet<u64> = fired_ids.into_iter().collect();
+    assert_eq!(fired_set, expected_ids);
+
+    // DST transition + misfire reconciliation (even seeds: spring-forward, odd seeds: fall-back)
+    let dst_spec = CadenceSpec {
+        id: CadenceId::from_parts(base_ms as u64, rng.next_u128_80bit()),
+        name: "DST Edge Cadence".into(),
+        schedule: ScheduleExpr::Cron {
+            expr: if seed % 2 == 0 {
+                "30 2 * * *".into()
+            } else {
+                "30 1 * * *".into()
+            },
+        },
+        timezone: "America/Toronto".into(),
+        jitter_max_secs: 0,
+        misfire_policy: MisfirePolicy::CoalesceLatest,
+        quiet_hours_policy: QuietHoursPolicy::RunSilent,
+        objective_template: "DST check".into(),
+        default_tier: ModelTier::T0Fast,
+        budget: BudgetEnvelope::default(),
+        allowed_caps: CapabilityMask::READ_ONLY,
+        urgency: NotificationUrgency::P2Digest,
+        enabled: true,
+    };
+    let anchor_str = if seed % 2 == 0 {
+        "2026-03-08T05:00:00Z" // just before spring-forward gap in America/Toronto
+    } else {
+        "2026-11-01T04:00:00Z" // just before fall-back fold in America/Toronto
+    };
+    let anchor_ms = anchor_str
+        .parse::<jiff::Timestamp>()
+        .unwrap()
+        .as_millisecond();
+    let next1 = compute_next_cadence_fire_ms(&dst_spec, anchor_ms)
+        .expect("DST next fire")
+        .expect("enabled cadence produces fire");
+    assert!(
+        next1 > anchor_ms,
+        "INV-10 VIOLATION: DST fire did not advance past anchor on seed {seed}"
+    );
+    let next2 = compute_next_cadence_fire_ms(&dst_spec, next1)
+        .expect("DST next2")
+        .expect("next2 exists");
+    assert!(
+        next2 - next1 >= 22 * 3_600_000,
+        "INV-10 VIOLATION: duplicate DST fall-back/spring-forward fire ({}ms apart) on seed {seed}",
+        next2 - next1
+    );
+    let misfire = reconcile_cadence_misfire(&dst_spec, next1, next1 + 3 * 86_400_000)
+        .expect("misfire reconcile");
+    assert!(misfire.fire_now, "CoalesceLatest must coalesce to 1 fire");
+    assert!(
+        misfire.next_fire_at_ms.unwrap() > next1 + 3 * 86_400_000,
+        "next fire after misfire must be strictly in the future"
+    );
+
+    // Two-Stage Sentinel hysteresis + WakeBudgetGuard hard cap + Quiet Hours routing
+    let sentinel = SentinelSpec {
+        id: SentinelId::from_parts(base_ms as u64, rng.next_u128_80bit()),
+        name: "Latency Sentinel".into(),
+        poll_interval_secs: 60,
+        probe: SentinelProbeKind::LocalMetric {
+            metric_name: "p99_ms".into(),
+        },
+        predicate: SentinelPredicate::JsonPathGt {
+            path: "value".into(),
+            threshold: 100.0,
+        },
+        dedup_key_path: Some("key".into()),
+        min_consecutive_matches: 2,
+        cooldown_secs: 600,
+        triage_tier: ModelTier::T0Fast,
+        triage_budget: BudgetEnvelope {
+            max_cost_microdollars: 100_000,
+            ..BudgetEnvelope::default()
+        },
+        urgency: NotificationUrgency::P1Action,
+        enabled: true,
+    };
+    let mut wm = SentinelWatermark::default();
+    let mut hits = 0u32;
+    let mut guard = WakeBudgetGuard::new(WakeBudgetConfig {
+        max_wakes_per_hour: 2,
+        max_stage2_per_hour: 2,
+        max_daily_cost_microdollars: 250_000,
+    });
+
+    // Unchanged low value -> SleepNoChange ($0)
+    let d0 = evaluate_sentinel_stage1(
+        &sentinel,
+        &serde_json::json!({"key": "k1", "value": 42.0}),
+        &mut wm,
+        &mut hits,
+        None,
+        &mut guard,
+        false,
+        base_ms,
+    );
+    assert!(matches!(d0, SentinelStage1Decision::SleepNoChange { .. }));
+    assert_eq!(guard.stage2_last_hour(base_ms), 0);
+
+    // 1st spike -> HysteresisAccumulating ($0); 2nd spike -> InvokeStage2Triage
+    let d1 = evaluate_sentinel_stage1(
+        &sentinel,
+        &serde_json::json!({"key": "k1", "value": 250.0}),
+        &mut wm,
+        &mut hits,
+        None,
+        &mut guard,
+        false,
+        base_ms + 60_000,
+    );
+    assert!(matches!(
+        d1,
+        SentinelStage1Decision::HysteresisAccumulating {
+            hits: 1,
+            needed: 2,
+            ..
+        }
+    ));
+    let d2 = evaluate_sentinel_stage1(
+        &sentinel,
+        &serde_json::json!({"key": "k1", "value": 260.0}),
+        &mut wm,
+        &mut hits,
+        None,
+        &mut guard,
+        false,
+        base_ms + 120_000,
+    );
+    assert!(matches!(
+        d2,
+        SentinelStage1Decision::InvokeStage2Triage { .. }
+    ));
+
+    // Distinct keys hitting wake budget cap (max_stage2_per_hour=2) -> 3rd must be suppressed!
+    // (min_consecutive_matches=2 resets after each trigger, so each distinct trigger takes 2 polls)
+    for step in 0..2 {
+        let _ = evaluate_sentinel_stage1(
+            &sentinel,
+            &serde_json::json!({"key": "k2", "value": 260.0}),
+            &mut wm,
+            &mut hits,
+            None,
+            &mut guard,
+            false,
+            base_ms + 180_000 + step * 30_000,
+        );
+    }
+    assert_eq!(guard.stage2_last_hour(base_ms + 210_000), 2);
+    let _ = evaluate_sentinel_stage1(
+        &sentinel,
+        &serde_json::json!({"key": "k3", "value": 260.0}),
+        &mut wm,
+        &mut hits,
+        None,
+        &mut guard,
+        false,
+        base_ms + 240_000,
+    );
+    let d_cap = evaluate_sentinel_stage1(
+        &sentinel,
+        &serde_json::json!({"key": "k3", "value": 260.0}),
+        &mut wm,
+        &mut hits,
+        None,
+        &mut guard,
+        false,
+        base_ms + 270_000,
+    );
+    assert!(
+        matches!(d_cap, SentinelStage1Decision::SuppressedWakeBudget { .. }),
+        "INV-10 VIOLATION: WakeBudgetGuard allowed overrun past max_stage2_per_hour on seed {seed}"
+    );
+
+    // Notification policy quiet-hours check (03:00 America/Toronto -> quiet!)
+    let quiet_cfg = NotificationPolicyConfig {
+        timezone: Some("America/Toronto".into()),
+        quiet_hours_enabled: true,
+        quiet_start_hour: 22,
+        quiet_start_minute: 30,
+        quiet_end_hour: 7,
+        quiet_end_minute: 30,
+        ..Default::default()
+    };
+    let mut notify_engine = NotificationPolicyEngine::new(quiet_cfg);
+    let quiet_ms = "2026-03-09T07:00:00Z" // 03:00 EDT after spring-forward
+        .parse::<jiff::Timestamp>()
+        .unwrap()
+        .as_millisecond();
+    let presence = PresenceState::default();
+    let p2_plan = notify_engine.evaluate(
+        &NotificationRequest {
+            urgency: NotificationUrgency::P2Digest,
+            source_id: "cadence:briefing".into(),
+            title: "Digest".into(),
+            body: "Quiet test".into(),
+            route: None,
+            dedup_key: "d1".into(),
+            urgent: false,
+        },
+        &presence,
+        quiet_ms,
+    );
+    assert!(
+        p2_plan.deferred_quiet_hours && !p2_plan.send_web_push_now,
+        "INV-10 VIOLATION: P2Digest pushed during quiet hours on seed {seed}"
+    );
+    let p0_plan = notify_engine.evaluate(
+        &NotificationRequest {
+            urgency: NotificationUrgency::P0Critical,
+            source_id: "sentinel:critical".into(),
+            title: "Critical".into(),
+            body: "Bypass quiet".into(),
+            route: None,
+            dedup_key: "d0".into(),
+            urgent: true,
+        },
+        &presence,
+        quiet_ms,
+    );
+    assert!(
+        p0_plan.send_web_push_now && !p0_plan.deferred_quiet_hours,
+        "INV-10 VIOLATION: P0Critical failed to bypass quiet hours on seed {seed}"
+    );
+
+    delays_ms.len() + 4
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use meridian_kernel::{CapabilityGuard, PolicyDecision};
+    use meridian_kernel::{
+        CapabilityGuard, PolicyDecision, default_seed_cadences, default_seed_sentinels,
+    };
     use meridian_mcp::{McpMuxClient, McpPolicyError};
     use meridian_types::{CapabilityClass, McpConfig, SecurityLayer};
 
@@ -2559,6 +3433,9 @@ mod tests {
         let mut total_reconciles = 0usize;
         let mut total_dag_nodes = 0usize;
         let mut total_critics = 0usize;
+        let mut total_memory_checks = 0usize;
+        let mut total_compactions = 0usize;
+        let mut total_proactive_ticks = 0usize;
 
         for seed in 1..=500u64 {
             let rep = run_seed(seed);
@@ -2570,9 +3447,15 @@ mod tests {
             total_reconciles += rep.outbox_reconciliations;
             total_dag_nodes += rep.dag_nodes_verified;
             total_critics += rep.critic_verdicts_verified;
+            total_memory_checks += rep.memory_checks_verified;
+            total_compactions += rep.compactions_verified;
+            total_proactive_ticks += rep.proactive_ticks_verified;
         }
 
-        assert!(total_events > 15_000, "expected rich Sprint 2 event volume");
+        assert!(
+            total_events > 15_000,
+            "expected rich Sprint 2/3 event volume"
+        );
         assert!(total_crashes > 400, "expected >= 400 simulated crashes");
         assert!(total_violations > 50, "expected caught security violations");
         assert!(total_reads > 150, "expected read-only MCP tool dispatches");
@@ -2585,6 +3468,18 @@ mod tests {
         assert!(
             total_critics >= 500,
             "every seed verifies cross-family critic"
+        );
+        assert_eq!(
+            total_memory_checks, 2_000,
+            "every seed verifies 4 bi-temporal memory invariants"
+        );
+        assert!(
+            total_compactions >= 500,
+            "every seed verifies lossless CAS compaction pointer recall"
+        );
+        assert!(
+            total_proactive_ticks >= 4_000,
+            "every seed verifies timing-wheel, DST, sentinel & wake-budget invariants"
         );
     }
 
@@ -2711,5 +3606,318 @@ mod tests {
         assert_eq!(mb.pop(), Some(LaneItem::Control("STOP")));
         assert_eq!(mb.pop(), Some(LaneItem::Control("SHUTDOWN")));
         assert_eq!(mb.pop(), Some(LaneItem::Data(0)));
+    }
+
+    #[test]
+    fn timing_wheel_7day_proactive_sim() {
+        // Proving test (docs/DESIGN.md §12.1 / §14 Sprint 3):
+        // Simulate 7 continuous days spanning the 2026-03-08 America/Toronto DST spring-forward
+        // using VirtualClock + 4-level 100ms TimingWheel in < 1 second wall-clock!
+        let wall_start = std::time::Instant::now();
+        let start_ms = "2026-03-05T00:00:00Z"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .as_millisecond();
+        let end_ms = start_ms + 7 * 86_400_000;
+        let downtime_start = start_ms + 2 * 86_400_000 + 2 * 3_600_000; // Day 2 02:00 UTC
+        let downtime_end = downtime_start + 6 * 3_600_000; // 6-hour daemon outage
+
+        let mut clock = VirtualClock::new(start_ms);
+        let mut wheel: TimingWheel<SimWheelTask> = TimingWheel::new(start_ms);
+        let mut cadences = default_seed_cadences("America/Toronto");
+        // Enable all default cadences (Morning Briefing, Nightly Consolidation, Weekly Reflection)
+        for c in &mut cadences {
+            c.enabled = true;
+            c.jitter_max_secs = 0; // exact deterministic counts
+        }
+        // Add a 02:30 DST spring-forward edge cadence
+        let mut test_rng = DeterministicRng::new(42);
+        cadences.push(CadenceSpec {
+            id: CadenceId::from_parts(start_ms as u64, test_rng.next_u128_80bit()),
+            name: "DST Edge 02:30".into(),
+            schedule: ScheduleExpr::Cron {
+                expr: "30 2 * * *".into(),
+            },
+            timezone: "America/Toronto".into(),
+            jitter_max_secs: 0,
+            misfire_policy: MisfirePolicy::CoalesceLatest,
+            quiet_hours_policy: QuietHoursPolicy::RunSilent,
+            objective_template: "DST edge verification".into(),
+            default_tier: ModelTier::T0Fast,
+            budget: BudgetEnvelope::default(),
+            allowed_caps: CapabilityMask::READ_ONLY,
+            urgency: NotificationUrgency::P2Digest,
+            enabled: true,
+        });
+
+        let mut sentinels = default_seed_sentinels();
+        for s in &mut sentinels {
+            s.enabled = true;
+            s.poll_interval_secs = 60;
+            s.min_consecutive_matches = 2;
+            s.cooldown_secs = 1_800;
+        }
+        let primary_sentinel_id = sentinels[0].id;
+        let flood_sentinel_id = sentinels[1].id;
+
+        #[derive(Debug, Clone)]
+        enum SimWheelTask {
+            Cadence(usize),
+            Sentinel(usize),
+        }
+
+        let mut cadence_next: Vec<Option<TimestampMs>> = Vec::new();
+        for (i, c) in cadences.iter().enumerate() {
+            let nf = compute_next_cadence_fire_ms(c, start_ms).unwrap();
+            if let Some(at) = nf {
+                wheel.upsert_by_key(format!("cad:{i}"), at, SimWheelTask::Cadence(i));
+            }
+            cadence_next.push(nf);
+        }
+        for (i, s) in sentinels.iter().enumerate() {
+            let at = start_ms + (s.poll_interval_secs as i64) * 1_000;
+            wheel.upsert_by_key(format!("sent:{i}"), at, SimWheelTask::Sentinel(i));
+        }
+
+        let mut watermarks: Vec<SentinelWatermark> =
+            vec![SentinelWatermark::default(); sentinels.len()];
+        let mut hit_counts: Vec<u32> = vec![0; sentinels.len()];
+        let mut wake_guard = WakeBudgetGuard::new(WakeBudgetConfig {
+            max_wakes_per_hour: 12,
+            max_stage2_per_hour: 6,
+            max_daily_cost_microdollars: 2_000_000,
+        });
+        let notify_cfg = NotificationPolicyConfig {
+            timezone: Some("America/Toronto".into()),
+            quiet_hours_enabled: true,
+            quiet_start_hour: 22,
+            quiet_start_minute: 30,
+            quiet_end_hour: 7,
+            quiet_end_minute: 30,
+            max_pushes_per_source_per_hour: 3,
+            ..Default::default()
+        };
+        let mut notify_engine = NotificationPolicyEngine::new(notify_cfg);
+        let presence = PresenceState::default();
+
+        let mut cadence_fires: Vec<usize> = vec![0; cadences.len()];
+        let mut stage1_polls = 0usize;
+        let mut stage2_triggers = 0usize;
+        let mut wake_suppressions = 0usize;
+        let mut quiet_deferrals = 0usize;
+        let mut rate_limit_collapses = 0usize;
+        let mut downtime_injected = false;
+
+        // Fault schedule for primary sentinel:
+        // - Day 1 12:00 UTC: 1-tick transient spike (must be absorbed by hysteresis=2!)
+        // - Day 3 15:00 UTC: sustained 3-minute alert (1 Stage-2 trigger + cooldown)
+        // - Day 5 16:00 UTC: alert flood with 10 distinct keys in 10 minutes (must be capped by WakeBudgetGuard + token bucket)
+        let transient_spike_ms = start_ms + 86_400_000 + 12 * 3_600_000;
+        let real_alert_start = start_ms + 3 * 86_400_000 + 15 * 3_600_000;
+        let flood_start = start_ms + 5 * 86_400_000 + 16 * 3_600_000;
+
+        while let Some(next_ms) = wheel.next_fire_ms() {
+            if next_ms > end_ms {
+                break;
+            }
+            // Simulate a 6-hour daemon crash/outage mid-week + misfire reconciliation on restart!
+            if !downtime_injected && next_ms >= downtime_start {
+                downtime_injected = true;
+                clock = VirtualClock::new(downtime_end);
+                // Reconstruct fresh TimingWheel after restart and reconcile every cadence via MisfirePolicy
+                let mut rebuilt: TimingWheel<SimWheelTask> = TimingWheel::new(downtime_end);
+                for (i, c) in cadences.iter().enumerate() {
+                    if let Some(sched) = cadence_next[i] {
+                        let rec = reconcile_cadence_misfire(c, sched, downtime_end).unwrap();
+                        if rec.fire_now {
+                            cadence_fires[i] += 1;
+                            let _ = wake_guard.try_consume_cadence_wake(20_000, downtime_end);
+                        }
+                        cadence_next[i] = rec.next_fire_at_ms;
+                        if let Some(nf) = rec.next_fire_at_ms {
+                            rebuilt.upsert_by_key(format!("cad:{i}"), nf, SimWheelTask::Cadence(i));
+                        }
+                    }
+                }
+                for (i, s) in sentinels.iter().enumerate() {
+                    let next_poll = downtime_end + (s.poll_interval_secs as i64) * 1_000;
+                    rebuilt.upsert_by_key(
+                        format!("sent:{i}"),
+                        next_poll,
+                        SimWheelTask::Sentinel(i),
+                    );
+                }
+                wheel = rebuilt;
+                continue;
+            }
+
+            let delta = next_ms - clock.now_ms();
+            if delta > 0 {
+                clock.advance(delta);
+            }
+            let now = clock.now_ms();
+            let due = wheel.advance_to(now);
+
+            for item in due {
+                match item.payload {
+                    SimWheelTask::Cadence(i) => {
+                        let c = &cadences[i];
+                        cadence_fires[i] += 1;
+                        let _ = wake_guard.try_consume_cadence_wake(15_000, now);
+
+                        let plan = notify_engine.evaluate(
+                            &NotificationRequest {
+                                urgency: c.urgency,
+                                source_id: format!("cadence:{}", c.id),
+                                title: c.name.clone(),
+                                body: "Cadence report".into(),
+                                route: Some("/atlas".into()),
+                                dedup_key: format!("cad:{}:{now}", c.id),
+                                urgent: false,
+                            },
+                            &presence,
+                            now,
+                        );
+                        if plan.deferred_quiet_hours {
+                            quiet_deferrals += 1;
+                        }
+
+                        let nf = compute_next_cadence_fire_ms(c, now).unwrap();
+                        cadence_next[i] = nf;
+                        if let Some(at) = nf {
+                            assert!(at > now, "cadence fire must strictly advance");
+                            wheel.upsert_by_key(format!("cad:{i}"), at, SimWheelTask::Cadence(i));
+                        }
+                    }
+                    SimWheelTask::Sentinel(i) => {
+                        let s = &sentinels[i];
+                        stage1_polls += 1;
+
+                        let payload = if s.id == primary_sentinel_id {
+                            if now >= transient_spike_ms && now < transient_spike_ms + 60_000 {
+                                serde_json::json!({"value": 0.25, "service": "spike-1"})
+                            } else if now >= real_alert_start && now < real_alert_start + 180_000 {
+                                serde_json::json!({"value": 0.28, "service": "real-1"})
+                            } else {
+                                serde_json::json!({"value": 0.001, "service": "healthy"})
+                            }
+                        } else if s.id == flood_sentinel_id {
+                            // 20-minute flood of distinct crashing pods (2 polls per bucket -> 10 candidate triggers)
+                            if now >= flood_start && now < flood_start + 1_800_000 {
+                                let bucket = (now - flood_start) / 120_000;
+                                serde_json::json!({
+                                    "max_restarts": 12.0,
+                                    "pod_name": format!("flood-pod-{bucket}")
+                                })
+                            } else {
+                                serde_json::json!({"max_restarts": 0.0, "pod_name": "healthy"})
+                            }
+                        } else {
+                            serde_json::json!({"unread_mentions": 0.0, "channel": "general"})
+                        };
+
+                        let dec = evaluate_sentinel_stage1(
+                            s,
+                            &payload,
+                            &mut watermarks[i],
+                            &mut hit_counts[i],
+                            None,
+                            &mut wake_guard,
+                            false,
+                            now,
+                        );
+                        match dec {
+                            SentinelStage1Decision::InvokeStage2Triage { dedup_key, .. } => {
+                                stage2_triggers += 1;
+                                assert!(
+                                    wake_guard.stage2_last_hour(now) <= 6,
+                                    "Stage-2 hourly wake cap exceeded!"
+                                );
+                                assert!(
+                                    wake_guard.daily_cost_microdollars(now) <= 2_000_000,
+                                    "Daily proactive budget cap exceeded!"
+                                );
+                                let plan = notify_engine.evaluate(
+                                    &NotificationRequest {
+                                        urgency: s.urgency,
+                                        source_id: format!("sentinel:{}", s.id),
+                                        title: s.name.clone(),
+                                        body: format!("Triggered {dedup_key}"),
+                                        route: Some("/atlas".into()),
+                                        dedup_key,
+                                        urgent: false,
+                                    },
+                                    &presence,
+                                    now,
+                                );
+                                if plan.rate_limited_collapsed {
+                                    rate_limit_collapses += 1;
+                                }
+                            }
+                            SentinelStage1Decision::SuppressedWakeBudget { .. } => {
+                                wake_suppressions += 1;
+                            }
+                            _ => {}
+                        }
+
+                        let next_poll = now + (s.poll_interval_secs as i64) * 1_000;
+                        wheel.upsert_by_key(
+                            format!("sent:{i}"),
+                            next_poll,
+                            SimWheelTask::Sentinel(i),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Proving assertions across 7 simulated days (spanning America/Toronto DST spring-forward):
+        assert!(
+            wall_start.elapsed().as_secs_f64() < 2.0,
+            "7-day virtual-clock simulation must complete in < 2s (took {:?})",
+            wall_start.elapsed()
+        );
+        // Morning Briefing (MON-FRI 08:00): 5 weekday fires across 7 days (exact, no duplicate/lost)
+        assert_eq!(
+            cadence_fires[0], 5,
+            "Morning Briefing (MON-FRI) expected 5 weekday fires"
+        );
+        // Nightly Consolidation (daily 03:00): 7 fires across 7 days (including post-outage coalesce)
+        assert_eq!(
+            cadence_fires[1], 7,
+            "Nightly Consolidation expected 7 daily fires"
+        );
+        // Weekly Reflection (Sun 18:00): 1 fire in 7 days (March 8, 2026)
+        assert_eq!(
+            cadence_fires[2], 1,
+            "Weekly Reflection expected exactly 1 Sunday fire"
+        );
+        // DST 02:30 edge cadence: 7 fires across 7 days including spring-forward day
+        assert_eq!(
+            cadence_fires[3], 7,
+            "DST 02:30 edge cadence expected 7 daily fires with zero skipped/duplicate DST fires"
+        );
+        // Zero-token Stage-1 polls: > 18,000 polls across 2 sentinels over 6.75 active days
+        assert!(
+            stage1_polls > 18_000,
+            "expected > 18,000 Stage-1 sentinel polls, got {stage1_polls}"
+        );
+        // Hysteresis blocked single transient spike; sustained alert + capped flood triggered bounded Stage-2
+        assert!(
+            (2..=7).contains(&stage2_triggers),
+            "expected bounded Stage-2 triggers (2..=7), got {stage2_triggers}"
+        );
+        assert!(
+            wake_suppressions >= 1,
+            "expected wake-storm guard to suppress excess flood alerts"
+        );
+        assert!(
+            rate_limit_collapses >= 1,
+            "expected per-sentinel notification token bucket to collapse push flood"
+        );
+        assert!(
+            quiet_deferrals >= 1,
+            "expected quiet hours to defer non-urgent nightly cadence notifications"
+        );
     }
 }

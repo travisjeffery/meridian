@@ -1,4 +1,4 @@
-# Meridian Reference Configuration (Sprint 2)
+# Meridian Reference Configuration (Sprint 3)
 # Copy to ~/.config/meridian/meridian.toml to customize.
 # No LLM API keys are required (routes chat & isolated workers via agy / pi).
 
@@ -60,9 +60,30 @@ quiet_start_hour = 22
 quiet_start_minute = 30
 quiet_end_hour = 7
 quiet_end_minute = 30
+timezone = "America/Toronto"
 timezone_offset_minutes = -300
 desktop_idle_threshold_secs = 60
 escalation_delay_secs = 90
 max_pushes_per_source_per_hour = 3
 vapid_subject = "mailto:meridian@localhost"
 enable_dbus = true
+
+[memory]
+# Optional local ONNX embedding weights (nomic-embed-text-v1.5 or bge-base-en-v1.5).
+# When absent, Meridian automatically uses its deterministic 768-d local embedder.
+# onnx_model_path = "~/.local/share/meridian/models/bge-base-en-v1.5.onnx"
+# onnx_tokenizer_path = "~/.local/share/meridian/models/vocab.txt"
+retrieval_token_budget = 3000
+gate_untrusted_proposals = true
+
+[proactive]
+timezone = "America/Toronto"
+seed_defaults = true
+
+[proactive.wake_budget]
+max_wakes_per_hour = 30
+max_stage2_per_hour = 12
+max_daily_cost_microdollars = 2000000
+
+[skills]
+skills_dir = "~/.config/meridian/skills"

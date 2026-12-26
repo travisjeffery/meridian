@@ -1,4 +1,4 @@
-use crate::{HarnessKind, ModelTier, NotificationPolicyConfig};
+use crate::{HarnessKind, ModelTier, NotificationPolicyConfig, WakeBudgetConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -91,6 +91,12 @@ pub struct MeridianConfig {
     pub mcp: McpConfig,
     #[serde(default)]
     pub notifications: NotificationPolicyConfig,
+    #[serde(default)]
+    pub memory: MemoryConfig,
+    #[serde(default)]
+    pub proactive: ProactiveConfig,
+    #[serde(default)]
+    pub skills: SkillsConfig,
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
 }
@@ -103,6 +109,9 @@ impl Default for MeridianConfig {
             harness: HarnessConfig::default(),
             mcp: McpConfig::default(),
             notifications: NotificationPolicyConfig::default(),
+            memory: MemoryConfig::default(),
+            proactive: ProactiveConfig::default(),
+            skills: SkillsConfig::default(),
             data_dir: default_data_dir(),
         }
     }
@@ -350,6 +359,95 @@ fn default_allowed_servers() -> BTreeSet<String> {
         .iter()
         .map(|s| (*s).to_string())
         .collect()
+}
+
+/// Bi-temporal memory & local ONNX embedding configuration (docs/DESIGN.md §5.3).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryConfig {
+    /// Optional path to local ONNX embedding model (`nomic-embed-text-v1.5` or `bge-base-en-v1.5`).
+    /// When absent, falls back deterministically to the built-in 768-d local embedder.
+    #[serde(default)]
+    pub onnx_model_path: Option<PathBuf>,
+    /// Optional path to WordPiece vocab.txt or tokenizer.json alongside the ONNX model.
+    #[serde(default)]
+    pub onnx_tokenizer_path: Option<PathBuf>,
+    /// Optional path to `libonnxruntime.so` for `ort` dynamic loading.
+    #[serde(default)]
+    pub ort_dylib_path: Option<PathBuf>,
+    /// Default token budget packed into Tier-3 memory snippets per turn.
+    #[serde(default = "default_memory_token_budget")]
+    pub retrieval_token_budget: u64,
+    /// When true, automated/untrusted turn memory extractions stage pending proposals for approval.
+    #[serde(default = "default_true")]
+    pub gate_untrusted_proposals: bool,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            onnx_model_path: None,
+            onnx_tokenizer_path: None,
+            ort_dylib_path: None,
+            retrieval_token_budget: default_memory_token_budget(),
+            gate_untrusted_proposals: true,
+        }
+    }
+}
+
+/// Proactive Cadences, Sentinels & Timing Wheel configuration (docs/DESIGN.md §11).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProactiveConfig {
+    /// Default IANA timezone for schedules & quiet hours (`jiff`).
+    #[serde(default = "default_proactive_timezone")]
+    pub timezone: String,
+    #[serde(default)]
+    pub wake_budget: WakeBudgetConfig,
+    /// Seed built-in Cadences & Sentinels (disabled by default for user review).
+    #[serde(default = "default_true")]
+    pub seed_defaults: bool,
+}
+
+impl Default for ProactiveConfig {
+    fn default() -> Self {
+        Self {
+            timezone: default_proactive_timezone(),
+            wake_budget: WakeBudgetConfig::default(),
+            seed_defaults: true,
+        }
+    }
+}
+
+/// Progressive local Markdown skill registry configuration (docs/DESIGN.md §8.3).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillsConfig {
+    #[serde(default = "default_skills_dir")]
+    pub skills_dir: PathBuf,
+}
+
+impl Default for SkillsConfig {
+    fn default() -> Self {
+        Self {
+            skills_dir: default_skills_dir(),
+        }
+    }
+}
+
+fn default_memory_token_budget() -> u64 {
+    3_000
+}
+
+fn default_proactive_timezone() -> String {
+    "America/Toronto".to_string()
+}
+
+fn default_skills_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        PathBuf::from(xdg).join("meridian/skills")
+    } else if let Ok(home) = std::env::var("HOME") {
+        PathBuf::from(home).join(".config/meridian/skills")
+    } else {
+        PathBuf::from("./skills")
+    }
 }
 
 #[cfg(test)]

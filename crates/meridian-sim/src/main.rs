@@ -69,6 +69,9 @@ fn main() {
     let mut outbox_reconciliations = 0usize;
     let mut dag_nodes = 0usize;
     let mut critic_verdicts = 0usize;
+    let mut memory_checks = 0usize;
+    let mut compactions = 0usize;
+    let mut proactive_ticks = 0usize;
 
     for chunk in partial_reports {
         for rep in chunk {
@@ -79,11 +82,14 @@ fn main() {
             outbox_reconciliations += rep.outbox_reconciliations;
             dag_nodes += rep.dag_nodes_verified;
             critic_verdicts += rep.critic_verdicts_verified;
+            memory_checks += rep.memory_checks_verified;
+            compactions += rep.compactions_verified;
+            proactive_ticks += rep.proactive_ticks_verified;
         }
     }
 
     println!(
-        "PASS: {} seeds completed in {:.2}s (events={}, crashes_survived={}, outbox_intents={}, outbox_reconciliations={}, dag_nodes={}, critic_verdicts={}, security_violations_caught={}, invariant_violations=0)",
+        "PASS: {} seeds completed in {:.2}s (events={}, crashes_survived={}, outbox_intents={}, outbox_reconciliations={}, dag_nodes={}, critic_verdicts={}, memory_checks={}, compactions={}, proactive_ticks={}, security_violations_caught={}, invariant_violations=0)",
         cli.seeds,
         start.elapsed().as_secs_f64(),
         events,
@@ -92,6 +98,9 @@ fn main() {
         outbox_reconciliations,
         dag_nodes,
         critic_verdicts,
+        memory_checks,
+        compactions,
+        proactive_ticks,
         violations
     );
 }

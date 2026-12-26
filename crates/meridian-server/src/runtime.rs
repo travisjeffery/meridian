@@ -1,3 +1,4 @@
+use crate::sprint3::{AtlasServices, WheelJob};
 use meridian_harness::{HarnessEvent, HarnessRouter, LlmPriority, StepRequest};
 use meridian_kernel::{
     CriticVerdictRecord, DEFAULT_OUTBOX_LEASE_TTL_MS, Effect, Kernel, KernelError, KernelInput,
@@ -97,6 +98,8 @@ pub enum RuntimeError {
     Storage(#[from] meridian_storage::StorageError),
     #[error("notification init error: {0}")]
     Notify(#[from] meridian_notify::WebPushError),
+    #[error("memory error: {0}")]
+    Memory(#[from] meridian_memory::MemoryError),
     #[error("runtime reactor closed")]
     Closed,
 }
@@ -234,6 +237,7 @@ pub struct RuntimeHandle {
     mcp: McpMuxClient,
     harness_router: HarnessRouter,
     notifier: NotificationRouter,
+    atlas: AtlasServices,
     config: Arc<MeridianConfig>,
 }
 
@@ -245,6 +249,7 @@ impl RuntimeHandle {
         scrubber: Arc<SecretScrubber>,
     ) -> Result<Self, RuntimeError> {
         let notifier = NotificationRouter::open(&config.data_dir, config.notifications.clone())?;
+        let atlas = AtlasServices::open(&config, &storage, now_ms())?;
         let harness_router = HarnessRouter::from_config(&config.harness, scrubber.clone());
         let mut kernel_state = KernelState::new(
             now_ms() as u64,
@@ -288,6 +293,7 @@ impl RuntimeHandle {
             mcp: mcp.clone(),
             harness_router: harness_router.clone(),
             notifier: notifier.clone(),
+            atlas: atlas.clone(),
             config: config_arc.clone(),
         };
 
@@ -297,6 +303,8 @@ impl RuntimeHandle {
             mcp,
             harness_router,
             notifier,
+            atlas,
+            runtime_self: handle.clone(),
             scrubber,
             config: config_arc,
             scratch_dir,
@@ -313,6 +321,10 @@ impl RuntimeHandle {
 
         tokio::spawn(actor.run());
         Ok(handle)
+    }
+
+    pub fn atlas(&self) -> &AtlasServices {
+        &self.atlas
     }
 
     pub fn storage(&self) -> &Storage {
@@ -395,6 +407,29 @@ impl RuntimeHandle {
         harness_override: Option<HarnessKind>,
         device_id: String,
     ) -> Result<TurnId, RuntimeError> {
+        // Stage-1 progressive entity pre-mounter + Merkle KV-cache telemetry
+        let (pre_mounted, telemetry) = self.atlas.compile_turn_telemetry(
+            &self.storage,
+            &self.config.mcp.allowed_servers,
+            thread_id,
+            &text,
+            now_ms(),
+        );
+        if !pre_mounted.is_empty() {
+            let _ = self
+                .mount_thread_tools(
+                    thread_id,
+                    None,
+                    pre_mounted,
+                    "stage1_entity_pre_mount".to_string(),
+                )
+                .await;
+        }
+        let mut tframe = StreamFrame::empty("kv_telemetry");
+        tframe.thread_id = Some(thread_id);
+        tframe.message = serde_json::to_value(&telemetry).ok();
+        let _ = self.stream_tx.send(tframe);
+
         let events = self
             .send_data(KernelInput::SubmitUserMessage {
                 thread_id,
@@ -411,6 +446,108 @@ impl RuntimeHandle {
             }
         }
         Err(RuntimeError::Closed)
+    }
+
+    // =========================================================================
+    // Sprint 3: Compaction, Progressive Tools/Skills & Audit Events
+    // =========================================================================
+
+    pub async fn mount_thread_tools(
+        &self,
+        thread_id: ThreadId,
+        turn_id: Option<TurnId>,
+        tool_ids: Vec<String>,
+        reason: String,
+    ) -> Result<Vec<String>, RuntimeError> {
+        self.send_data(KernelInput::MountThreadTools {
+            thread_id,
+            turn_id,
+            tool_ids,
+            reason,
+        })
+        .await?;
+        let mounted = self
+            .storage
+            .list_threads(true)?
+            .into_iter()
+            .find(|t| t.thread_id == thread_id)
+            .map(|t| t.mounted_tools)
+            .unwrap_or_default();
+        Ok(mounted)
+    }
+
+    pub async fn load_thread_skill(
+        &self,
+        thread_id: ThreadId,
+        turn_id: Option<TurnId>,
+        skill_id: String,
+    ) -> Result<Vec<String>, RuntimeError> {
+        self.send_data(KernelInput::LoadThreadSkill {
+            thread_id,
+            turn_id,
+            skill_id,
+        })
+        .await?;
+        let skills = self
+            .storage
+            .list_threads(true)?
+            .into_iter()
+            .find(|t| t.thread_id == thread_id)
+            .map(|t| t.mounted_skills)
+            .unwrap_or_default();
+        Ok(skills)
+    }
+
+    pub async fn compact_thread_context(
+        &self,
+        thread_id: ThreadId,
+        force: bool,
+    ) -> Result<Vec<meridian_types::CompactionNode>, RuntimeError> {
+        self.send_data(KernelInput::CompactThreadContext {
+            thread_id,
+            force,
+            policy: None,
+        })
+        .await?;
+        Ok(self.storage.list_compaction_nodes(thread_id)?)
+    }
+
+    pub async fn record_sprint3_event(
+        &self,
+        thread_id: Option<ThreadId>,
+        actor: meridian_types::EventActor,
+        payload: EventPayload,
+    ) -> Result<Vec<EventEnvelope>, RuntimeError> {
+        self.send_data(KernelInput::RecordSprint3Event {
+            thread_id,
+            actor,
+            payload,
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_notification(
+        &self,
+        urgency: meridian_types::NotificationUrgency,
+        channel: String,
+        title: String,
+        body: String,
+        route: Option<String>,
+        dedup_key: String,
+        status: String,
+    ) -> Result<(), RuntimeError> {
+        self.send_data(KernelInput::RecordNotification {
+            urgency,
+            channel,
+            title,
+            body,
+            route,
+            dedup_key,
+            status,
+        })
+        .await?;
+        Ok(())
     }
 
     pub async fn cancel_active_turn(
@@ -763,6 +900,8 @@ struct RuntimeActor {
     mcp: McpMuxClient,
     harness_router: HarnessRouter,
     notifier: NotificationRouter,
+    atlas: AtlasServices,
+    runtime_self: RuntimeHandle,
     scrubber: Arc<SecretScrubber>,
     config: Arc<MeridianConfig>,
     scratch_dir: PathBuf,
@@ -778,6 +917,7 @@ struct RuntimeActor {
     boot_effects: Vec<Effect>,
 }
 
+const WHEEL_TICK_INTERVAL: Duration = Duration::from_millis(100);
 const MAINTENANCE_TICK_INTERVAL: Duration = Duration::from_secs(1);
 
 impl RuntimeActor {
@@ -787,6 +927,12 @@ impl RuntimeActor {
         for eff in initial_effects {
             self.dispatch_effect(eff, false).await;
         }
+
+        let mut wheel_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + WHEEL_TICK_INTERVAL,
+            WHEEL_TICK_INTERVAL,
+        );
+        wheel_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         let mut maintenance_tick = tokio::time::interval_at(
             tokio::time::Instant::now() + MAINTENANCE_TICK_INTERVAL,
@@ -847,6 +993,9 @@ impl RuntimeActor {
                         }
                     }
                 }
+                _ = wheel_tick.tick() => {
+                    self.handle_wheel_tick();
+                }
                 _ = maintenance_tick.tick() => {
                     self.handle_periodic_tick().await;
                 }
@@ -881,8 +1030,52 @@ impl RuntimeActor {
         }
     }
 
+    fn handle_wheel_tick(&self) {
+        let now = now_ms();
+        let due_jobs = self.atlas.poll_due_wheel_jobs(now);
+        for job in due_jobs {
+            let atlas = self.atlas.clone();
+            let rt = self.runtime_self.clone();
+            tokio::spawn(async move {
+                match job {
+                    WheelJob::Cadence { cadence_id } => {
+                        if let Err(e) = atlas.execute_cadence(&rt, cadence_id, false, now).await {
+                            warn!(%cadence_id, error = %e, "scheduled cadence execution failed");
+                        }
+                    }
+                    WheelJob::Sentinel { sentinel_id } => {
+                        if let Err(e) = atlas
+                            .execute_sentinel(&rt, sentinel_id, false, None, now)
+                            .await
+                        {
+                            warn!(%sentinel_id, error = %e, "scheduled sentinel poll failed");
+                        }
+                    }
+                }
+            });
+        }
+    }
+
     async fn handle_periodic_tick(&mut self) {
         let now = now_ms();
+
+        // Flush any unacknowledged desktop P1 notifications whose 90s escalation elapsed
+        let notifier = self.notifier.clone();
+        let storage_esc = self.storage.clone();
+        tokio::spawn(async move {
+            let subs: Vec<PushSubscriptionTarget> = storage_esc
+                .list_push_subscriptions()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| PushSubscriptionTarget {
+                    sub_id: s.sub_id,
+                    endpoint: s.endpoint,
+                    p256dh_b64: s.p256dh_b64,
+                    auth_b64: s.auth_b64,
+                })
+                .collect();
+            let _ = notifier.flush_due_escalations(&subs, now).await;
+        });
 
         let has_expired_approvals =
             self.kernel_state.outbox_intents.values().any(|i| {
@@ -2189,6 +2382,7 @@ impl RuntimeActor {
                     .entry(turn_id)
                     .or_insert_with(|| TurnScope::new(&self.root_cancel));
                 let mcp = self.mcp.clone();
+                let atlas = self.atlas.clone();
                 let data_tx = self.data_tx.clone();
                 let storage = self.storage.clone();
                 let cancel = scope.cancel.child_token();
@@ -2196,6 +2390,105 @@ impl RuntimeActor {
                 scope.tasks.spawn(async move {
                     let parsed_args: Value =
                         serde_json::from_str(&args_json).unwrap_or_else(|_| serde_json::json!({}));
+
+                    // Built-in `R0_Pure` `meridian.*` tools (recall_cas, search_tools, mount_tools, load_skill)
+                    if server.eq_ignore_ascii_case("meridian") {
+                        match atlas.execute_builtin_tool(&storage, thread_id, &tool, &parsed_args) {
+                            Ok((content_text, newly_mounted, loaded_skill)) => {
+                                if !newly_mounted.is_empty() {
+                                    let _ = data_tx
+                                        .send(DataCommand::Step {
+                                            input: KernelInput::MountThreadTools {
+                                                thread_id,
+                                                turn_id: Some(turn_id),
+                                                tool_ids: newly_mounted,
+                                                reason: "meridian.mount_tools".into(),
+                                            },
+                                            tool_error_kind: None,
+                                            reply: None,
+                                        })
+                                        .await;
+                                }
+                                if let Some(sid) = loaded_skill {
+                                    let _ = data_tx
+                                        .send(DataCommand::Step {
+                                            input: KernelInput::LoadThreadSkill {
+                                                thread_id,
+                                                turn_id: Some(turn_id),
+                                                skill_id: sid,
+                                            },
+                                            tool_error_kind: None,
+                                            reply: None,
+                                        })
+                                        .await;
+                                }
+                                let cas_hash = storage
+                                    .put_cas_blob(
+                                        "application/json",
+                                        content_text.as_bytes(),
+                                        now_ms(),
+                                    )
+                                    .ok()
+                                    .map(|m| m.hash);
+                                let preview: String = content_text.chars().take(4000).collect();
+                                let _ = data_tx
+                                    .send(DataCommand::Step {
+                                        input: KernelInput::ToolCallCompleted {
+                                            thread_id,
+                                            turn_id,
+                                            call_id,
+                                            output_preview: preview.clone(),
+                                            output_cas_hash: cas_hash,
+                                            continue_turn: false,
+                                        },
+                                        tool_error_kind: None,
+                                        reply: None,
+                                    })
+                                    .await;
+                                if finish_turn_on_tool_done {
+                                    let md = format!(
+                                        "### `meridian.{tool}` (Built-in R0_Pure Tool)\n\n```json\n{preview}\n```"
+                                    );
+                                    let resp_hash = CasHash::from_bytes(md.as_bytes());
+                                    let _ = data_tx
+                                        .send(DataCommand::Step {
+                                            input: KernelInput::LlmStepFinished {
+                                                thread_id,
+                                                turn_id,
+                                                harness: HarnessKind::Mock,
+                                                model: "meridian:builtin".into(),
+                                                response_text: md,
+                                                response_cas_hash: resp_hash,
+                                                input_tokens: 0,
+                                                cached_input_tokens: 0,
+                                                output_tokens: 0,
+                                                cost_microdollars: 0,
+                                                needs_continuation: false,
+                                            },
+                                            tool_error_kind: None,
+                                            reply: None,
+                                        })
+                                        .await;
+                                }
+                            }
+                            Err(err_str) => {
+                                let _ = data_tx
+                                    .send(DataCommand::Step {
+                                        input: KernelInput::ToolCallFailed {
+                                            thread_id,
+                                            turn_id,
+                                            call_id,
+                                            error: err_str.clone(),
+                                            retryable: false,
+                                        },
+                                        tool_error_kind: Some(StandaloneToolErrorKind::PolicyDenied),
+                                        reply: None,
+                                    })
+                                    .await;
+                            }
+                        }
+                        return;
+                    }
 
                     let call_fut = mcp.call_tool(&server, &tool, parsed_args);
                     let res = tokio::select! {
