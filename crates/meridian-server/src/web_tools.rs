@@ -445,6 +445,7 @@ impl WebToolsService {
             .timeout(timeout)
             .connect_timeout(timeout)
             .user_agent(&self.config.user_agent)
+            .no_proxy()
             .build()
             .map_err(|e| WebToolError::Upstream(format!("failed to build HTTP client: {e}")))
     }
@@ -2021,7 +2022,9 @@ pub fn decode_html_entities(input: &str) -> String {
     let mut i = 0usize;
     while i < len {
         if bytes[i] == b'&'
-            && let Some(semi_rel) = input[i + 1..len.min(i + 16)].find(';')
+            && let Some(semi_rel) = bytes[i + 1..len.min(i + 16)]
+                .iter()
+                .position(|&b| b == b';')
         {
             let entity = &input[i + 1..i + 1 + semi_rel];
             if let Some(decoded) = decode_single_entity(entity) {
@@ -2621,5 +2624,53 @@ mod tests {
         let searx_hits = parse_searxng_json(&searx_val, 5);
         assert_eq!(searx_hits.len(), 1);
         assert_eq!(searx_hits[0].title, "SearX Hit");
+    }
+
+    #[test]
+    fn decode_html_entities_never_slices_inside_multibyte_utf8() {
+        // "&" at byte 0, so the 16-byte lookahead ends at byte 16.
+        // 14 ASCII bytes put the em dash on bytes 15..18, so byte 16 is a continuation byte.
+        let em_no_semi = "&aaaaaaaaaaaaaa—tail";
+        assert_eq!(em_no_semi.as_bytes()[16] & 0b1100_0000, 0b1000_0000);
+        assert_eq!(&em_no_semi.as_bytes()[15..18], "—".as_bytes());
+        assert_eq!(decode_html_entities(em_no_semi), em_no_semi);
+
+        // Semicolon sits inside the lookahead window, and byte 16 is still inside the em dash.
+        let em_semi = "&amp;aaaaaaaaaa—;";
+        assert_eq!(&em_semi.as_bytes()[15..18], "—".as_bytes());
+        assert!(em_semi.as_bytes()[1..16].contains(&b';'));
+        assert_eq!(decode_html_entities(em_semi), "&aaaaaaaaaa—;");
+
+        // CJK: "漢" is 3 bytes. Place it so byte 16 lands inside it.
+        let cjk_no_semi = "&bbbbbbbbbbbbbb漢語";
+        assert_eq!(&cjk_no_semi.as_bytes()[15..18], "漢".as_bytes());
+        assert_eq!(decode_html_entities(cjk_no_semi), cjk_no_semi);
+        let cjk_semi = "prefix &lt;bbbbbbbbbb漢;";
+        let amp = cjk_semi.find('&').unwrap();
+        assert_eq!(&cjk_semi.as_bytes()[amp + 14..amp + 17], "漢".as_bytes());
+        assert_eq!(cjk_semi.as_bytes()[amp + 16] & 0b1100_0000, 0b1000_0000);
+        assert!(cjk_semi.as_bytes()[amp + 1..amp + 16].contains(&b';'));
+        assert_eq!(decode_html_entities(cjk_semi), "prefix <bbbbbbbbbb漢;");
+
+        // Emoji: "😀" is 4 bytes.
+        let emoji_no_semi = "&cccccccccccccc😀!";
+        assert_eq!(&emoji_no_semi.as_bytes()[15..19], "😀".as_bytes());
+        assert_eq!(decode_html_entities(emoji_no_semi), emoji_no_semi);
+        let emoji_semi = "&gt;cccccccccc😀; done";
+        assert_eq!(&emoji_semi.as_bytes()[14..18], "😀".as_bytes());
+        assert_eq!(emoji_semi.as_bytes()[16] & 0b1100_0000, 0b1000_0000);
+        assert!(emoji_semi.as_bytes()[1..16].contains(&b';'));
+        assert_eq!(decode_html_entities(emoji_semi), ">cccccccccc😀; done");
+
+        // Valid entities still decode, including when followed by multibyte text
+        // that straddles the lookahead boundary.
+        assert_eq!(decode_html_entities("a &amp; b"), "a & b");
+        assert_eq!(decode_html_entities("&mdash;————————"), "—————————");
+        assert_eq!(
+            decode_html_entities("Tom & Jerry — 漢字 😀"),
+            "Tom & Jerry — 漢字 😀"
+        );
+        assert_eq!(decode_html_entities("&"), "&");
+        assert_eq!(decode_html_entities("&—"), "&—");
     }
 }

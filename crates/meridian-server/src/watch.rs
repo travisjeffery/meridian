@@ -555,8 +555,13 @@ async fn read_bounded_log_tail(
     max_bytes: usize,
     scrubber: &SecretScrubber,
 ) -> Option<String> {
+    // Stat before opening: opening a FIFO blocks until a writer appears, and
+    // reading a device such as /dev/zero never ends. Only regular files are tailed.
+    let meta = tokio::fs::metadata(path).await.ok()?;
+    if !meta.is_file() {
+        return None;
+    }
     let mut file = tokio::fs::File::open(path).await.ok()?;
-    let meta = file.metadata().await.ok()?;
     let len = meta.len();
     let start = len.saturating_sub(max_bytes as u64);
     if start > 0 {
