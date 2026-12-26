@@ -138,6 +138,7 @@ async fn main() -> ExitCode {
     let scrubber = Arc::new(SecretScrubber::new());
     let listen_addr = config.server.listen_addr.clone();
     let primary_harness = config.harness.primary;
+    let read_only_mcp = config.mcp.read_only_mode;
 
     let runtime = match RuntimeHandle::spawn(config, storage, mcp, scrubber) {
         Ok(r) => r,
@@ -164,7 +165,7 @@ async fn main() -> ExitCode {
     info!(
         listen = %bound_addr,
         primary_harness = primary_harness.as_str(),
-        read_only_mcp = true,
+        read_only_mcp,
         "meridiand listening on loopback"
     );
 

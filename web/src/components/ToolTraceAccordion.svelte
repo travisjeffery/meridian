@@ -35,7 +35,7 @@
       case 'w1_write_local':
         return 'W1 Local';
       case 'w2_write_external':
-        return 'W2 Blocked';
+        return trace.state === 'denied' ? 'W2 Blocked' : 'W2 External';
       case 'x_forbidden':
         return 'X Forbidden';
     }

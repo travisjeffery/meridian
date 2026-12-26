@@ -44,6 +44,8 @@ impl TurnState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkerState {
+    Pending,
+    Ready,
     Provisioning,
     Running,
     Verifying,
@@ -51,12 +53,42 @@ pub enum WorkerState {
     TimedOut,
     Cancelled,
     Failed,
+    Skipped,
     Reaped,
 }
 
 impl WorkerState {
+    /// True when the node has completed execution (even before final reap cleanup).
+    pub fn is_finished_outcome(self) -> bool {
+        matches!(
+            self,
+            Self::Succeeded
+                | Self::TimedOut
+                | Self::Cancelled
+                | Self::Failed
+                | Self::Skipped
+                | Self::Reaped
+        )
+    }
+
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Reaped)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Ready => "ready",
+            Self::Provisioning => "provisioning",
+            Self::Running => "running",
+            Self::Verifying => "verifying",
+            Self::Succeeded => "succeeded",
+            Self::TimedOut => "timed_out",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+            Self::Skipped => "skipped",
+            Self::Reaped => "reaped",
+        }
     }
 }
 
@@ -111,6 +143,27 @@ pub enum ApprovalState {
     Superseded,
 }
 
+impl ApprovalState {
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Approved | Self::Rejected | Self::Expired | Self::Superseded
+        )
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Drafted => "drafted",
+            Self::PendingReview => "pending_review",
+            Self::Edited => "edited",
+            Self::Approved => "approved",
+            Self::Rejected => "rejected",
+            Self::Expired => "expired",
+            Self::Superseded => "superseded",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutboxState {
@@ -126,4 +179,27 @@ pub enum OutboxState {
     Compensated,
     Cancelled,
     DeadLettered,
+}
+
+impl OutboxState {
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Confirmed | Self::Compensated | Self::Cancelled)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Staged => "staged",
+            Self::Approved => "approved",
+            Self::LeaseAcquired => "lease_acquired",
+            Self::Executing => "executing",
+            Self::RetryBackoff => "retry_backoff",
+            Self::Uncertain => "uncertain",
+            Self::Reconciling => "reconciling",
+            Self::Compensating => "compensating",
+            Self::Confirmed => "confirmed",
+            Self::Compensated => "compensated",
+            Self::Cancelled => "cancelled",
+            Self::DeadLettered => "dead_lettered",
+        }
+    }
 }

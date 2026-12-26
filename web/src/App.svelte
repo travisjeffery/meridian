@@ -6,31 +6,58 @@
     createThread,
     getHealth,
     getThreadDetail,
+    getWork,
+    listApprovals,
     listThreads,
+    reportDesktopPresence,
     sendMessage,
+    steerTurn,
     stopTurn,
     subscribeEventStream,
   } from './lib/api';
   import { renderMarkdown } from './lib/markdown';
   import type {
+    AppTab,
+    CapabilityLeaseRecord,
     ChatMessage,
+    ConcurrencyLimits,
+    CriticVerdictRecord,
     HarnessKind,
     HealthResponse,
+    OutboxIntentRecord,
     StreamFrame,
+    TaskEdgeRecord,
+    TaskNodeRecord,
     ThreadSummary,
     ToolCallTrace,
     TurnSummary,
   } from './lib/types';
   import { mountIosViewportEngine } from './lib/viewport';
+  import InboxView from './components/InboxView.svelte';
   import McpDrawer from './components/McpDrawer.svelte';
   import ToolTraceAccordion from './components/ToolTraceAccordion.svelte';
+  import WorkView from './components/WorkView.svelte';
 
+  let activeTab = $state<AppTab>('chat');
   let health = $state<HealthResponse | null>(null);
   let threads = $state<ThreadSummary[]>([]);
   let activeThreadId = $state<string | null>(null);
   let messages = $state<ChatMessage[]>([]);
   let turns = $state<TurnSummary[]>([]);
   let toolCalls = $state<ToolCallTrace[]>([]);
+
+  // Inbox state
+  let approvals = $state<OutboxIntentRecord[]>([]);
+  let leases = $state<CapabilityLeaseRecord[]>([]);
+  let highlightedIntentId = $state<string | null>(null);
+  let webauthnEnrolled = $state(false);
+
+  // Work state
+  let workNodes = $state<TaskNodeRecord[]>([]);
+  let workEdges = $state<TaskEdgeRecord[]>([]);
+  let criticVerdicts = $state<CriticVerdictRecord[]>([]);
+  let workTurns = $state<TurnSummary[]>([]);
+  let workLimits = $state<ConcurrencyLimits | null>(null);
 
   let streamingTurnId = $state<string | null>(null);
   let streamingText = $state('');
@@ -40,6 +67,9 @@
   let composerText = $state('');
   let sending = $state(false);
   let bannerError = $state<string | null>(null);
+  let notificationToast = $state<{ title: string; body: string; route?: string | null } | null>(
+    null,
+  );
   let sseConnected = $state(false);
   let lastGlobalSeq = $state(0);
 
@@ -53,6 +83,19 @@
   const activeThread = $derived(threads.find((t) => t.thread_id === activeThreadId) ?? null);
   const isTurnRunning = $derived(
     Boolean(streamingTurnId) || Boolean(activeThread?.active_turn_id),
+  );
+  const pendingApprovalCount = $derived(
+    approvals.filter((a) => a.approval_state === 'pending_review').length,
+  );
+  const activeWorkCount = $derived(
+    workNodes.filter(
+      (n) =>
+        n.state === 'pending' ||
+        n.state === 'ready' ||
+        n.state === 'provisioning' ||
+        n.state === 'running' ||
+        n.state === 'verifying',
+    ).length,
   );
 
   const tracesByTurn = $derived.by(() => {
@@ -71,10 +114,10 @@
   });
 
   function scrollToBottom(force = false) {
-    if (!scrollEl) return;
+    if (!scrollEl || activeTab !== 'chat') return;
     if (force || autoScroll) {
       requestAnimationFrame(() => {
-        if (scrollEl) {
+        if (scrollEl && activeTab === 'chat') {
           scrollEl.scrollTop = scrollEl.scrollHeight;
         }
       });
@@ -82,7 +125,7 @@
   }
 
   function onScrollMessages() {
-    if (!scrollEl) return;
+    if (!scrollEl || activeTab !== 'chat') return;
     const distance = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
     autoScroll = distance < 36;
   }
@@ -92,6 +135,64 @@
     textareaEl.style.height = 'auto';
     const next = Math.min(textareaEl.scrollHeight, 140);
     textareaEl.style.height = `${Math.max(44, next)}px`;
+  }
+
+  function navigateToRoute(route: string, pushHistory = true) {
+    const clean = route.split('?')[0] || '/';
+    if (clean.startsWith('/inbox/approval/')) {
+      const id = decodeURIComponent(clean.slice('/inbox/approval/'.length));
+      activeTab = 'inbox';
+      highlightedIntentId = id || null;
+      void refreshInbox();
+    } else if (clean.startsWith('/inbox')) {
+      activeTab = 'inbox';
+      highlightedIntentId = null;
+      void refreshInbox();
+    } else if (clean.startsWith('/work')) {
+      activeTab = 'work';
+      highlightedIntentId = null;
+      void refreshWork();
+    } else {
+      activeTab = 'chat';
+      highlightedIntentId = null;
+    }
+    if (pushHistory && window.location.pathname !== clean) {
+      window.history.pushState({}, '', clean);
+    }
+    sidebarOpen = false;
+  }
+
+  function switchTab(tab: AppTab) {
+    if (tab === 'chat') {
+      navigateToRoute('/');
+    } else if (tab === 'inbox') {
+      navigateToRoute('/inbox');
+    } else {
+      navigateToRoute('/work');
+    }
+  }
+
+  async function refreshInbox() {
+    try {
+      const res = await listApprovals();
+      approvals = res.approvals;
+      leases = res.leases;
+    } catch {
+      // keep previous snapshot on transient failure
+    }
+  }
+
+  async function refreshWork() {
+    try {
+      const res = await getWork();
+      workNodes = res.nodes;
+      workEdges = res.edges;
+      criticVerdicts = res.critic_verdicts;
+      workTurns = res.turns;
+      workLimits = res.limits;
+    } catch {
+      // keep previous snapshot on transient failure
+    }
   }
 
   async function refreshThreadsAndSelect(preferId?: string) {
@@ -141,6 +242,7 @@
     try {
       const created = await createThread('New conversation', selectedHarness);
       threads = [created, ...threads];
+      activeTab = 'chat';
       await selectThread(created.thread_id);
       textareaEl?.focus();
     } catch (e) {
@@ -163,6 +265,13 @@
     if (!text || sending) return;
 
     bannerError = null;
+
+    // If a turn is running, Enter / submit performs a live Soft Steer
+    if (isTurnRunning && activeThreadId) {
+      await handleLiveSteer(false);
+      return;
+    }
+
     sending = true;
     try {
       let tid = activeThreadId;
@@ -173,7 +282,7 @@
         activeThreadId = tid;
       }
 
-      // Built-in `/mcp <server> <tool> [json]` read-only shortcut
+      // Built-in `/mcp <server> <tool> [json]` shortcut (R2 executes, W2 stages Inbox draft)
       if (text.startsWith('/mcp ')) {
         const parts = text.slice(5).trim().split(/\s+/);
         const server = parts[0] ?? '';
@@ -186,7 +295,14 @@
         composerText = '';
         autoResizeTextarea();
         const res = await callMcpTool(tid, server, tool, parsedArgs);
-        if (!res.ok && res.error) {
+        if (res.staged_for_approval && res.intent_id) {
+          await refreshInbox();
+          notificationToast = {
+            title: 'Draft staged in Inbox',
+            body: `${server}.${tool} awaits explicit approval.`,
+            route: `/inbox/approval/${res.intent_id}`,
+          };
+        } else if (!res.ok && res.error) {
           bannerError = res.error;
         }
         await selectThread(tid);
@@ -203,6 +319,27 @@
       await selectThread(tid);
       streamingTurnId = res.turn_id;
       scrollToBottom(true);
+    } catch (e) {
+      bannerError = e instanceof Error ? e.message : String(e);
+    } finally {
+      sending = false;
+    }
+  }
+
+  async function handleLiveSteer(preemptive: boolean) {
+    const text = composerText.trim();
+    if (!activeThreadId || !text || sending) return;
+    sending = true;
+    bannerError = null;
+    try {
+      await steerTurn(activeThreadId, text, preemptive);
+      composerText = '';
+      autoResizeTextarea();
+      notificationToast = {
+        title: preemptive ? 'Preemptive interrupt sent' : 'Live steer queued',
+        body: text,
+      };
+      void refreshWork();
     } catch (e) {
       bannerError = e instanceof Error ? e.message : String(e);
     } finally {
@@ -300,6 +437,30 @@
               streamingTurnId = frame.turn_id;
             }
           }
+          void refreshWork();
+        }
+        break;
+      }
+      case 'turn_steered': {
+        void refreshWork();
+        break;
+      }
+      case 'approval_updated': {
+        void refreshInbox();
+        break;
+      }
+      case 'work_node_updated':
+      case 'work_edge_updated': {
+        void refreshWork();
+        break;
+      }
+      case 'notification': {
+        if (frame.notification) {
+          notificationToast = {
+            title: frame.notification.title,
+            body: frame.notification.body,
+            route: frame.notification.route,
+          };
         }
         break;
       }
@@ -317,6 +478,8 @@
         if (lastGlobalSeq === 0) {
           void refreshThreadsAndSelect();
         }
+        void refreshInbox();
+        void refreshWork();
         break;
       }
       case 'ping':
@@ -345,16 +508,44 @@
     const cleanupViewport = mountIosViewportEngine();
     let streamHandle: { close: () => void } | null = null;
 
+    // Initial deep-link routing (/inbox, /inbox/approval/<id>, /work)
+    navigateToRoute(window.location.pathname, false);
+
+    const onPopState = () => navigateToRoute(window.location.pathname, false);
+    window.addEventListener('popstate', onPopState);
+
+    const onSwMessage = (ev: MessageEvent) => {
+      if (ev.data?.type === 'meridian-navigate' && typeof ev.data.route === 'string') {
+        navigateToRoute(ev.data.route, true);
+      }
+    };
+    navigator.serviceWorker?.addEventListener('message', onSwMessage);
+
+    // Lightweight desktop presence heartbeat for smart D-Bus vs Web Push routing
+    let lastPresenceSent = 0;
+    const sendPresence = (recentInput: boolean) => {
+      const now = Date.now();
+      if (recentInput && now - lastPresenceSent < 20_000) return;
+      lastPresenceSent = now;
+      void reportDesktopPresence(document.visibilityState === 'visible', recentInput);
+    };
+    const onVisibility = () => sendPresence(false);
+    const onUserActivity = () => sendPresence(true);
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pointerdown', onUserActivity, { passive: true });
+    window.addEventListener('keydown', onUserActivity, { passive: true });
+
     (async () => {
       try {
         health = await getHealth();
         selectedHarness = health.primary_harness;
+        webauthnEnrolled = Boolean(health.webauthn_enrolled);
       } catch (e) {
         bannerError = e instanceof Error ? e.message : 'Unable to reach meridiand';
       }
 
       try {
-        await refreshThreadsAndSelect();
+        await Promise.all([refreshThreadsAndSelect(), refreshInbox(), refreshWork()]);
       } catch {
         // handled by bannerError
       }
@@ -371,6 +562,11 @@
     return () => {
       cleanupViewport();
       streamHandle?.close();
+      window.removeEventListener('popstate', onPopState);
+      navigator.serviceWorker?.removeEventListener('message', onSwMessage);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pointerdown', onUserActivity);
+      window.removeEventListener('keydown', onUserActivity);
     };
   });
 </script>
@@ -381,7 +577,7 @@
     <button
       type="button"
       class="fixed inset-0 z-30 bg-black/60 md:hidden"
-      aria-label="Close threads drawer"
+      aria-label="Close navigation drawer"
       onclick={() => (sidebarOpen = false)}
     ></button>
   {/if}
@@ -411,20 +607,74 @@
       </button>
     </div>
 
+    <!-- Desktop & Drawer Primary Workspace Tabs (Chat | Inbox | Work) -->
+    <nav class="grid grid-cols-3 gap-1 px-2 pb-3" aria-label="Workspace sections">
+      <button
+        type="button"
+        data-testid="sidebar-tab-chat"
+        class="touch-target flex flex-col items-center justify-center rounded-xl border text-xs font-medium transition {activeTab === 'chat'
+          ? 'border-teal-400/60 bg-teal-500/15 text-teal-100'
+          : 'border-slate-800 bg-slate-900/50 text-slate-300 hover:border-slate-700'}"
+        onclick={() => switchTab('chat')}
+      >
+        <span>Chat</span>
+      </button>
+      <button
+        type="button"
+        data-testid="sidebar-tab-inbox"
+        class="touch-target relative flex flex-col items-center justify-center rounded-xl border text-xs font-medium transition {activeTab === 'inbox'
+          ? 'border-teal-400/60 bg-teal-500/15 text-teal-100'
+          : 'border-slate-800 bg-slate-900/50 text-slate-300 hover:border-slate-700'}"
+        onclick={() => switchTab('inbox')}
+      >
+        <span>Inbox</span>
+        {#if pendingApprovalCount > 0}
+          <span
+            data-testid="inbox-badge-count"
+            class="mt-0.5 rounded-full bg-amber-400 px-1.5 text-[10px] font-bold text-slate-950"
+          >
+            {pendingApprovalCount}
+          </span>
+        {/if}
+      </button>
+      <button
+        type="button"
+        data-testid="sidebar-tab-work"
+        class="touch-target relative flex flex-col items-center justify-center rounded-xl border text-xs font-medium transition {activeTab === 'work'
+          ? 'border-teal-400/60 bg-teal-500/15 text-teal-100'
+          : 'border-slate-800 bg-slate-900/50 text-slate-300 hover:border-slate-700'}"
+        onclick={() => switchTab('work')}
+      >
+        <span>Work</span>
+        {#if activeWorkCount > 0}
+          <span
+            data-testid="work-badge-count"
+            class="mt-0.5 rounded-full bg-sky-400 px-1.5 text-[10px] font-bold text-slate-950"
+          >
+            {activeWorkCount}
+          </span>
+        {/if}
+      </button>
+    </nav>
+
     <div class="flex-1 overflow-y-auto px-2 space-y-1">
       {#if threads.length === 0}
         <p class="px-2 py-4 text-xs text-slate-400">No threads yet. Start typing below.</p>
       {/if}
       {#each threads as t (t.thread_id)}
         <div
-          class="group flex items-center gap-1 rounded-xl px-2 transition {t.thread_id === activeThreadId
+          class="group flex items-center gap-1 rounded-xl px-2 transition {activeTab === 'chat' &&
+          t.thread_id === activeThreadId
             ? 'bg-teal-500/15 text-teal-100 ring-1 ring-teal-400/30'
             : 'text-slate-300 hover:bg-white/[0.04]'}"
         >
           <button
             type="button"
             class="touch-target flex min-w-0 flex-1 items-center gap-2 py-2 text-left text-sm"
-            onclick={() => selectThread(t.thread_id)}
+            onclick={() => {
+              activeTab = 'chat';
+              void selectThread(t.thread_id);
+            }}
           >
             <span class="truncate">{t.title}</span>
           </button>
@@ -442,12 +692,12 @@
     </div>
 
     <div class="border-t border-slate-800/80 px-3 pt-2.5 text-[11px] text-slate-400">
-      <div>Sprint 1 · Read-Only Mode</div>
-      <div class="text-slate-500">W2 writes blocked · admitter excluded</div>
+      <div>Sprint 2 · Draft-Before-Send</div>
+      <div class="text-slate-500">DAG Workers · admitter excluded</div>
     </div>
   </aside>
 
-  <!-- Main Chat Column -->
+  <!-- Main Workspace Column -->
   <div class="chat-column">
     <header class="app-header" data-testid="app-header">
       <button
@@ -460,31 +710,59 @@
       </button>
 
       <div class="min-w-0 flex-1">
-        <div class="truncate text-sm font-semibold text-slate-100">
-          {activeThread?.title ?? 'Meridian'}
-        </div>
-        <div class="flex items-center gap-1.5 text-[11px] text-slate-400">
-          <span class="truncate">Read-only · {harnessLabel(selectedHarness)}</span>
-          {#if !sseConnected}
-            <span class="shrink-0 text-amber-300">· reconnecting</span>
-          {/if}
-        </div>
+        {#if activeTab === 'chat'}
+          <div class="truncate text-sm font-semibold text-slate-100">
+            {activeThread?.title ?? 'Meridian'}
+          </div>
+          <div class="flex items-center gap-1.5 text-[11px] text-slate-400">
+            <span class="truncate">
+              {health?.mcp_read_only ? 'Read-only' : 'Draft-before-send'} · {harnessLabel(selectedHarness)}
+            </span>
+            {#if !sseConnected}
+              <span class="shrink-0 text-amber-300">· reconnecting</span>
+            {/if}
+          </div>
+        {:else if activeTab === 'inbox'}
+          <div class="truncate text-sm font-semibold text-slate-100">
+            Inbox · Approvals &amp; Outbox
+          </div>
+          <div class="truncate text-[11px] text-slate-400">
+            BLAKE3 payload-bound · {pendingApprovalCount} pending
+          </div>
+        {:else}
+          <div class="truncate text-sm font-semibold text-slate-100">
+            Work · Dynamic Task DAG
+          </div>
+          <div class="truncate text-[11px] text-slate-400">
+            {activeWorkCount} active · isolated agy/pi workers
+          </div>
+        {/if}
       </div>
 
-      <label class="sr-only" for="harness-select">Chat backend</label>
-      <select
-        id="harness-select"
-        class="mobile-safe-input touch-target rounded-xl border border-slate-700/80 bg-[#121721] px-2 text-slate-200"
-        bind:value={selectedHarness}
-        aria-label="Chat backend"
-      >
-        <option value="agy_stream_json">agy</option>
-        <option value="pi_json">pi</option>
-        <option value="pi_rpc">pi-rpc</option>
-        {#if health?.available_harnesses.includes('mock')}
-          <option value="mock">mock</option>
-        {/if}
-      </select>
+      {#if activeTab === 'chat'}
+        <label class="sr-only" for="harness-select">Chat backend</label>
+        <select
+          id="harness-select"
+          class="mobile-safe-input touch-target rounded-xl border border-slate-700/80 bg-[#121721] px-2 text-slate-200"
+          bind:value={selectedHarness}
+          aria-label="Chat backend"
+        >
+          <option value="agy_stream_json">agy</option>
+          <option value="pi_json">pi</option>
+          <option value="pi_rpc">pi-rpc</option>
+          {#if health?.available_harnesses.includes('mock')}
+            <option value="mock">mock</option>
+          {/if}
+        </select>
+      {:else}
+        <button
+          type="button"
+          class="touch-target shrink-0 rounded-xl border border-slate-700/80 bg-[#121721] px-2.5 text-xs font-medium text-slate-200 hover:border-teal-400/60"
+          onclick={() => (activeTab === 'inbox' ? refreshInbox() : refreshWork())}
+        >
+          Refresh
+        </button>
+      {/if}
 
       <button
         type="button"
@@ -510,164 +788,298 @@
       onscroll={onScrollMessages}
       data-testid="message-scroll"
     >
-      <div class="mx-auto flex w-full max-w-3xl flex-col gap-3 py-4">
-        {#if bannerError}
+      {#if notificationToast}
+        <div class="mx-auto mt-3 w-full max-w-3xl">
           <div
-            class="flex items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200"
-            role="alert"
+            class="flex items-center justify-between gap-2 rounded-xl border border-teal-500/40 bg-teal-500/10 px-3 py-2 text-xs text-teal-100"
+            role="status"
           >
-            <span class="min-w-0 flex-1 break-words">{bannerError}</span>
             <button
               type="button"
-              class="touch-target shrink-0 px-2 text-rose-300"
-              onclick={() => (bannerError = null)}
+              class="min-w-0 flex-1 text-left"
+              onclick={() => {
+                if (notificationToast?.route) {
+                  navigateToRoute(notificationToast.route);
+                }
+                notificationToast = null;
+              }}
+            >
+              <div class="font-semibold">{notificationToast.title}</div>
+              <div class="truncate text-teal-200/90">{notificationToast.body}</div>
+            </button>
+            <button
+              type="button"
+              class="touch-target shrink-0 px-2 text-teal-200"
+              aria-label="Dismiss notification"
+              onclick={() => (notificationToast = null)}
             >
               ✕
             </button>
           </div>
-        {/if}
+        </div>
+      {/if}
 
-        {#if messages.length === 0 && !streamingText && orphanTraces.length === 0}
-          <div class="my-8 rounded-2xl border border-slate-800/80 bg-[#111620]/80 p-5 text-center space-y-2">
-            <div class="text-base font-semibold text-slate-100">Meridian Ready</div>
-            <p class="text-sm text-slate-400">
-              Local-first event-sourced assistant powered by <span class="font-mono text-teal-300">agy</span> / <span class="font-mono text-teal-300">pi</span> with read-only <span class="font-mono text-slate-200">mcp-mux</span> tools.
-            </p>
-            <p class="text-xs text-slate-500">
-              Tip: Ask a question directly, open <strong>MCP</strong>, or type <code class="font-mono text-slate-300">/mcp kubernetes pods_list</code>.
-            </p>
-          </div>
-        {/if}
-
-        {#each messages as msg (msg.message_id)}
-          {#if msg.role === 'user'}
-            <div class="flex justify-end">
-              <div
-                class="max-w-[88%] rounded-2xl rounded-br-md border border-teal-500/25 bg-teal-500/12 px-3.5 py-2.5 text-[15px] leading-relaxed text-slate-100 break-words whitespace-pre-wrap"
+      {#if activeTab === 'inbox'}
+        <InboxView
+          {approvals}
+          {leases}
+          {highlightedIntentId}
+          vapidPublicKey={health?.vapid_public_key ?? ''}
+          {webauthnEnrolled}
+          onRefresh={refreshInbox}
+          onPasskeyEnrolled={() => {
+            webauthnEnrolled = true;
+          }}
+        />
+      {:else if activeTab === 'work'}
+        <WorkView
+          nodes={workNodes}
+          edges={workEdges}
+          {criticVerdicts}
+          turns={workTurns}
+          limits={workLimits}
+          onRefresh={refreshWork}
+        />
+      {:else}
+        <div class="mx-auto flex w-full max-w-3xl flex-col gap-3 py-4">
+          {#if bannerError}
+            <div
+              class="flex items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200"
+              role="alert"
+            >
+              <span class="min-w-0 flex-1 break-words">{bannerError}</span>
+              <button
+                type="button"
+                class="touch-target shrink-0 px-2 text-rose-300"
+                onclick={() => (bannerError = null)}
               >
-                {msg.content_text}
-              </div>
+                ✕
+              </button>
             </div>
-          {:else}
-            <article class="w-full max-w-full space-y-1.5">
-              {#if (tracesByTurn.get(msg.turn_id) ?? []).length > 0}
-                <div class="space-y-1">
-                  {#each tracesByTurn.get(msg.turn_id) ?? [] as tc (tc.call_id)}
-                    <ToolTraceAccordion trace={tc} />
-                  {/each}
-                </div>
-              {/if}
-              <div class="prose">
-                {@html renderMarkdown(msg.content_text)}
-              </div>
-              <div class="flex items-center gap-2 text-[11px] text-slate-500">
-                {#if msg.model}
-                  <span class="font-mono">{msg.model}</span>
-                {/if}
-                {#if msg.harness_kind}
-                  <span>· {harnessLabel(msg.harness_kind)}</span>
-                {/if}
-              </div>
-            </article>
           {/if}
-        {/each}
 
-        {#if orphanTraces.length > 0}
-          <div class="space-y-1">
-            {#each orphanTraces as tc (tc.call_id)}
-              <ToolTraceAccordion trace={tc} />
-            {/each}
-          </div>
-        {/if}
-
-        {#if isTurnRunning}
-          <article class="w-full max-w-full rounded-2xl border border-slate-800/80 bg-[#10151f] p-3.5 space-y-2">
-            <div class="flex items-center gap-2 text-xs text-teal-300">
-              <span class="h-2 w-2 rounded-full bg-teal-400 animate-pulse"></span>
-              <span>Streaming via {harnessLabel(selectedHarness)}...</span>
+          {#if messages.length === 0 && !streamingText && orphanTraces.length === 0}
+            <div class="my-8 rounded-2xl border border-slate-800/80 bg-[#111620]/80 p-5 text-center space-y-2">
+              <div class="text-base font-semibold text-slate-100">Meridian Ready</div>
+              <p class="text-sm text-slate-400">
+                Local-first event-sourced assistant powered by <span class="font-mono text-teal-300">agy</span> / <span class="font-mono text-teal-300">pi</span> with draft-before-send <span class="font-mono text-slate-200">mcp-mux</span> tools and dynamic DAG workers.
+              </p>
+              <p class="text-xs text-slate-500">
+                Tip: Ask a question directly, open <strong>MCP</strong>, or type <code class="font-mono text-slate-300">/mcp kubernetes pods_list</code>.
+              </p>
             </div>
-            {#if streamingThinking}
-              <div class="rounded-lg border border-slate-800 bg-black/30 p-2 text-xs text-slate-400 font-mono whitespace-pre-wrap">
-                {streamingThinking}
-              </div>
-            {/if}
-            {#if streamingText}
-              <div class="prose">
-                {@html renderMarkdown(streamingText)}
-                <span class="streaming-cursor" aria-hidden="true"></span>
+          {/if}
+
+          {#each messages as msg (msg.message_id)}
+            {#if msg.role === 'user'}
+              <div class="flex justify-end">
+                <div
+                  class="max-w-[88%] rounded-2xl rounded-br-md border border-teal-500/25 bg-teal-500/12 px-3.5 py-2.5 text-[15px] leading-relaxed text-slate-100 break-words whitespace-pre-wrap"
+                >
+                  {msg.content_text}
+                </div>
               </div>
             {:else}
-              <div class="text-xs text-slate-400">
-                Waiting for first token<span class="streaming-cursor" aria-hidden="true"></span>
-              </div>
+              <article class="w-full max-w-full space-y-1.5">
+                {#if (tracesByTurn.get(msg.turn_id) ?? []).length > 0}
+                  <div class="space-y-1">
+                    {#each tracesByTurn.get(msg.turn_id) ?? [] as tc (tc.call_id)}
+                      <ToolTraceAccordion trace={tc} />
+                    {/each}
+                  </div>
+                {/if}
+                <div class="prose">
+                  {@html renderMarkdown(msg.content_text)}
+                </div>
+                <div class="flex items-center gap-2 text-[11px] text-slate-500">
+                  {#if msg.model}
+                    <span class="font-mono">{msg.model}</span>
+                  {/if}
+                  {#if msg.harness_kind}
+                    <span>· {harnessLabel(msg.harness_kind)}</span>
+                  {/if}
+                </div>
+              </article>
             {/if}
-          </article>
-        {/if}
-      </div>
+          {/each}
 
-      {#if !autoScroll}
-        <button
-          type="button"
-          class="touch-target sticky bottom-3 left-1/2 -translate-x-1/2 rounded-full border border-teal-400/40 bg-[#0d121a]/95 px-4 text-xs font-medium text-teal-200 shadow-lg"
-          onclick={() => {
-            autoScroll = true;
-            scrollToBottom(true);
-          }}
-        >
-          Jump to bottom ↓
-        </button>
+          {#if orphanTraces.length > 0}
+            <div class="space-y-1">
+              {#each orphanTraces as tc (tc.call_id)}
+                <ToolTraceAccordion trace={tc} />
+              {/each}
+            </div>
+          {/if}
+
+          {#if isTurnRunning}
+            <article class="w-full max-w-full rounded-2xl border border-slate-800/80 bg-[#10151f] p-3.5 space-y-2">
+              <div class="flex items-center gap-2 text-xs text-teal-300">
+                <span class="h-2 w-2 rounded-full bg-teal-400 animate-pulse"></span>
+                <span>Streaming via {harnessLabel(selectedHarness)}...</span>
+              </div>
+              {#if streamingThinking}
+                <div class="rounded-lg border border-slate-800 bg-black/30 p-2 text-xs text-slate-400 font-mono whitespace-pre-wrap">
+                  {streamingThinking}
+                </div>
+              {/if}
+              {#if streamingText}
+                <div class="prose">
+                  {@html renderMarkdown(streamingText)}
+                  <span class="streaming-cursor" aria-hidden="true"></span>
+                </div>
+              {:else}
+                <div class="text-xs text-slate-400">
+                  Waiting for first token<span class="streaming-cursor" aria-hidden="true"></span>
+                </div>
+              {/if}
+            </article>
+          {/if}
+        </div>
+
+        {#if !autoScroll}
+          <button
+            type="button"
+            class="touch-target sticky bottom-3 left-1/2 -translate-x-1/2 rounded-full border border-teal-400/40 bg-[#0d121a]/95 px-4 text-xs font-medium text-teal-200 shadow-lg"
+            onclick={() => {
+              autoScroll = true;
+              scrollToBottom(true);
+            }}
+          >
+            Jump to bottom ↓
+          </button>
+        {/if}
       {/if}
     </main>
 
-    <footer class="composer-bar" data-testid="composer-bar">
-      <form
-        class="mx-auto flex w-full max-w-3xl items-end gap-2"
-        onsubmit={(ev) => {
-          ev.preventDefault();
-          void handleSubmit();
-        }}
-      >
-        <textarea
-          bind:this={textareaEl}
-          bind:value={composerText}
-          oninput={autoResizeTextarea}
-          onkeydown={handleKeydown}
-          rows="1"
-          placeholder="Message Meridian..."
-          aria-label="Message Meridian"
-          data-testid="composer-input"
-          class="composer-input min-w-0 flex-1 resize-none rounded-2xl border border-slate-700/80 bg-[#121721] px-3.5 py-2.5 text-slate-100 placeholder-slate-400 focus:border-teal-400/70 focus:outline-none"
-        ></textarea>
+    <div class="bottom-dock">
+      {#if activeTab === 'chat'}
+        <footer class="composer-bar" data-testid="composer-bar">
+          <form
+            class="mx-auto flex w-full max-w-3xl items-end gap-2"
+            onsubmit={(ev) => {
+              ev.preventDefault();
+              void handleSubmit();
+            }}
+          >
+            <textarea
+              bind:this={textareaEl}
+              bind:value={composerText}
+              oninput={autoResizeTextarea}
+              onkeydown={handleKeydown}
+              rows="1"
+              placeholder={isTurnRunning
+                ? 'Live steer or preempt running turn...'
+                : 'Message Meridian...'}
+              aria-label="Message Meridian"
+              data-testid="composer-input"
+              class="composer-input min-w-0 flex-1 resize-none rounded-2xl border border-slate-700/80 bg-[#121721] px-3.5 py-2.5 text-slate-100 placeholder-slate-400 focus:border-teal-400/70 focus:outline-none"
+            ></textarea>
 
-        {#if isTurnRunning}
-          <button
-            type="button"
-            data-testid="stop-button"
-            class="touch-target shrink-0 rounded-2xl border border-rose-500/60 bg-rose-500/20 px-4 text-sm font-semibold text-rose-200 hover:bg-rose-500/30"
-            onclick={handleStop}
-          >
-            Stop
-          </button>
-        {:else}
-          <button
-            type="submit"
-            data-testid="send-button"
-            disabled={sending || !composerText.trim()}
-            class="touch-target shrink-0 rounded-2xl bg-teal-400 px-4 text-sm font-semibold text-slate-950 transition hover:bg-teal-300 disabled:opacity-40"
-          >
-            Send
-          </button>
-        {/if}
-      </form>
-    </footer>
+            {#if isTurnRunning}
+              {#if composerText.trim()}
+                <button
+                  type="button"
+                  data-testid="steer-button"
+                  disabled={sending}
+                  class="touch-target shrink-0 rounded-2xl border border-teal-400/60 bg-teal-500/20 px-3 text-xs font-semibold text-teal-200 hover:bg-teal-500/30"
+                  onclick={() => void handleLiveSteer(false)}
+                >
+                  Steer
+                </button>
+                <button
+                  type="button"
+                  data-testid="preempt-button"
+                  disabled={sending}
+                  class="touch-target shrink-0 rounded-2xl border border-amber-500/60 bg-amber-500/20 px-3 text-xs font-semibold text-amber-200 hover:bg-amber-500/30"
+                  onclick={() => void handleLiveSteer(true)}
+                >
+                  Preempt
+                </button>
+              {/if}
+              <button
+                type="button"
+                data-testid="stop-button"
+                class="touch-target shrink-0 rounded-2xl border border-rose-500/60 bg-rose-500/20 px-4 text-sm font-semibold text-rose-200 hover:bg-rose-500/30"
+                onclick={handleStop}
+              >
+                Stop
+              </button>
+            {:else}
+              <button
+                type="submit"
+                data-testid="send-button"
+                disabled={sending || !composerText.trim()}
+                class="touch-target shrink-0 rounded-2xl bg-teal-400 px-4 text-sm font-semibold text-slate-950 transition hover:bg-teal-300 disabled:opacity-40"
+              >
+                Send
+              </button>
+            {/if}
+          </form>
+        </footer>
+      {/if}
+
+      <!-- Mobile Bottom Tab Bar (auto-hidden when iOS software keyboard opens: data-kb-open="1") -->
+      <nav class="bottom-tabs" data-testid="bottom-tabs" aria-label="Primary tabs">
+        <button
+          type="button"
+          data-testid="tab-chat"
+          class="touch-target flex items-center justify-center gap-1.5 rounded-xl text-xs font-semibold transition {activeTab === 'chat'
+            ? 'bg-teal-500/15 text-teal-200 ring-1 ring-teal-400/40'
+            : 'text-slate-400 hover:text-slate-200'}"
+          aria-current={activeTab === 'chat' ? 'page' : undefined}
+          onclick={() => switchTab('chat')}
+        >
+          <span>Chat</span>
+        </button>
+
+        <button
+          type="button"
+          data-testid="tab-inbox"
+          class="touch-target flex items-center justify-center gap-1.5 rounded-xl text-xs font-semibold transition {activeTab === 'inbox'
+            ? 'bg-teal-500/15 text-teal-200 ring-1 ring-teal-400/40'
+            : 'text-slate-400 hover:text-slate-200'}"
+          aria-current={activeTab === 'inbox' ? 'page' : undefined}
+          onclick={() => switchTab('inbox')}
+        >
+          <span>Inbox</span>
+          {#if pendingApprovalCount > 0}
+            <span class="rounded-full bg-amber-400 px-1.5 py-0.5 text-[10px] font-bold leading-none text-slate-950">
+              {pendingApprovalCount}
+            </span>
+          {/if}
+        </button>
+
+        <button
+          type="button"
+          data-testid="tab-work"
+          class="touch-target flex items-center justify-center gap-1.5 rounded-xl text-xs font-semibold transition {activeTab === 'work'
+            ? 'bg-teal-500/15 text-teal-200 ring-1 ring-teal-400/40'
+            : 'text-slate-400 hover:text-slate-200'}"
+          aria-current={activeTab === 'work' ? 'page' : undefined}
+          onclick={() => switchTab('work')}
+        >
+          <span>Work</span>
+          {#if activeWorkCount > 0}
+            <span class="rounded-full bg-sky-400 px-1.5 py-0.5 text-[10px] font-bold leading-none text-slate-950">
+              {activeWorkCount}
+            </span>
+          {/if}
+        </button>
+      </nav>
+    </div>
   </div>
 </div>
 
 <McpDrawer
   open={mcpOpen}
   {activeThreadId}
+  readOnlyMode={Boolean(health?.mcp_read_only)}
   onClose={() => (mcpOpen = false)}
   onToolExecuted={() => {
     if (activeThreadId) void selectThread(activeThreadId);
+  }}
+  onDraftStaged={(intentId) => {
+    mcpOpen = false;
+    navigateToRoute(`/inbox/approval/${intentId}`);
   }}
 />

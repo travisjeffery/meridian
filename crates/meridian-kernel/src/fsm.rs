@@ -1,4 +1,7 @@
-use meridian_types::{CallId, ToolState, TurnId, TurnState};
+use meridian_types::{
+    ApprovalState, CallId, NodeId, OutboxIntentId, OutboxState, ToolState, TurnId, TurnState,
+    WorkerState,
+};
 use std::marker::PhantomData;
 use thiserror::Error;
 
@@ -8,10 +11,19 @@ pub enum FsmError {
     IllegalTurnTransition { from: TurnState, to: TurnState },
     #[error("illegal tool call state transition from {from:?} to {to:?}")]
     IllegalToolTransition { from: ToolState, to: ToolState },
+    #[error("illegal approval state transition from {from:?} to {to:?}")]
+    IllegalApprovalTransition {
+        from: ApprovalState,
+        to: ApprovalState,
+    },
+    #[error("illegal outbox state transition from {from:?} to {to:?}")]
+    IllegalOutboxTransition { from: OutboxState, to: OutboxState },
+    #[error("illegal worker state transition from {from:?} to {to:?}")]
+    IllegalWorkerTransition { from: WorkerState, to: WorkerState },
 }
 
 // ============================================================================
-// Compile-time Typestate Turn FSM
+// Compile-time Typestate Turn FSM (docs/DESIGN.md §6.1)
 // ============================================================================
 
 pub mod turn_states {
@@ -166,6 +178,29 @@ impl TurnFsm<turn_states::Steering> {
     }
 }
 
+impl TurnFsm<turn_states::WaitingWorkers> {
+    pub fn workers_done(self) -> TurnFsm<turn_states::Running> {
+        TurnFsm {
+            turn_id: self.turn_id,
+            _state: PhantomData,
+        }
+    }
+
+    pub fn steer_soft(self) -> TurnFsm<turn_states::Steering> {
+        TurnFsm {
+            turn_id: self.turn_id,
+            _state: PhantomData,
+        }
+    }
+
+    pub fn interrupt(self) -> TurnFsm<turn_states::Interrupted> {
+        TurnFsm {
+            turn_id: self.turn_id,
+            _state: PhantomData,
+        }
+    }
+}
+
 impl TurnFsm<turn_states::WaitingApproval> {
     pub fn resume(self) -> TurnFsm<turn_states::Running> {
         TurnFsm {
@@ -175,6 +210,29 @@ impl TurnFsm<turn_states::WaitingApproval> {
     }
 
     pub fn interrupt(self) -> TurnFsm<turn_states::Interrupted> {
+        TurnFsm {
+            turn_id: self.turn_id,
+            _state: PhantomData,
+        }
+    }
+}
+
+impl TurnFsm<turn_states::Verifying> {
+    pub fn pass(self) -> TurnFsm<turn_states::Completed> {
+        TurnFsm {
+            turn_id: self.turn_id,
+            _state: PhantomData,
+        }
+    }
+
+    pub fn revise(self) -> TurnFsm<turn_states::Running> {
+        TurnFsm {
+            turn_id: self.turn_id,
+            _state: PhantomData,
+        }
+    }
+
+    pub fn escalate(self) -> TurnFsm<turn_states::WaitingApproval> {
         TurnFsm {
             turn_id: self.turn_id,
             _state: PhantomData,
@@ -200,12 +258,15 @@ pub fn validate_turn_transition(from: TurnState, to: TurnState) -> Result<(), Fs
                     | BudgetExhausted
                     | Failed
             )
-            | (Steering, Running | Interrupted | BudgetExhausted | Failed)
+            | (Steering, Running | WaitingWorkers | Interrupted | BudgetExhausted | Failed)
             | (
                 WaitingWorkers,
-                Running | Steering | Interrupted | BudgetExhausted | Failed
+                Running | Steering | WaitingApproval | Interrupted | BudgetExhausted | Failed
             )
-            | (WaitingApproval, Running | Interrupted | Failed)
+            | (
+                WaitingApproval,
+                Running | WaitingWorkers | Completed | BudgetExhausted | Interrupted | Failed
+            )
             | (
                 Verifying,
                 Completed | Running | WaitingApproval | BudgetExhausted | Interrupted | Failed
@@ -219,7 +280,7 @@ pub fn validate_turn_transition(from: TurnState, to: TurnState) -> Result<(), Fs
 }
 
 // ============================================================================
-// Compile-time Typestate Tool Call FSM
+// Compile-time Typestate Tool Call FSM (docs/DESIGN.md §6.3)
 // ============================================================================
 
 pub mod tool_states {
@@ -245,7 +306,6 @@ pub mod tool_states {
     pub struct Cancelled;
 }
 
-/// Compile-time typestate handle proving valid Tool Call FSM transitions.
 #[derive(Debug, Clone)]
 pub struct ToolCallFsm<S> {
     pub call_id: CallId,
@@ -275,6 +335,22 @@ impl ToolCallFsm<tool_states::PendingPolicy> {
     }
 
     pub fn dispatch(self) -> ToolCallFsm<tool_states::Dispatched> {
+        ToolCallFsm {
+            call_id: self.call_id,
+            _state: PhantomData,
+        }
+    }
+}
+
+impl ToolCallFsm<tool_states::AwaitingApproval> {
+    pub fn approve_dispatch(self) -> ToolCallFsm<tool_states::Dispatched> {
+        ToolCallFsm {
+            call_id: self.call_id,
+            _state: PhantomData,
+        }
+    }
+
+    pub fn deny(self) -> ToolCallFsm<tool_states::Denied> {
         ToolCallFsm {
             call_id: self.call_id,
             _state: PhantomData,
@@ -371,19 +447,418 @@ pub fn validate_tool_transition(from: ToolState, to: ToolState) -> Result<(), Fs
     let allowed = matches!(
         (from, to),
         (PendingPolicy, Denied | AwaitingApproval | Dispatched)
-            | (AwaitingApproval, Dispatched | Denied)
+            | (AwaitingApproval, Dispatched | Denied | Cancelled)
             | (
                 Dispatched,
                 Streaming | Succeeded | RetryWait | AmbiguousOutcome | Failed | Cancelled
             )
             | (Streaming, Succeeded | Failed | Cancelled)
             | (RetryWait, Dispatched | Cancelled | Failed)
-            | (AmbiguousOutcome, Succeeded | Failed)
+            | (AmbiguousOutcome, Succeeded | Failed | Cancelled)
     );
     if allowed {
         Ok(())
     } else {
         Err(FsmError::IllegalToolTransition { from, to })
+    }
+}
+
+// ============================================================================
+// Compile-time Typestate Approval FSM (docs/DESIGN.md §6.4)
+// ============================================================================
+
+pub mod approval_states {
+    #[derive(Debug, Clone, Copy)]
+    pub struct Drafted;
+    #[derive(Debug, Clone, Copy)]
+    pub struct PendingReview;
+    #[derive(Debug, Clone, Copy)]
+    pub struct Edited;
+    #[derive(Debug, Clone, Copy)]
+    pub struct Approved;
+    #[derive(Debug, Clone, Copy)]
+    pub struct Rejected;
+    #[derive(Debug, Clone, Copy)]
+    pub struct Expired;
+    #[derive(Debug, Clone, Copy)]
+    pub struct Superseded;
+}
+
+#[derive(Debug, Clone)]
+pub struct ApprovalFsm<S> {
+    pub intent_id: OutboxIntentId,
+    _state: PhantomData<S>,
+}
+
+impl ApprovalFsm<approval_states::Drafted> {
+    pub fn new(intent_id: OutboxIntentId) -> Self {
+        Self {
+            intent_id,
+            _state: PhantomData,
+        }
+    }
+
+    pub fn render_preview(self) -> ApprovalFsm<approval_states::PendingReview> {
+        ApprovalFsm {
+            intent_id: self.intent_id,
+            _state: PhantomData,
+        }
+    }
+}
+
+impl ApprovalFsm<approval_states::PendingReview> {
+    pub fn edit(self) -> ApprovalFsm<approval_states::Edited> {
+        ApprovalFsm {
+            intent_id: self.intent_id,
+            _state: PhantomData,
+        }
+    }
+
+    pub fn approve(self) -> ApprovalFsm<approval_states::Approved> {
+        ApprovalFsm {
+            intent_id: self.intent_id,
+            _state: PhantomData,
+        }
+    }
+
+    pub fn reject(self) -> ApprovalFsm<approval_states::Rejected> {
+        ApprovalFsm {
+            intent_id: self.intent_id,
+            _state: PhantomData,
+        }
+    }
+
+    pub fn expire(self) -> ApprovalFsm<approval_states::Expired> {
+        ApprovalFsm {
+            intent_id: self.intent_id,
+            _state: PhantomData,
+        }
+    }
+
+    pub fn supersede(self) -> ApprovalFsm<approval_states::Superseded> {
+        ApprovalFsm {
+            intent_id: self.intent_id,
+            _state: PhantomData,
+        }
+    }
+}
+
+impl ApprovalFsm<approval_states::Edited> {
+    pub fn rehash_and_publish(self) -> ApprovalFsm<approval_states::PendingReview> {
+        ApprovalFsm {
+            intent_id: self.intent_id,
+            _state: PhantomData,
+        }
+    }
+}
+
+/// Runtime algebraic transition guard mirroring docs/DESIGN.md §6.4.
+pub fn validate_approval_transition(from: ApprovalState, to: ApprovalState) -> Result<(), FsmError> {
+    use ApprovalState::*;
+    let allowed = matches!(
+        (from, to),
+        (Drafted, PendingReview)
+            | (PendingReview, Edited | Approved | Rejected | Expired | Superseded)
+            | (Edited, PendingReview)
+    );
+    if allowed {
+        Ok(())
+    } else {
+        Err(FsmError::IllegalApprovalTransition { from, to })
+    }
+}
+
+// ============================================================================
+// Compile-time Typestate Outbox & Saga FSM (docs/DESIGN.md §6.5)
+// ============================================================================
+
+pub mod outbox_states {
+    #[derive(Debug, Clone, Copy)]
+    pub struct Staged;
+    #[derive(Debug, Clone, Copy)]
+    pub struct Approved;
+    #[derive(Debug, Clone, Copy)]
+    pub struct LeaseAcquired;
+    #[derive(Debug, Clone, Copy)]
+    pub struct Executing;
+    #[derive(Debug, Clone, Copy)]
+    pub struct RetryBackoff;
+    #[derive(Debug, Clone, Copy)]
+    pub struct Uncertain;
+    #[derive(Debug, Clone, Copy)]
+    pub struct Reconciling;
+    #[derive(Debug, Clone, Copy)]
+    pub struct Compensating;
+    #[derive(Debug, Clone, Copy)]
+    pub struct Confirmed;
+    #[derive(Debug, Clone, Copy)]
+    pub struct Compensated;
+    #[derive(Debug, Clone, Copy)]
+    pub struct Cancelled;
+    #[derive(Debug, Clone, Copy)]
+    pub struct DeadLettered;
+}
+
+#[derive(Debug, Clone)]
+pub struct OutboxFsm<S> {
+    pub intent_id: OutboxIntentId,
+    _state: PhantomData<S>,
+}
+
+impl OutboxFsm<outbox_states::Staged> {
+    pub fn new(intent_id: OutboxIntentId) -> Self {
+        Self {
+            intent_id,
+            _state: PhantomData,
+        }
+    }
+
+    pub fn approve(self) -> OutboxFsm<outbox_states::Approved> {
+        OutboxFsm {
+            intent_id: self.intent_id,
+            _state: PhantomData,
+        }
+    }
+
+    pub fn cancel(self) -> OutboxFsm<outbox_states::Cancelled> {
+        OutboxFsm {
+            intent_id: self.intent_id,
+            _state: PhantomData,
+        }
+    }
+}
+
+impl OutboxFsm<outbox_states::Approved> {
+    pub fn claim_lease(self) -> OutboxFsm<outbox_states::LeaseAcquired> {
+        OutboxFsm {
+            intent_id: self.intent_id,
+            _state: PhantomData,
+        }
+    }
+}
+
+impl OutboxFsm<outbox_states::LeaseAcquired> {
+    pub fn start_dispatch(self) -> OutboxFsm<outbox_states::Executing> {
+        OutboxFsm {
+            intent_id: self.intent_id,
+            _state: PhantomData,
+        }
+    }
+
+    pub fn mark_uncertain(self) -> OutboxFsm<outbox_states::Uncertain> {
+        OutboxFsm {
+            intent_id: self.intent_id,
+            _state: PhantomData,
+        }
+    }
+}
+
+impl OutboxFsm<outbox_states::Executing> {
+    pub fn confirm(self) -> OutboxFsm<outbox_states::Confirmed> {
+        OutboxFsm {
+            intent_id: self.intent_id,
+            _state: PhantomData,
+        }
+    }
+
+    pub fn retry_backoff(self) -> OutboxFsm<outbox_states::RetryBackoff> {
+        OutboxFsm {
+            intent_id: self.intent_id,
+            _state: PhantomData,
+        }
+    }
+
+    pub fn mark_uncertain(self) -> OutboxFsm<outbox_states::Uncertain> {
+        OutboxFsm {
+            intent_id: self.intent_id,
+            _state: PhantomData,
+        }
+    }
+}
+
+impl OutboxFsm<outbox_states::Uncertain> {
+    pub fn start_reconcile(self) -> OutboxFsm<outbox_states::Reconciling> {
+        OutboxFsm {
+            intent_id: self.intent_id,
+            _state: PhantomData,
+        }
+    }
+}
+
+impl OutboxFsm<outbox_states::Reconciling> {
+    pub fn confirm_found(self) -> OutboxFsm<outbox_states::Confirmed> {
+        OutboxFsm {
+            intent_id: self.intent_id,
+            _state: PhantomData,
+        }
+    }
+
+    pub fn safe_retry(self) -> OutboxFsm<outbox_states::LeaseAcquired> {
+        OutboxFsm {
+            intent_id: self.intent_id,
+            _state: PhantomData,
+        }
+    }
+
+    pub fn compensate(self) -> OutboxFsm<outbox_states::Compensating> {
+        OutboxFsm {
+            intent_id: self.intent_id,
+            _state: PhantomData,
+        }
+    }
+
+    pub fn dead_letter(self) -> OutboxFsm<outbox_states::DeadLettered> {
+        OutboxFsm {
+            intent_id: self.intent_id,
+            _state: PhantomData,
+        }
+    }
+}
+
+/// Runtime algebraic transition guard mirroring docs/DESIGN.md §6.5.
+/// Crucially: NEVER allows `Executing -> Approved` or `LeaseAcquired -> Approved` (no blind retries!).
+pub fn validate_outbox_transition(from: OutboxState, to: OutboxState) -> Result<(), FsmError> {
+    use OutboxState::*;
+    let allowed = matches!(
+        (from, to),
+        (Staged, Approved | Cancelled)
+            | (Approved, LeaseAcquired | Cancelled)
+            | (LeaseAcquired, Executing | Uncertain)
+            | (Executing, Confirmed | RetryBackoff | Uncertain)
+            | (RetryBackoff, LeaseAcquired | DeadLettered | Cancelled)
+            | (Uncertain, Reconciling)
+            | (
+                Reconciling,
+                Confirmed | LeaseAcquired | Compensating | DeadLettered | Uncertain
+            )
+            | (Compensating, Compensated | DeadLettered)
+            | (DeadLettered, Confirmed | Approved | Cancelled)
+    );
+    if allowed {
+        Ok(())
+    } else {
+        Err(FsmError::IllegalOutboxTransition { from, to })
+    }
+}
+
+// ============================================================================
+// Compile-time Typestate Subagent Worker / DAG Node FSM (docs/DESIGN.md §6.2)
+// ============================================================================
+
+pub mod worker_states {
+    #[derive(Debug, Clone, Copy)]
+    pub struct Pending;
+    #[derive(Debug, Clone, Copy)]
+    pub struct Ready;
+    #[derive(Debug, Clone, Copy)]
+    pub struct Provisioning;
+    #[derive(Debug, Clone, Copy)]
+    pub struct Running;
+    #[derive(Debug, Clone, Copy)]
+    pub struct Verifying;
+    #[derive(Debug, Clone, Copy)]
+    pub struct Succeeded;
+    #[derive(Debug, Clone, Copy)]
+    pub struct Reaped;
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkerFsm<S> {
+    pub node_id: NodeId,
+    _state: PhantomData<S>,
+}
+
+impl WorkerFsm<worker_states::Pending> {
+    pub fn new(node_id: NodeId) -> Self {
+        Self {
+            node_id,
+            _state: PhantomData,
+        }
+    }
+
+    pub fn mark_ready(self) -> WorkerFsm<worker_states::Ready> {
+        WorkerFsm {
+            node_id: self.node_id,
+            _state: PhantomData,
+        }
+    }
+}
+
+impl WorkerFsm<worker_states::Ready> {
+    pub fn provision(self) -> WorkerFsm<worker_states::Provisioning> {
+        WorkerFsm {
+            node_id: self.node_id,
+            _state: PhantomData,
+        }
+    }
+}
+
+impl WorkerFsm<worker_states::Provisioning> {
+    pub fn started(self) -> WorkerFsm<worker_states::Running> {
+        WorkerFsm {
+            node_id: self.node_id,
+            _state: PhantomData,
+        }
+    }
+}
+
+impl WorkerFsm<worker_states::Running> {
+    pub fn verify(self) -> WorkerFsm<worker_states::Verifying> {
+        WorkerFsm {
+            node_id: self.node_id,
+            _state: PhantomData,
+        }
+    }
+
+    pub fn succeed(self) -> WorkerFsm<worker_states::Succeeded> {
+        WorkerFsm {
+            node_id: self.node_id,
+            _state: PhantomData,
+        }
+    }
+}
+
+impl WorkerFsm<worker_states::Verifying> {
+    pub fn pass(self) -> WorkerFsm<worker_states::Succeeded> {
+        WorkerFsm {
+            node_id: self.node_id,
+            _state: PhantomData,
+        }
+    }
+
+    pub fn revise(self) -> WorkerFsm<worker_states::Running> {
+        WorkerFsm {
+            node_id: self.node_id,
+            _state: PhantomData,
+        }
+    }
+}
+
+impl WorkerFsm<worker_states::Succeeded> {
+    pub fn reap(self) -> WorkerFsm<worker_states::Reaped> {
+        WorkerFsm {
+            node_id: self.node_id,
+            _state: PhantomData,
+        }
+    }
+}
+
+/// Runtime algebraic transition guard mirroring docs/DESIGN.md §5.2 & §6.2.
+pub fn validate_worker_transition(from: WorkerState, to: WorkerState) -> Result<(), FsmError> {
+    use WorkerState::*;
+    let allowed = matches!(
+        (from, to),
+        (Pending, Ready | Skipped | Cancelled)
+            | (Ready, Provisioning | Skipped | Cancelled)
+            | (Provisioning, Running | Failed | Cancelled | TimedOut)
+            | (Running, Verifying | Succeeded | TimedOut | Cancelled | Failed)
+            | (Verifying, Succeeded | Running | Failed | Cancelled | TimedOut)
+            | (Succeeded | TimedOut | Cancelled | Failed | Skipped, Reaped)
+    );
+    if allowed {
+        Ok(())
+    } else {
+        Err(FsmError::IllegalWorkerTransition { from, to })
     }
 }
 
@@ -417,5 +892,48 @@ mod tests {
         assert!(validate_tool_transition(ToolState::PendingPolicy, ToolState::Denied).is_ok());
         assert!(validate_tool_transition(ToolState::Denied, ToolState::Dispatched).is_err());
         assert!(validate_tool_transition(ToolState::Succeeded, ToolState::Failed).is_err());
+    }
+
+    #[test]
+    fn approval_and_outbox_fsms_enforce_at_most_once_safety() {
+        let intent_id = OutboxIntentId::from_parts(1_700_000_000_000, 3);
+        let a = ApprovalFsm::new(intent_id)
+            .render_preview()
+            .edit()
+            .rehash_and_publish();
+        let _approved = a.approve();
+
+        assert!(validate_approval_transition(ApprovalState::Approved, ApprovalState::Edited).is_err());
+        assert!(validate_approval_transition(ApprovalState::Expired, ApprovalState::Approved).is_err());
+
+        let o = OutboxFsm::new(intent_id)
+            .approve()
+            .claim_lease()
+            .start_dispatch()
+            .mark_uncertain()
+            .start_reconcile();
+        let _confirmed = o.confirm_found();
+
+        // CRITICAL: Never allow blind retry Executing -> Approved or LeaseAcquired -> Approved!
+        assert!(validate_outbox_transition(OutboxState::Executing, OutboxState::Approved).is_err());
+        assert!(validate_outbox_transition(OutboxState::LeaseAcquired, OutboxState::Approved).is_err());
+        assert!(validate_outbox_transition(OutboxState::Confirmed, OutboxState::Executing).is_err());
+    }
+
+    #[test]
+    fn worker_fsm_enforces_reaping_and_verification() {
+        let node_id = NodeId::from_parts(1_700_000_000_000, 4);
+        let _reaped = WorkerFsm::new(node_id)
+            .mark_ready()
+            .provision()
+            .started()
+            .verify()
+            .revise()
+            .verify()
+            .pass()
+            .reap();
+
+        assert!(validate_worker_transition(WorkerState::Reaped, WorkerState::Running).is_err());
+        assert!(validate_worker_transition(WorkerState::Pending, WorkerState::Succeeded).is_err());
     }
 }

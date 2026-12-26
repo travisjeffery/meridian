@@ -1,10 +1,12 @@
 pub mod classify;
+pub mod outbox;
 
 pub use classify::classify_tool_capability;
+pub use outbox::{ApprovedOutboxDispatch, ReconcileProbeRequest, run_read_after_write_probe};
 
 use meridian_types::{
-    CapabilityClass, ConfigError, McpConfig, SecretScrubber, SecurityLayer, is_forbidden_server,
-    normalize_server_name,
+    CapabilityClass, CasHash, ConfigError, McpConfig, ReconcileOutcome, SecretScrubber,
+    SecurityLayer, canonicalize_json_str, is_forbidden_server, normalize_server_name,
 };
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use secrecy::{ExposeSecret, SecretString};
@@ -15,7 +17,11 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use thiserror::Error;
+use tokio::sync::Semaphore;
 use url::Url;
+
+/// Maximum concurrent in-flight MCP requests per upstream server (docs/DESIGN.md §4.5).
+pub const PER_MCP_SERVER_SLOTS: usize = 4;
 
 #[derive(Debug, Error)]
 pub enum McpPolicyError {
@@ -26,12 +32,14 @@ pub enum McpPolicyError {
         rule: String,
         layer: SecurityLayer,
     },
-    #[error("external write blocked in Sprint 1 read-only mode: {server}.{tool} ({cap:?})")]
-    WriteBlockedSprint1 {
+    #[error("external write requires approved Outbox dispatch: {server}.{tool} ({cap:?})")]
+    WriteBlockedDirect {
         server: String,
         tool: String,
         cap: CapabilityClass,
     },
+    #[error("payload BLAKE3 digest mismatch: expected {expected}, computed {actual}")]
+    PayloadHashMismatch { expected: CasHash, actual: CasHash },
     #[error("config error: {0}")]
     Config(#[from] ConfigError),
     #[error("token file error: {0}")]
@@ -70,8 +78,11 @@ pub struct McpServerStatus {
     pub read_only_enforced: bool,
 }
 
-/// Read-only `mcp-mux` Streamable HTTP client enforcing 3-layer `admitter` exclusion
-/// (Layer 1: Config/Boot, Layer 2: Transport URL Guard, Layer 3: Tool-Call Policy Guard).
+/// Streamable HTTP `mcp-mux` client enforcing:
+/// - 3-layer `admitter` exclusion (Layer 1: Config/Boot, Layer 2: Transport URL, Layer 3: Tool-Call)
+/// - Per-MCP-server concurrency cap (`PER_MCP_SERVER_SLOTS = 4`)
+/// - Direct `call_tool` strictly read-only; external `W2` mutations MUST pass through
+///   `call_approved_w2_tool` with a verified BLAKE3 payload hash & idempotency key!
 #[derive(Clone)]
 pub struct McpMuxClient {
     base_url: Url,
@@ -80,6 +91,7 @@ pub struct McpMuxClient {
     token: Option<Arc<SecretString>>,
     http: reqwest::Client,
     sessions: Arc<RwLock<HashMap<String, String>>>,
+    server_semaphores: Arc<RwLock<HashMap<String, Arc<Semaphore>>>>,
     scrubber: Arc<SecretScrubber>,
 }
 
@@ -95,8 +107,6 @@ impl std::fmt::Debug for McpMuxClient {
 }
 
 impl McpMuxClient {
-    /// Constructs an `McpMuxClient` after validating Layer-1 config security invariants
-    /// and loading the `0600` bearer token into `SecretString` (never logged).
     pub fn from_config(cfg: &McpConfig) -> Result<Self, McpPolicyError> {
         // Layer 1: Config / Boot validation (rejects admitter hard!)
         if let Err(e) = cfg.validate() {
@@ -130,6 +140,11 @@ impl McpMuxClient {
             .connect_timeout(Duration::from_secs(5))
             .build()?;
 
+        let mut sems = HashMap::new();
+        for srv in &cfg.allowed_servers {
+            sems.insert(srv.clone(), Arc::new(Semaphore::new(PER_MCP_SERVER_SLOTS)));
+        }
+
         Ok(Self {
             base_url,
             allowed_servers: cfg.allowed_servers.clone(),
@@ -137,12 +152,36 @@ impl McpMuxClient {
             token: token.map(Arc::new),
             http,
             sessions: Arc::new(RwLock::new(HashMap::new())),
+            server_semaphores: Arc::new(RwLock::new(sems)),
             scrubber: Arc::new(scrubber),
         })
     }
 
     pub fn has_token(&self) -> bool {
         self.token.is_some()
+    }
+
+    pub fn per_server_limit(&self) -> usize {
+        PER_MCP_SERVER_SLOTS
+    }
+
+    pub fn available_permits_for(&self, server: &str) -> usize {
+        let norm = normalize_server_name(server);
+        self.semaphore_for(&norm).available_permits()
+    }
+
+    fn semaphore_for(&self, norm_server: &str) -> Arc<Semaphore> {
+        {
+            let guard = self.server_semaphores.read().expect("sem lock poisoned");
+            if let Some(s) = guard.get(norm_server) {
+                return s.clone();
+            }
+        }
+        let mut guard = self.server_semaphores.write().expect("sem lock poisoned");
+        guard
+            .entry(norm_server.to_string())
+            .or_insert_with(|| Arc::new(Semaphore::new(PER_MCP_SERVER_SLOTS)))
+            .clone()
     }
 
     pub fn allowed_servers(&self) -> Vec<McpServerStatus> {
@@ -157,9 +196,8 @@ impl McpMuxClient {
     }
 
     /// Layer 2: Transport URL Guard.
-    /// Single chokepoint that builds `http://127.0.0.1:9444/<server>/mcp`.
-    /// Hard-rejects `admitter` in any casing, percent-encoding, or path-traversal form,
-    /// as well as any server not in the explicit allowlist.
+    /// Single chokepoint building `http://127.0.0.1:9444/<server>/mcp`.
+    /// Hard-rejects `admitter` in any casing, percent-encoding, or path-traversal form.
     pub fn resolve_upstream_url(&self, server: &str) -> Result<Url, McpPolicyError> {
         if is_forbidden_server(server) {
             return Err(McpPolicyError::SecurityPolicyViolation {
@@ -186,7 +224,6 @@ impl McpMuxClient {
         }
 
         let url = self.base_url.join(&format!("{norm}/mcp"))?;
-        // Final belt-and-suspenders check on serialized URL path
         if is_forbidden_server(url.path()) {
             return Err(McpPolicyError::SecurityPolicyViolation {
                 server: server.to_string(),
@@ -198,14 +235,18 @@ impl McpMuxClient {
         Ok(url)
     }
 
-    /// Lists tools exposed by an allowed server and annotates each with its deterministic `CapabilityClass`.
     pub async fn list_tools(&self, server: &str) -> Result<Vec<McpToolInfo>, McpPolicyError> {
         let url = self.resolve_upstream_url(server)?;
         let norm = normalize_server_name(server);
+        let _permit = self
+            .semaphore_for(&norm)
+            .acquire_owned()
+            .await
+            .map_err(|_| McpPolicyError::Protocol("mcp server semaphore closed".into()))?;
         self.ensure_initialized(&norm, &url).await?;
 
         let resp = self
-            .send_jsonrpc(&norm, &url, "tools/list", json!({}))
+            .send_jsonrpc(&norm, &url, "tools/list", json!({}), None)
             .await?;
         let tools_arr = resp
             .get("result")
@@ -239,16 +280,15 @@ impl McpMuxClient {
         Ok(out)
     }
 
-    /// Layer 3 + Layer 2 guarded tool execution.
-    /// Rejects `admitter` at both tool-call and transport layers, and blocks all non-read-only (`W2`)
-    /// tools cleanly in Sprint 1 read-only mode.
+    /// Direct tool invocation — STRICTLY read-only (`R0..R2`).
+    /// Any `W2_WriteExternal` call is rejected cleanly; external writes MUST go through
+    /// the Approval + Outbox FSM and `call_approved_w2_tool`.
     pub async fn call_tool(
         &self,
         server: &str,
         tool: &str,
         arguments: Value,
     ) -> Result<McpToolResult, McpPolicyError> {
-        // Layer 3: Tool-call layer admitter check
         if is_forbidden_server(server) || is_forbidden_server(tool) {
             return Err(McpPolicyError::SecurityPolicyViolation {
                 server: server.to_string(),
@@ -258,11 +298,9 @@ impl McpMuxClient {
             });
         }
 
-        // Layer 2: Transport URL guard
         let url = self.resolve_upstream_url(server)?;
         let norm = normalize_server_name(server);
 
-        // Fail-closed capability check
         let cap = classify_tool_capability(&norm, tool);
         if cap == CapabilityClass::XForbidden {
             return Err(McpPolicyError::SecurityPolicyViolation {
@@ -272,24 +310,111 @@ impl McpMuxClient {
                 layer: SecurityLayer::ToolCall,
             });
         }
-        if self.read_only_mode && !cap.is_read_only() {
-            return Err(McpPolicyError::WriteBlockedSprint1 {
+        if !cap.is_read_only() {
+            return Err(McpPolicyError::WriteBlockedDirect {
                 server: norm,
                 tool: tool.to_string(),
                 cap,
             });
         }
 
-        self.ensure_initialized(&norm, &url).await?;
+        self.execute_jsonrpc_tool(&norm, &url, tool, cap, arguments, None)
+            .await
+    }
+
+    /// Executes an approved `W2_WriteExternal` outbox dispatch after verifying:
+    /// 1. Not in `read_only_mode` lockdown
+    /// 2. 3-layer `admitter` hard exclusion
+    /// 3. Exact canonical JSON BLAKE3 payload hash match
+    /// 4. Per-server concurrency semaphore (`PER_MCP_SERVER_SLOTS = 4`)
+    pub async fn call_approved_w2_tool(
+        &self,
+        dispatch: &ApprovedOutboxDispatch,
+    ) -> Result<McpToolResult, McpPolicyError> {
+        if is_forbidden_server(&dispatch.server) || is_forbidden_server(&dispatch.tool) {
+            return Err(McpPolicyError::SecurityPolicyViolation {
+                server: dispatch.server.clone(),
+                tool: dispatch.tool.clone(),
+                rule: "admitter_hard_excluded_layer3_outbox".to_string(),
+                layer: SecurityLayer::ToolCall,
+            });
+        }
+
+        let url = self.resolve_upstream_url(&dispatch.server)?;
+        let norm = normalize_server_name(&dispatch.server);
+        let cap = classify_tool_capability(&norm, &dispatch.tool);
+        if cap == CapabilityClass::XForbidden {
+            return Err(McpPolicyError::SecurityPolicyViolation {
+                server: dispatch.server.clone(),
+                tool: dispatch.tool.clone(),
+                rule: "x_forbidden_outbox_layer3".to_string(),
+                layer: SecurityLayer::ToolCall,
+            });
+        }
+        if self.read_only_mode && !cap.is_read_only() {
+            return Err(McpPolicyError::WriteBlockedDirect {
+                server: norm,
+                tool: dispatch.tool.clone(),
+                cap,
+            });
+        }
+
+        // Verify cryptographic BLAKE3 digest of canonical JSON payload before hitting the wire!
+        let (canon_json, actual_hash) = canonicalize_json_str(&dispatch.payload_json)
+            .map_err(|e| McpPolicyError::Protocol(format!("invalid canonical payload JSON: {e}")))?;
+        if actual_hash != dispatch.expected_payload_blake3 {
+            return Err(McpPolicyError::PayloadHashMismatch {
+                expected: dispatch.expected_payload_blake3,
+                actual: actual_hash,
+            });
+        }
+        let arguments: Value = serde_json::from_str(&canon_json)
+            .map_err(|e| McpPolicyError::Protocol(format!("failed to parse arguments: {e}")))?;
+
+        self.execute_jsonrpc_tool(
+            &norm,
+            &url,
+            &dispatch.tool,
+            cap,
+            arguments,
+            Some(&dispatch.idempotency_key_hex),
+        )
+        .await
+    }
+
+    /// Runs a read-after-write reconciliation probe for an uncertain outbox intent.
+    pub async fn reconcile_outbox_intent(
+        &self,
+        probe: &ReconcileProbeRequest,
+    ) -> Result<ReconcileOutcome, McpPolicyError> {
+        run_read_after_write_probe(self, probe).await
+    }
+
+    async fn execute_jsonrpc_tool(
+        &self,
+        norm: &str,
+        url: &Url,
+        tool: &str,
+        cap: CapabilityClass,
+        arguments: Value,
+        idempotency_key: Option<&str>,
+    ) -> Result<McpToolResult, McpPolicyError> {
+        let _permit = self
+            .semaphore_for(norm)
+            .acquire_owned()
+            .await
+            .map_err(|_| McpPolicyError::Protocol("mcp server semaphore closed".into()))?;
+        self.ensure_initialized(norm, url).await?;
         let resp = self
             .send_jsonrpc(
-                &norm,
-                &url,
+                norm,
+                url,
                 "tools/call",
                 json!({
                     "name": tool,
                     "arguments": arguments,
                 }),
+                idempotency_key,
             )
             .await?;
 
@@ -298,7 +423,7 @@ impl McpMuxClient {
             let scrubbed_err = serde_json::from_str::<Value>(&msg)
                 .unwrap_or_else(|_| Value::String(msg.clone()));
             return Ok(McpToolResult {
-                server: norm,
+                server: norm.to_string(),
                 tool: tool.to_string(),
                 capability: cap,
                 content_text: msg,
@@ -319,7 +444,7 @@ impl McpMuxClient {
             .unwrap_or_else(|_| Value::String(scrubbed_text.clone()));
 
         Ok(McpToolResult {
-            server: norm,
+            server: norm.to_string(),
             tool: tool.to_string(),
             capability: cap,
             content_text: scrubbed_text,
@@ -348,6 +473,7 @@ impl McpMuxClient {
                         "version": env!("CARGO_PKG_VERSION")
                     }
                 }),
+                None,
             )
             .await?;
         Ok(())
@@ -359,6 +485,7 @@ impl McpMuxClient {
         url: &Url,
         method: &str,
         params: Value,
+        idempotency_key: Option<&str>,
     ) -> Result<Value, McpPolicyError> {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -372,6 +499,12 @@ impl McpMuxClient {
             let hv = HeaderValue::from_str(&auth_val)
                 .map_err(|e| McpPolicyError::Token(format!("invalid bearer token header: {e}")))?;
             headers.insert(AUTHORIZATION, hv);
+        }
+
+        if let Some(idem) = idempotency_key {
+            if let Ok(hv) = HeaderValue::from_str(idem) {
+                headers.insert("Idempotency-Key", hv);
+            }
         }
 
         if let Some(sid) = self
@@ -428,7 +561,10 @@ impl McpMuxClient {
             )));
         }
 
-        if content_type.contains("text/event-stream") || text.starts_with("event:") || text.starts_with("data:") {
+        if content_type.contains("text/event-stream")
+            || text.starts_with("event:")
+            || text.starts_with("data:")
+        {
             parse_sse_jsonrpc(&text)
         } else {
             serde_json::from_str(&text)
@@ -506,33 +642,64 @@ fn load_token_optional(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{Router, extract::Path as AxumPath, routing::post};
+    use axum::{Router, extract::Path as AxumPath, http::HeaderMap as AxumHeaders, routing::post};
     use meridian_kernel::{CapabilityGuard, PolicyDecision};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::tempdir;
 
     #[tokio::test]
-    async fn admitter_three_layer_exclusion() {
+    async fn admitter_three_layer_exclusion_and_approved_outbox_dispatch() {
         let admitter_hits = Arc::new(AtomicUsize::new(0));
+        let slack_posts = Arc::new(AtomicUsize::new(0));
         let hits_clone = admitter_hits.clone();
+        let posts_clone = slack_posts.clone();
 
         let app = Router::new().route(
             "/{server}/mcp",
-            post(move |AxumPath(server): AxumPath<String>| {
-                let hits = hits_clone.clone();
-                async move {
-                    if server.to_ascii_lowercase().contains("admitter") {
-                        hits.fetch_add(1, Ordering::SeqCst);
-                    }
-                    axum::Json(json!({
-                        "jsonrpc": "2.0",
-                        "id": 1,
-                        "result": {
-                            "content": [{ "type": "text", "text": "ok" }]
+            post(
+                move |AxumPath(server): AxumPath<String>,
+                      headers: AxumHeaders,
+                      axum::Json(req): axum::Json<Value>| {
+                    let hits = hits_clone.clone();
+                    let posts = posts_clone.clone();
+                    async move {
+                        if server.to_ascii_lowercase().contains("admitter") {
+                            hits.fetch_add(1, Ordering::SeqCst);
                         }
-                    }))
-                }
-            }),
+                        let method = req["method"].as_str().unwrap_or("");
+                        if method == "tools/call" {
+                            let tool = req["params"]["name"].as_str().unwrap_or("");
+                            if server == "slack" && tool == "conversations_add_message" {
+                                assert!(headers.contains_key("idempotency-key"));
+                                posts.fetch_add(1, Ordering::SeqCst);
+                                return axum::Json(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 1,
+                                    "result": {
+                                        "content": [{ "type": "text", "text": "ts:1700000.1234" }]
+                                    }
+                                }));
+                            }
+                            if server == "slack" && tool == "conversations_history" {
+                                return axum::Json(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 1,
+                                    "result": {
+                                        "content": [{ "type": "text", "text": "hello from approved outbox" }]
+                                    }
+                                }));
+                            }
+                        }
+                        axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": {
+                                "content": [{ "type": "text", "text": "ok" }]
+                            }
+                        }))
+                    }
+                },
+            ),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -563,14 +730,19 @@ mod tests {
             }
         ));
 
-        // Build valid client
         let mut cfg = McpConfig::default();
         cfg.base_url = format!("http://{addr}");
         cfg.token_path = token_path;
         let client = McpMuxClient::from_config(&cfg).unwrap();
 
         // LAYER 2: Transport URL builder rejects all admitter variations
-        for bad in ["admitter", "ADMITTER", " admitter ", "../admitter", "%61dmitter"] {
+        for bad in [
+            "admitter",
+            "ADMITTER",
+            " admitter ",
+            "../admitter",
+            "%61dmitter",
+        ] {
             let l2 = client
                 .resolve_upstream_url(bad)
                 .expect_err("layer 2 must reject admitter");
@@ -583,7 +755,7 @@ mod tests {
             ));
         }
 
-        // LAYER 3: Tool-call layer (both McpMuxClient::call_tool and Kernel CapabilityGuard)
+        // LAYER 3: Tool-call layer rejects admitter (both direct & approved outbox!)
         let l3_client = client
             .call_tool("admitter", "request_access", json!({}))
             .await
@@ -596,7 +768,7 @@ mod tests {
             }
         ));
 
-        let guard = CapabilityGuard::new(cfg.allowed_servers.clone(), true);
+        let guard = CapabilityGuard::new(cfg.allowed_servers.clone(), false);
         let l3_kernel =
             guard.check_tool_call("admitter", "my_access", CapabilityClass::R2ReadExternal);
         assert!(matches!(
@@ -607,14 +779,71 @@ mod tests {
             } if v.layer == SecurityLayer::ToolCall
         ));
 
-        // Verify W2 write on an allowed server is blocked cleanly in Sprint 1
+        // Direct call_tool ALWAYS blocks W2 external write!
         let w2_err = client
             .call_tool("slack", "conversations_add_message", json!({}))
             .await
-            .expect_err("Sprint 1 must block W2 external write");
-        assert!(matches!(w2_err, McpPolicyError::WriteBlockedSprint1 { .. }));
+            .expect_err("direct call_tool must block W2 external write");
+        assert!(matches!(w2_err, McpPolicyError::WriteBlockedDirect { .. }));
 
-        // Verify R2 read on allowed server succeeds
+        // Approved outbox dispatch with tampered hash MUST be rejected!
+        let payload_json = r##"{"channel":"#team-infra","text":"hello from approved outbox"}"##;
+        let (canon, hash) = canonicalize_json_str(payload_json).unwrap();
+        let bad_dispatch = ApprovedOutboxDispatch {
+            idempotency_key_hex: "deadbeef".repeat(8),
+            server: "slack".into(),
+            tool: "conversations_add_message".into(),
+            payload_json: canon.clone(),
+            expected_payload_blake3: CasHash::from_bytes(b"different"),
+            lease_owner: "worker-1".into(),
+        };
+        assert!(matches!(
+            client.call_approved_w2_tool(&bad_dispatch).await,
+            Err(McpPolicyError::PayloadHashMismatch { .. })
+        ));
+
+        // Approved outbox dispatch with exact BLAKE3 hash succeeds!
+        let ok_dispatch = ApprovedOutboxDispatch {
+            idempotency_key_hex: "deadbeef".repeat(8),
+            server: "slack".into(),
+            tool: "conversations_add_message".into(),
+            payload_json: canon.clone(),
+            expected_payload_blake3: hash,
+            lease_owner: "worker-1".into(),
+        };
+        let res = client.call_approved_w2_tool(&ok_dispatch).await.unwrap();
+        assert_eq!(res.content_text, "ts:1700000.1234");
+        assert_eq!(slack_posts.load(Ordering::SeqCst), 1);
+
+        // Read-after-write probe finds Slack message -> Found!
+        let probe = client
+            .reconcile_outbox_intent(&ReconcileProbeRequest {
+                idempotency_key_hex: "deadbeef".repeat(8),
+                server: "slack".into(),
+                tool: "conversations_add_message".into(),
+                payload_json: canon,
+                created_at_ms: 1_000,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(probe, ReconcileOutcome::Found { .. }));
+
+        // Deployer has no reliable read probe -> Ambiguous (never blind retry!)
+        let dep_probe = client
+            .reconcile_outbox_intent(&ReconcileProbeRequest {
+                idempotency_key_hex: "cafebabe".repeat(8),
+                server: "deployer".into(),
+                tool: "applyProvision".into(),
+                payload_json: "{}".into(),
+                created_at_ms: 1_000,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(dep_probe, ReconcileOutcome::Ambiguous { .. }));
+
+        // Verify R2 read on allowed server succeeds and per-server limit is 4
+        assert_eq!(client.per_server_limit(), 4);
+        assert_eq!(client.available_permits_for("kubernetes"), 4);
         let ok = client
             .call_tool("kubernetes", "pods_list", json!({}))
             .await
@@ -646,7 +875,8 @@ mod tests {
 
     #[test]
     fn parses_sse_streamable_http_payload() {
-        let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[]}}\n\n";
+        let sse =
+            "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[]}}\n\n";
         let val = parse_sse_jsonrpc(sse).unwrap();
         assert_eq!(val["result"]["tools"], json!([]));
     }

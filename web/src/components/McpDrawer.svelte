@@ -5,11 +5,20 @@
   interface Props {
     open: boolean;
     activeThreadId: string | null;
+    readOnlyMode?: boolean;
     onClose: () => void;
     onToolExecuted: () => void;
+    onDraftStaged?: (intentId: string) => void;
   }
 
-  let { open, activeThreadId, onClose, onToolExecuted }: Props = $props();
+  let {
+    open,
+    activeThreadId,
+    readOnlyMode = false,
+    onClose,
+    onToolExecuted,
+    onDraftStaged,
+  }: Props = $props();
 
   let servers = $state<McpServerStatus[]>([]);
   let selectedServer = $state<string | null>(null);
@@ -59,7 +68,10 @@
     statusMsg = `Running ${tool.server}.${tool.name}...`;
     try {
       const res = await callMcpTool(activeThreadId, tool.server, tool.name, {});
-      if (res.ok) {
+      if (res.staged_for_approval && res.intent_id) {
+        statusMsg = `Staged draft for ${tool.server}.${tool.name} (rev ${res.revision ?? 1}) in Inbox for explicit approval.`;
+        onDraftStaged?.(res.intent_id);
+      } else if (res.ok) {
         statusMsg = `Completed ${tool.server}.${tool.name} — recorded in thread trace.`;
       } else {
         statusMsg = res.error ?? 'Tool blocked by policy.';
@@ -84,9 +96,11 @@
     >
       <div class="flex items-center justify-between gap-2 border-b border-slate-700/60 px-4 py-3">
         <div class="min-w-0">
-          <h2 class="truncate text-sm font-semibold text-slate-100">Read-Only MCP Mesh</h2>
+          <h2 class="truncate text-sm font-semibold text-slate-100">
+            {readOnlyMode ? 'Read-Only MCP Mesh' : 'MCP Mesh (Draft-Before-Send)'}
+          </h2>
           <p class="text-xs text-slate-400">
-            Sprint 1 read-only · 14 permitted servers · <span class="text-rose-300">admitter excluded (3 layers)</span>
+            14 permitted servers · W2 writes stage Inbox drafts · <span class="text-rose-300">admitter excluded (3 layers)</span>
           </p>
         </div>
         <button
@@ -140,7 +154,11 @@
                         ? 'bg-teal-500/15 text-teal-300'
                         : 'bg-amber-500/15 text-amber-300'}"
                     >
-                      {t.capability.startsWith('r') ? 'R2 Read' : 'W2 Blocked (Sprint 2)'}
+                      {t.capability.startsWith('r')
+                        ? 'R2 Read'
+                        : readOnlyMode
+                          ? 'W2 Blocked'
+                          : 'W2 Draft (Inbox)'}
                     </span>
                   </div>
                   {#if t.description}

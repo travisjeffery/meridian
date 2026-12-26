@@ -1,17 +1,40 @@
 import type {
+  ApprovalsListResponse,
   HarnessKind,
   HealthResponse,
   McpServerStatus,
   McpToolInfo,
+  OutboxIntentRecord,
+  StepUpAssertionPayload,
+  StepUpRequiredError,
   StreamFrame,
   ThreadDetailResponse,
   ThreadSummary,
+  WebAuthnCredentialRecord,
+  WorkResponse,
 } from './types';
 
 let csrfToken = '';
 
 export function setCsrfToken(token: string) {
   csrfToken = token;
+}
+
+export class ApiError extends Error {
+  status: number;
+  data: Record<string, unknown> | null;
+
+  constructor(message: string, status: number, data: Record<string, unknown> | null = null) {
+    super(message);
+    this.status = status;
+    this.data = data;
+  }
+}
+
+export function isStepUpRequiredError(err: unknown): err is ApiError & {
+  data: StepUpRequiredError;
+} {
+  return err instanceof ApiError && err.status === 428 && Boolean(err.data?.intent_id);
 }
 
 async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -29,13 +52,16 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
   });
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
+    let data: Record<string, unknown> | null = null;
     try {
-      const body = await res.json();
-      if (body?.error) msg = String(body.error);
+      const body = (await res.json()) as Record<string, unknown>;
+      data = body;
+      if (typeof body?.message === 'string') msg = body.message;
+      else if (typeof body?.error === 'string') msg = body.error;
     } catch {
       // ignore json parse failure
     }
-    throw new Error(msg);
+    throw new ApiError(msg, res.status, data);
   }
   return (await res.json()) as T;
 }
@@ -96,6 +122,259 @@ export async function stopTurn(threadId: string): Promise<void> {
   });
 }
 
+export async function steerTurn(
+  threadId: string,
+  directive: string,
+  preemptive = false,
+): Promise<void> {
+  await apiFetch<{ ok: boolean }>(`/api/v1/threads/${encodeURIComponent(threadId)}/steer`, {
+    method: 'POST',
+    body: JSON.stringify({ directive, preemptive }),
+  });
+}
+
+// =============================================================================
+// Inbox: Approvals, Outbox & Standing Leases
+// =============================================================================
+
+export async function listApprovals(state?: string): Promise<ApprovalsListResponse> {
+  const qs = state ? `?state=${encodeURIComponent(state)}` : '';
+  return apiFetch<ApprovalsListResponse>(`/api/v1/approvals${qs}`);
+}
+
+export async function editApprovalDraft(
+  intentId: string,
+  argsJson: string,
+  note?: string,
+): Promise<OutboxIntentRecord> {
+  const data = await apiFetch<{ approval: OutboxIntentRecord }>(
+    `/api/v1/approvals/${encodeURIComponent(intentId)}/edit`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ args_json: argsJson, note }),
+    },
+  );
+  return data.approval;
+}
+
+export async function approveIntent(
+  intentId: string,
+  expectedPayloadBlake3: string,
+  revision: number,
+  opts?: {
+    stepupToken?: string;
+    stepupAssertion?: StepUpAssertionPayload;
+    note?: string;
+  },
+): Promise<OutboxIntentRecord> {
+  const data = await apiFetch<{ approval: OutboxIntentRecord }>(
+    `/api/v1/approvals/${encodeURIComponent(intentId)}/approve`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        expected_payload_blake3: expectedPayloadBlake3,
+        revision,
+        stepup_token: opts?.stepupToken,
+        stepup_assertion: opts?.stepupAssertion,
+        note: opts?.note,
+      }),
+    },
+  );
+  return data.approval;
+}
+
+export async function rejectIntent(
+  intentId: string,
+  reason?: string,
+): Promise<OutboxIntentRecord> {
+  const data = await apiFetch<{ approval: OutboxIntentRecord }>(
+    `/api/v1/approvals/${encodeURIComponent(intentId)}/reject`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    },
+  );
+  return data.approval;
+}
+
+export async function resolveDeadLetter(
+  intentId: string,
+  payload:
+    | { action: 'confirm_already_sent'; remote_ref: string }
+    | { action: 'retry_once' }
+    | { action: 'discard'; reason: string },
+): Promise<OutboxIntentRecord> {
+  const data = await apiFetch<{ approval: OutboxIntentRecord }>(
+    `/api/v1/approvals/${encodeURIComponent(intentId)}/resolve-dead-letter`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+  );
+  return data.approval;
+}
+
+export async function panicFreezeLeases(): Promise<void> {
+  await apiFetch<{ frozen: boolean }>('/api/v1/leases/panic-freeze', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+// =============================================================================
+// WebAuthn Passkeys
+// =============================================================================
+
+export async function listWebAuthnCredentials(): Promise<{
+  credentials: WebAuthnCredentialRecord[];
+  rp_id: string;
+}> {
+  return apiFetch('/api/v1/auth/webauthn/credentials');
+}
+
+export async function startWebAuthnRegister(): Promise<{
+  challenge_id: string;
+  challenge: string;
+  rp: { name: string; id: string };
+  user: { id: string; name: string; displayName: string };
+  pubKeyCredParams: Array<{ type: 'public-key'; alg: number }>;
+  authenticatorSelection: AuthenticatorSelectionCriteria;
+  timeout: number;
+  attestation: AttestationConveyancePreference;
+}> {
+  return apiFetch('/api/v1/auth/webauthn/register/start', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export async function finishWebAuthnRegister(payload: {
+  challenge_id: string;
+  credential_id: string;
+  device_label: string;
+  client_data_json_b64: string;
+  attestation_object_b64?: string;
+  public_key_spki_b64?: string;
+  public_key_sec1_b64?: string;
+}): Promise<WebAuthnCredentialRecord> {
+  const data = await apiFetch<{ credential: WebAuthnCredentialRecord }>(
+    '/api/v1/auth/webauthn/register/finish',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+  );
+  return data.credential;
+}
+
+export async function startWebAuthnStepUp(
+  intentId: string,
+  expectedPayloadBlake3: string,
+  revision: number,
+): Promise<{
+  challenge_id: string;
+  challenge: string;
+  rpId: string;
+  allowCredentials: Array<{ type: 'public-key'; id: string }>;
+  userVerification: UserVerificationRequirement;
+  timeout: number;
+  intent_id: string;
+  payload_blake3: string;
+  revision: number;
+}> {
+  return apiFetch('/api/v1/auth/webauthn/stepup/start', {
+    method: 'POST',
+    body: JSON.stringify({
+      intent_id: intentId,
+      expected_payload_blake3: expectedPayloadBlake3,
+      revision,
+    }),
+  });
+}
+
+// =============================================================================
+// Work: Dynamic Task DAG & Workers
+// =============================================================================
+
+export async function getWork(): Promise<WorkResponse> {
+  return apiFetch<WorkResponse>('/api/v1/work');
+}
+
+export async function cancelWorkNode(
+  nodeId: string,
+  threadId: string,
+  turnId: string,
+  reason = 'user_cancelled_node',
+): Promise<void> {
+  await apiFetch<{ cancelled: boolean }>(
+    `/api/v1/work/nodes/${encodeURIComponent(nodeId)}/cancel`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ thread_id: threadId, turn_id: turnId, reason }),
+    },
+  );
+}
+
+export async function steerWorkNode(
+  nodeId: string,
+  threadId: string,
+  turnId: string,
+  directive: string,
+): Promise<void> {
+  await apiFetch<{ steered: boolean }>(
+    `/api/v1/work/nodes/${encodeURIComponent(nodeId)}/steer`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ thread_id: threadId, turn_id: turnId, directive }),
+    },
+  );
+}
+
+export async function promoteWorkNode(
+  nodeId: string,
+  threadId: string,
+  turnId: string,
+): Promise<void> {
+  await apiFetch<{ promoted: boolean }>(
+    `/api/v1/work/nodes/${encodeURIComponent(nodeId)}/promote`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ thread_id: threadId, turn_id: turnId }),
+    },
+  );
+}
+
+// =============================================================================
+// Notifications & Presence
+// =============================================================================
+
+export async function subscribeWebPush(payload: {
+  device_label: string;
+  endpoint: string;
+  p256dh_b64: string;
+  auth_b64: string;
+}): Promise<void> {
+  await apiFetch('/api/v1/notifications/subscriptions', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function reportDesktopPresence(visible: boolean, recentInput: boolean): Promise<void> {
+  try {
+    await apiFetch('/api/v1/notifications/presence', {
+      method: 'POST',
+      body: JSON.stringify({ visible, recent_input: recentInput }),
+    });
+  } catch {
+    // non-fatal heartbeat
+  }
+}
+
+// =============================================================================
+// MCP Tools
+// =============================================================================
+
 export async function listMcpServers(): Promise<McpServerStatus[]> {
   const data = await apiFetch<{ servers: McpServerStatus[] }>('/api/v1/mcp/servers');
   return data.servers;
@@ -116,6 +395,11 @@ export async function callMcpTool(
 ): Promise<{
   ok: boolean;
   call_id?: string;
+  staged_for_approval?: boolean;
+  intent_id?: string;
+  payload_blake3?: string;
+  revision?: number;
+  high_risk?: boolean;
   output?: string;
   error?: string;
   error_kind?: string;
@@ -130,6 +414,10 @@ export async function callMcpTool(
     }),
   });
 }
+
+// =============================================================================
+// Cursor-Resumable SSE Event Stream
+// =============================================================================
 
 export interface StreamHandle {
   close: () => void;
@@ -211,7 +499,6 @@ export function subscribeEventStream(
           }
           lastSeenSeq = frameSeq;
         } else {
-          // Ephemeral frames (deltas/thinking/pings) have no global_seq; never reset cursor tracking.
           const idSeq = parsePositiveSeq(ev.lastEventId);
           if (idSeq !== null && idSeq > lastSeenSeq) {
             lastSeenSeq = idSeq;

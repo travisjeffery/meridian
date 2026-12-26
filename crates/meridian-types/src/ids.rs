@@ -49,6 +49,8 @@ define_ulid_id!(CallId);
 define_ulid_id!(MessageId);
 define_ulid_id!(OutboxIntentId);
 define_ulid_id!(TraceId);
+define_ulid_id!(LeaseId);
+define_ulid_id!(NotificationId);
 
 /// Content-addressed BLAKE3-256 digest.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -31,6 +31,10 @@ enum Commands {
     },
     /// List active chat threads
     Threads,
+    /// List pending and recent Inbox approval drafts
+    Inbox,
+    /// Inspect live Task DAG nodes, workers, and concurrency limits
+    Work,
     /// Send a chat message and stream the response from meridiand
     Chat {
         /// Existing thread ID (creates a new thread if omitted)
@@ -108,6 +112,30 @@ async fn main() -> ExitCode {
                     ExitCode::FAILURE
                 }
             },
+            Err(e) => {
+                eprintln!("meridiand unreachable at {base}: {e}");
+                ExitCode::FAILURE
+            }
+        },
+
+        Commands::Inbox => match http.get(format!("{base}/api/v1/approvals")).send().await {
+            Ok(resp) => {
+                let v: Value = resp.json().await.unwrap_or(Value::Null);
+                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("meridiand unreachable at {base}: {e}");
+                ExitCode::FAILURE
+            }
+        },
+
+        Commands::Work => match http.get(format!("{base}/api/v1/work")).send().await {
+            Ok(resp) => {
+                let v: Value = resp.json().await.unwrap_or(Value::Null);
+                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                ExitCode::SUCCESS
+            }
             Err(e) => {
                 eprintln!("meridiand unreachable at {base}: {e}");
                 ExitCode::FAILURE

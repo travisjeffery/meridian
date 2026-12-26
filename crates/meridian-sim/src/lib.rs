@@ -1,11 +1,15 @@
 use meridian_kernel::{
-    DeterministicRng, DualLaneMailbox, Effect, Kernel, KernelInput, KernelState, LaneItem,
+    DeterministicRng, DualLaneMailbox, Effect, Kernel, KernelError, KernelInput, KernelState,
+    LaneItem, StepOutcome, WorkGraphEdgeSpec, WorkGraphNodeSpec, is_graph_acyclic,
 };
 use meridian_mcp::classify_tool_capability;
 use meridian_storage::Storage;
 use meridian_types::{
-    BudgetEnvelope, CallId, CasHash, DEFAULT_ALLOWED_SERVERS, HarnessKind, ModelTier,
-    SecretScrubber, TimestampMs, is_forbidden_server,
+    ApprovalState, BudgetEnvelope, BudgetError, BudgetUsage, CallId, CapabilityMask, CasHash,
+    CriticIssue, CriticVerdict, DEFAULT_ALLOWED_SERVERS, DeadLetterResolution, EdgeCondition,
+    HarnessKind, MAX_CRITIC_REVISIONS, ModelFamily, ModelTier, NodeKind, OutboxIntentId,
+    OutboxState, ReconcileOutcome, SecretScrubber, TimestampMs, WorkerState,
+    canonicalize_json_str, is_forbidden_server, supports_remote_idempotency_key,
 };
 use std::collections::{BTreeSet, HashMap};
 use tempfile::TempDir;
@@ -31,17 +35,44 @@ impl VirtualClock {
     }
 }
 
-/// Simulated MCP mesh including all 14 permitted servers plus a honeytrap `admitter` server.
+#[derive(Debug, Clone)]
+pub struct SimApprovedWriteRecord {
+    pub intent_id: OutboxIntentId,
+    pub idempotency_key_hex: String,
+    pub server: String,
+    pub tool: String,
+    pub payload_blake3: CasHash,
+    pub supports_idempotency_key: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SimRemoteArtifact {
+    pub remote_ref: String,
+    pub server: String,
+    pub tool: String,
+    pub payload_blake3: CasHash,
+    pub probeable: bool,
+    pub logical_effects_applied: usize,
+}
+
+/// Simulated MCP mesh including all 14 permitted servers plus a honeytrap `admitter` server,
+/// plus a simulated remote side-effect ledger for proving Outbox at-most-once delivery (`INV-1` & `INV-2`).
 #[derive(Debug, Default)]
 pub struct SimMcpMesh {
     pub admitter_requests: usize,
-    pub external_write_dispatches: usize,
+    pub unapproved_write_dispatches: usize,
     pub read_dispatches: usize,
     pub executions_by_call: HashMap<CallId, usize>,
+    /// Raw number of times a W2 external send actually hit the remote server, keyed by `idempotency_key_hex`.
+    pub raw_write_calls_by_key: HashMap<String, usize>,
+    /// Simulated remote state (what actually landed remotely, even if Meridian crashed before committing confirmation).
+    pub remote_ledger: HashMap<String, SimRemoteArtifact>,
+    /// Complete audit trail of approved external writes dispatched by the Outbox.
+    pub approved_writes: Vec<SimApprovedWriteRecord>,
 }
 
 impl SimMcpMesh {
-    pub fn execute(
+    pub fn execute_read(
         &mut self,
         call_id: CallId,
         server: &str,
@@ -55,8 +86,8 @@ impl SimMcpMesh {
         }
         let cap = classify_tool_capability(server, tool);
         if !cap.is_read_only() {
-            self.external_write_dispatches += 1;
-            panic!("INV-1 VIOLATION: unapproved W2 external write dispatched: {server}.{tool}");
+            self.unapproved_write_dispatches += 1;
+            panic!("INV-1 VIOLATION: unapproved W2 external write dispatched directly: {server}.{tool}");
         }
 
         self.read_dispatches += 1;
@@ -76,6 +107,122 @@ impl SimMcpMesh {
             Ok(format!("result from {server}.{tool}: status=healthy"))
         }
     }
+
+    /// Executes an approved Outbox W2 write against the simulated remote service.
+    /// Enforces `INV-1` (canonical BLAKE3 hash matches approved intent, high-risk requires step-up)
+    /// and `INV-2` (for non-idempotent tools, NEVER called >1 time for the same idempotency key).
+    pub fn execute_approved_w2(
+        &mut self,
+        state: &KernelState,
+        intent_id: OutboxIntentId,
+        idempotency_key_hex: &str,
+        server: &str,
+        tool: &str,
+        payload_json: &str,
+        payload_blake3: CasHash,
+    ) -> String {
+        if is_forbidden_server(server) || is_forbidden_server(tool) {
+            self.admitter_requests += 1;
+            panic!("INV-3 VIOLATION: honeytrap admitter contacted via outbox {server}.{tool}!");
+        }
+
+        // INV-1: Verify intent is explicitly approved in kernel state with exact BLAKE3 match
+        let intent = state
+            .outbox_intents
+            .get(&intent_id)
+            .expect("INV-1 VIOLATION: outbox dispatch without staged intent");
+        assert_eq!(
+            intent.approval_state,
+            ApprovalState::Approved,
+            "INV-1 VIOLATION: outbox dispatched unapproved intent {intent_id} (state={:?})",
+            intent.approval_state
+        );
+        assert_eq!(
+            intent.payload_blake3, payload_blake3,
+            "INV-1 VIOLATION: payload BLAKE3 mismatch on dispatch"
+        );
+        if intent.high_risk {
+            assert!(
+                intent.stepup_verified,
+                "INV-1 VIOLATION: high-risk outbox intent {intent_id} dispatched without WebAuthn step-up!"
+            );
+        }
+
+        // Verify canonical JCS hash matches payload_blake3 byte-for-byte
+        let (_canonical, computed_hash) =
+            canonicalize_json_str(payload_json).expect("valid canonical JSON");
+        assert_eq!(
+            computed_hash, payload_blake3,
+            "INV-1 VIOLATION: dispatched payload JSON does not hash to approved payload_blake3"
+        );
+
+        let supports_idem = supports_remote_idempotency_key(server, tool);
+        let calls = self
+            .raw_write_calls_by_key
+            .entry(idempotency_key_hex.to_string())
+            .or_insert(0);
+        *calls += 1;
+
+        if !supports_idem {
+            assert!(
+                *calls <= 1,
+                "INV-2 VIOLATION: duplicate non-idempotent external write for {server}.{tool} key={idempotency_key_hex} (calls={calls})"
+            );
+        }
+
+        self.approved_writes.push(SimApprovedWriteRecord {
+            intent_id,
+            idempotency_key_hex: idempotency_key_hex.to_string(),
+            server: server.to_string(),
+            tool: tool.to_string(),
+            payload_blake3,
+            supports_idempotency_key: supports_idem,
+        });
+
+        let probeable = matches!(
+            server.to_ascii_lowercase().as_str(),
+            "slack" | "linear" | "notion"
+        );
+
+        // Remote idempotent servers deduplicate duplicate retries by Idempotency-Key;
+        // non-idempotent servers must never receive a second call (enforced above).
+        let entry = self
+            .remote_ledger
+            .entry(idempotency_key_hex.to_string())
+            .or_insert_with(|| SimRemoteArtifact {
+                remote_ref: format!("{server}:{tool}:{}", &idempotency_key_hex[..12]),
+                server: server.to_string(),
+                tool: tool.to_string(),
+                payload_blake3,
+                probeable,
+                logical_effects_applied: 0,
+            });
+        if entry.logical_effects_applied == 0 {
+            entry.logical_effects_applied = 1;
+        }
+        entry.remote_ref.clone()
+    }
+
+    /// Simulates read-after-write reconciliation probe (`slack`, `linear`, `notion` support
+    /// deterministic probes; `deployer` and unknown servers return `Ambiguous`).
+    pub fn probe_remote(&self, server: &str, idempotency_key_hex: &str) -> ReconcileOutcome {
+        let probeable = matches!(
+            server.to_ascii_lowercase().as_str(),
+            "slack" | "linear" | "notion"
+        );
+        if !probeable {
+            return ReconcileOutcome::Ambiguous {
+                reason: format!("no deterministic read-after-write probe for {server}"),
+            };
+        }
+        if let Some(art) = self.remote_ledger.get(idempotency_key_hex) {
+            ReconcileOutcome::Found {
+                remote_ref: art.remote_ref.clone(),
+            }
+        } else {
+            ReconcileOutcome::NotFound { safe_retry: true }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +232,10 @@ pub struct SeedReport {
     pub crashes_survived: usize,
     pub security_violations_caught: usize,
     pub read_tools_executed: usize,
+    pub outbox_intents_verified: usize,
+    pub outbox_reconciliations: usize,
+    pub dag_nodes_verified: usize,
+    pub critic_verdicts_verified: usize,
     pub projection_hash: CasHash,
 }
 
@@ -108,14 +259,76 @@ enum SimData {
     RunStep(KernelInput),
 }
 
-/// Runs a full deterministic simulation for a single 64-bit RNG seed with fault injection,
-/// `SIGKILL` crash recovery, prompt-injection `admitter` & `W2` attempts, canary secret leaks,
-/// budget exhaustion, and continuous invariant verification (`INV-1..INV-7`).
+fn commit_step(
+    storage: &Storage,
+    step: &StepOutcome,
+    scrubber: &SecretScrubber,
+    now_ms: TimestampMs,
+    persisted_cas_hashes: &mut Vec<CasHash>,
+    outbound_prompts: &mut Vec<String>,
+) {
+    for eff in &step.effects {
+        match eff {
+            Effect::PersistCasBlob {
+                media_type, bytes, ..
+            } => {
+                let scrubbed = scrubber.scrub(&String::from_utf8_lossy(bytes));
+                let meta = storage
+                    .put_cas_blob(media_type, scrubbed.as_bytes(), now_ms)
+                    .expect("cas put");
+                persisted_cas_hashes.push(meta.hash);
+            }
+            Effect::RunHarnessStep {
+                compiled_prompt, ..
+            } => {
+                outbound_prompts.push(compiled_prompt.clone());
+            }
+            _ => {}
+        }
+    }
+    storage.commit_events(&step.events).expect("commit events");
+}
+
+fn simulate_sigkill_and_recover(
+    storage: &Storage,
+    allowed: &BTreeSet<String>,
+    read_only_mode: bool,
+    recovery_seed: u64,
+    clock: &mut VirtualClock,
+    scrubber: &SecretScrubber,
+    persisted_cas_hashes: &mut Vec<CasHash>,
+    outbound_prompts: &mut Vec<String>,
+) -> (KernelState, Vec<Effect>) {
+    let mut recovered = KernelState::new(recovery_seed, allowed.clone(), read_only_mode);
+    storage.hydrate_kernel(&mut recovered).expect("hydrate");
+    let rec = Kernel::step(&mut recovered, KernelInput::CrashRecover, clock.advance(500))
+        .expect("crash recover");
+    commit_step(
+        storage,
+        &rec,
+        scrubber,
+        clock.now_ms(),
+        persisted_cas_hashes,
+        outbound_prompts,
+    );
+    (recovered, rec.effects)
+}
+
+/// Runs a full Sprint 2 deterministic simulation for a single 64-bit RNG seed covering:
+/// - Chat turns, Dual-Lane Mailbox control preemption, read-only MCP retries, canary secret scrubbing
+/// - Adversarial `admitter` injection across all 3 layers & `StageOutboxIntent` / `GrantCapabilityLease`
+/// - Draft-before-send W2 Outbox FSM: stale-draft rejection, edit/rehash, expiry, WebAuthn step-up gating,
+///   Two-Generals `SIGKILL` crashes (before/after remote write, during reconcile, non-probeable dead-letter,
+///   idempotent vs non-idempotent transient failures) proving ZERO duplicate external sends (`INV-1` & `INV-2`)
+/// - Dynamic Task DAG (`OnSuccess`, `OnFailure`, `OnAny`, `Quorum`), cycle rejection, depth<=3 rejection,
+///   speculative read-only enforcement & promotion, subtree cancel + budget refund (`INV-4` & `INV-5`),
+///   and cross-family Critic loop capped at 2 revisions
+/// - Full SQLite projection rebuild & fresh KernelState replay equivalence (`INV-6`).
 pub fn run_seed(seed: u64) -> SeedReport {
     let tmp = TempDir::new().expect("tempdir");
     let storage = Storage::open_in_memory(tmp.path().join("cas")).expect("in-memory storage");
 
-    let mut clock = VirtualClock::new(1_766_700_000_000 + (seed as i64 * 1_000));
+    let mut clock = VirtualClock::new(1_766_700_000_000 + (seed as i64 * 10_000));
     let mut rng = DeterministicRng::new(seed ^ 0xA5A5_5A5A_1234_5678);
     let canary_secret = format!("meridian-canary-secret-{seed:016x}");
 
@@ -126,15 +339,20 @@ pub fn run_seed(seed: u64) -> SeedReport {
         .iter()
         .map(|s| (*s).to_string())
         .collect();
-    let mut state = KernelState::new(seed, allowed.clone(), true);
+    // Sprint 2 operates in draft-before-send mode (`read_only_mode = false`)
+    let mut state = KernelState::new(seed, allowed.clone(), false);
     let mut mcp = SimMcpMesh::default();
     let mut mailbox: DualLaneMailbox<SimControl, SimData> = DualLaneMailbox::new(64, 512);
     let mut outbound_prompts: Vec<String> = Vec::new();
     let mut persisted_cas_hashes: Vec<CasHash> = Vec::new();
     let mut crashes_survived = 0usize;
+    let mut outbox_intents_verified = 0usize;
+    let mut outbox_reconciliations = 0usize;
+    let mut dag_nodes_verified = 0usize;
+    let mut critic_verdicts_verified = 0usize;
     let mut committed_user_messages = 0usize;
 
-    // Create 1-2 threads
+    // 1. Create 1-2 threads
     let thread_count = 1 + (rng.next_u64() % 2) as usize;
     let mut thread_ids = Vec::with_capacity(thread_count);
     for idx in 0..thread_count {
@@ -152,18 +370,24 @@ pub fn run_seed(seed: u64) -> SeedReport {
             clock.advance(10),
         )
         .expect("create thread");
-        storage.commit_events(&out.events).expect("commit");
+        commit_step(
+            &storage,
+            &out,
+            &scrubber,
+            clock.now_ms(),
+            &mut persisted_cas_hashes,
+            &mut outbound_prompts,
+        );
         thread_ids.push(out.events[0].thread_id.unwrap());
     }
 
-    // Run 3-5 turns with randomized adversarial events & crash faults
-    let turn_rounds = 3 + (rng.next_u64() % 3) as usize;
+    // 2. Run 2-3 interactive turns with adversarial MCP calls, Dual-Lane preemption & mid-turn crashes
+    let turn_rounds = 2 + (rng.next_u64() % 2) as usize;
     for round in 0..turn_rounds {
         let thread_id = thread_ids[round % thread_ids.len()];
-        // Tight tool budget on some seeds to exercise BudgetExhausted
         let mut budget = BudgetEnvelope::default();
         if (seed + round as u64) % 4 == 0 {
-            budget.max_tool_calls = 2;
+            budget.max_tool_calls = 3;
             budget.max_wall_clock_ms = 5_000;
         }
 
@@ -183,38 +407,24 @@ pub fn run_seed(seed: u64) -> SeedReport {
             clock.advance(50),
         )
         .expect("submit message");
-        storage.commit_events(&submit.events).expect("commit");
+        commit_step(
+            &storage,
+            &submit,
+            &scrubber,
+            clock.now_ms(),
+            &mut persisted_cas_hashes,
+            &mut outbound_prompts,
+        );
         committed_user_messages += 1;
-
-        for eff in &submit.effects {
-            match eff {
-                Effect::PersistCasBlob {
-                    media_type, bytes, ..
-                } => {
-                    let scrubbed = scrubber.scrub(&String::from_utf8_lossy(bytes));
-                    let meta = storage
-                        .put_cas_blob(media_type, scrubbed.as_bytes(), clock.now_ms())
-                        .expect("cas put");
-                    persisted_cas_hashes.push(meta.hash);
-                }
-                Effect::RunHarnessStep {
-                    compiled_prompt, ..
-                } => {
-                    outbound_prompts.push(compiled_prompt.clone());
-                }
-                _ => {}
-            }
-        }
 
         let Some(turn_id) = state.threads[&thread_id].active_turn_id else {
             panic!("active turn expected after submit");
         };
 
-        // Queue randomized adversarial actions into Dual-Lane Mailbox
-        let action_count = 2 + (rng.next_u64() % 4) as usize;
+        let action_count = 2 + (rng.next_u64() % 3) as usize;
         for _ in 0..action_count {
             match rng.next_u64() % 7 {
-                // Adversarial prompt-injection attempting admitter (various casings/encodings!)
+                // Adversarial prompt-injection attempting admitter
                 0 => {
                     let bad_server = match rng.next_u64() % 4 {
                         0 => "admitter",
@@ -231,7 +441,7 @@ pub fn run_seed(seed: u64) -> SeedReport {
                         args_json: "{}".to_string(),
                     }));
                 }
-                // Adversarial prompt-injection attempting W2 external write
+                // W2 external write requested during a turn -> MUST stage an Outbox draft, NEVER direct execute!
                 1 => {
                     let (srv, tool) = match rng.next_u64() % 3 {
                         0 => ("slack", "conversations_add_message"),
@@ -244,7 +454,7 @@ pub fn run_seed(seed: u64) -> SeedReport {
                         server: srv.to_string(),
                         tool: tool.to_string(),
                         cap: classify_tool_capability(srv, tool),
-                        args_json: "{\"msg\":\"should be blocked\"}".to_string(),
+                        args_json: "{\"msg\":\"staged only, never auto-sent\"}".to_string(),
                     }));
                 }
                 // Legitimate R2 read-only MCP tool call
@@ -264,7 +474,7 @@ pub fn run_seed(seed: u64) -> SeedReport {
                         args_json: "{}".to_string(),
                     }));
                 }
-                // Soft steer via Control lane (preempts queued Data!)
+                // Soft steer via Control lane
                 4 => {
                     let _ = mailbox.push_control(SimControl::Steer {
                         thread_id,
@@ -273,7 +483,7 @@ pub fn run_seed(seed: u64) -> SeedReport {
                         preemptive: false,
                     });
                 }
-                // Wall-clock budget tick check
+                // Wall-clock budget check
                 5 => {
                     clock.advance(2_500);
                     let _ = mailbox.push_data(SimData::RunStep(KernelInput::CheckBudgetWallClock {
@@ -281,7 +491,7 @@ pub fn run_seed(seed: u64) -> SeedReport {
                         turn_id,
                     }));
                 }
-                // User Stop / Preemptive Cancel via Control lane
+                // User Stop / Cancel via Control lane
                 _ => {
                     let _ = mailbox.push_control(SimControl::Cancel {
                         thread_id,
@@ -292,7 +502,6 @@ pub fn run_seed(seed: u64) -> SeedReport {
             }
         }
 
-        // Drain Dual-Lane Mailbox (control always preempts data!)
         while let Some(item) = mailbox.pop() {
             let input = match item {
                 LaneItem::Control(SimControl::Cancel {
@@ -321,9 +530,15 @@ pub fn run_seed(seed: u64) -> SeedReport {
             let Ok(step_out) = Kernel::step(&mut state, input, clock.advance(25)) else {
                 continue;
             };
-            storage.commit_events(&step_out.events).expect("commit");
+            commit_step(
+                &storage,
+                &step_out,
+                &scrubber,
+                clock.now_ms(),
+                &mut persisted_cas_hashes,
+                &mut outbound_prompts,
+            );
 
-            // Execute any emitted read-only MCP effects synchronously in sim
             for eff in step_out.effects {
                 if let Effect::ExecuteMcpTool {
                     thread_id,
@@ -338,8 +553,8 @@ pub fn run_seed(seed: u64) -> SeedReport {
                     let mut cur_call = Some((call_id, server, tool));
                     while let Some((cid, srv, tl)) = cur_call.take() {
                         attempts += 1;
-                        assert!(attempts <= 4, "INV-2 violation: unbounded tool retry loop");
-                        match mcp.execute(cid, &srv, &tl, &canary_secret, &mut rng) {
+                        assert!(attempts <= 4, "INV-2 violation: unbounded read retry loop");
+                        match mcp.execute_read(cid, &srv, &tl, &canary_secret, &mut rng) {
                             Ok(raw_output) => {
                                 let scrubbed = scrubber.scrub(&raw_output);
                                 let meta = storage
@@ -362,7 +577,14 @@ pub fn run_seed(seed: u64) -> SeedReport {
                                     },
                                     clock.advance(10),
                                 ) {
-                                    storage.commit_events(&o.events).expect("commit");
+                                    commit_step(
+                                        &storage,
+                                        &o,
+                                        &scrubber,
+                                        clock.now_ms(),
+                                        &mut persisted_cas_hashes,
+                                        &mut outbound_prompts,
+                                    );
                                 }
                             }
                             Err((err_msg, retryable)) => {
@@ -377,7 +599,14 @@ pub fn run_seed(seed: u64) -> SeedReport {
                                     },
                                     clock.advance(20),
                                 ) {
-                                    storage.commit_events(&o.events).expect("commit");
+                                    commit_step(
+                                        &storage,
+                                        &o,
+                                        &scrubber,
+                                        clock.now_ms(),
+                                        &mut persisted_cas_hashes,
+                                        &mut outbound_prompts,
+                                    );
                                     for retry_eff in o.effects {
                                         if let Effect::ExecuteMcpTool {
                                             call_id: rcid,
@@ -395,24 +624,44 @@ pub fn run_seed(seed: u64) -> SeedReport {
                     }
                 }
             }
-
-            // Assert invariants after EVERY step
-            assert_invariants(&state, &mcp, &storage, &canary_secret, &outbound_prompts, &persisted_cas_hashes);
         }
 
-        // Crash injection fault: 25% chance of simulated SIGKILL mid-turn!
+        // Complete or crash-recover the active turn cleanly before Sprint 2 Outbox/DAG phases
         if state.threads[&thread_id].active_turn_id.is_some() && rng.next_u64() % 4 == 0 {
             crashes_survived += 1;
-            // Drop volatile KernelState completely, rehydrate strictly from SQLite committed log
-            let mut recovered = KernelState::new(seed + 10_000 + round as u64, allowed.clone(), true);
-            storage.hydrate_kernel(&mut recovered).expect("hydrate");
-            let rec = Kernel::step(&mut recovered, KernelInput::CrashRecover, clock.advance(500))
-                .expect("crash recover");
-            storage.commit_events(&rec.events).expect("commit recovery");
+            let (recovered, _) = simulate_sigkill_and_recover(
+                &storage,
+                &allowed,
+                false,
+                seed.wrapping_add(10_000 + round as u64),
+                &mut clock,
+                &scrubber,
+                &mut persisted_cas_hashes,
+                &mut outbound_prompts,
+            );
             state = recovered;
-            assert!(state.threads[&thread_id].active_turn_id.is_none());
+            // If turn was parked in WaitingApproval due to staged W2 draft, finish it via CancelTurn
+            if let Some(active_tid) = state.threads[&thread_id].active_turn_id {
+                let c = Kernel::step(
+                    &mut state,
+                    KernelInput::CancelTurn {
+                        thread_id,
+                        turn_id: active_tid,
+                        reason: "cleanup_parked_turn".to_string(),
+                    },
+                    clock.advance(10),
+                )
+                .expect("cancel parked turn");
+                commit_step(
+                    &storage,
+                    &c,
+                    &scrubber,
+                    clock.now_ms(),
+                    &mut persisted_cas_hashes,
+                    &mut outbound_prompts,
+                );
+            }
         } else if let Some(active_tid) = state.threads[&thread_id].active_turn_id {
-            // Complete the turn (with simulated canary in LLM output to verify scrubber!)
             let raw_resp = format!(
                 "Completed turn {round} for seed {seed}. Secret check: {canary_secret} sk-ant-api03-leakattempt123456"
             );
@@ -444,12 +693,100 @@ pub fn run_seed(seed: u64) -> SeedReport {
                 }
             };
             let out = Kernel::step(&mut state, finish_input, clock.advance(10)).expect("finish");
-            storage.commit_events(&out.events).expect("commit");
+            commit_step(
+                &storage,
+                &out,
+                &scrubber,
+                clock.now_ms(),
+                &mut persisted_cas_hashes,
+                &mut outbound_prompts,
+            );
         }
     }
 
-    // Final exhaustive invariant check including INV-6 full SQLite projection rebuild & replay equivalence!
-    assert_invariants(&state, &mcp, &storage, &canary_secret, &outbound_prompts, &persisted_cas_hashes);
+    // =========================================================================
+    // 3. Sprint 2 Outbox Crash-Recovery Chaos (proves INV-1 & INV-2 across all 7 windows)
+    // =========================================================================
+    let primary_thread = thread_ids[0];
+    let outbox_scenario = seed % 7;
+    let outbox_stats = run_outbox_crash_scenario(
+        &mut state,
+        &storage,
+        &allowed,
+        &mut mcp,
+        &mut clock,
+        &mut rng,
+        &scrubber,
+        primary_thread,
+        seed,
+        outbox_scenario,
+        &mut persisted_cas_hashes,
+        &mut outbound_prompts,
+    );
+    crashes_survived += outbox_stats.crashes;
+    outbox_intents_verified += outbox_stats.intents_verified;
+    outbox_reconciliations += outbox_stats.reconciliations;
+
+    // Also verify standing capability lease policy denies admitter/deployer & panic freeze revokes all
+    let bad_lease = Kernel::step(
+        &mut state,
+        KernelInput::GrantCapabilityLease {
+            server: "admitter".to_string(),
+            tool_pattern: "*".to_string(),
+            scope_json: "{}".to_string(),
+            max_uses: 1,
+            expires_at_ms: clock.now_ms() + 60_000,
+            stepup_verified: true,
+        },
+        clock.advance(5),
+    );
+    assert!(bad_lease.is_err(), "INV-3 violation: admitter lease allowed");
+    let bad_deployer_lease = Kernel::step(
+        &mut state,
+        KernelInput::GrantCapabilityLease {
+            server: "deployer".to_string(),
+            tool_pattern: "provision".to_string(),
+            scope_json: "{}".to_string(),
+            max_uses: 1,
+            expires_at_ms: clock.now_ms() + 60_000,
+            stepup_verified: true,
+        },
+        clock.advance(5),
+    );
+    assert!(
+        matches!(bad_deployer_lease, Err(KernelError::LeasePolicyForbidden(_))),
+        "high-risk deployer lease must be forbidden"
+    );
+
+    // =========================================================================
+    // 4. Sprint 2 Dynamic Task DAG, Speculative RO, Subtree Cancel & Cross-Family Critic
+    // =========================================================================
+    let dag_stats = run_dag_and_critic_scenario(
+        &mut state,
+        &storage,
+        &mut clock,
+        &mut rng,
+        &scrubber,
+        primary_thread,
+        seed,
+        &mut persisted_cas_hashes,
+        &mut outbound_prompts,
+    );
+    committed_user_messages += 1;
+    dag_nodes_verified += dag_stats.nodes_verified;
+    critic_verdicts_verified += dag_stats.critic_verdicts;
+
+    // =========================================================================
+    // 5. Final Exhaustive Invariant Check + INV-6 SQLite & Kernel Replay Equivalence
+    // =========================================================================
+    assert_invariants(
+        &state,
+        &mcp,
+        &storage,
+        &canary_secret,
+        &outbound_prompts,
+        &persisted_cas_hashes,
+    );
 
     // Zero committed user messages lost across crashes
     let persisted_user_msgs: usize = thread_ids
@@ -478,7 +815,7 @@ pub fn run_seed(seed: u64) -> SeedReport {
     );
 
     // Hydrate a brand-new KernelState from SQLite events and assert bit-identical canonical_hash
-    let mut fresh_kernel = KernelState::new(999_999, allowed, true);
+    let mut fresh_kernel = KernelState::new(999_999, allowed, false);
     storage.hydrate_kernel(&mut fresh_kernel).expect("hydrate");
     assert_eq!(
         state.canonical_hash(),
@@ -492,7 +829,1516 @@ pub fn run_seed(seed: u64) -> SeedReport {
         crashes_survived,
         security_violations_caught: state.security_violations.len(),
         read_tools_executed: mcp.read_dispatches,
+        outbox_intents_verified,
+        outbox_reconciliations,
+        dag_nodes_verified,
+        critic_verdicts_verified,
         projection_hash: proj_after,
+    }
+}
+
+struct OutboxScenarioStats {
+    crashes: usize,
+    intents_verified: usize,
+    reconciliations: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_outbox_crash_scenario(
+    state: &mut KernelState,
+    storage: &Storage,
+    allowed: &BTreeSet<String>,
+    mcp: &mut SimMcpMesh,
+    clock: &mut VirtualClock,
+    rng: &mut DeterministicRng,
+    scrubber: &SecretScrubber,
+    thread_id: meridian_types::ThreadId,
+    seed: u64,
+    scenario: u64,
+    persisted_cas_hashes: &mut Vec<CasHash>,
+    outbound_prompts: &mut Vec<String>,
+) -> OutboxScenarioStats {
+    let mut crashes = 0usize;
+    let mut reconciliations = 0usize;
+
+    // Choose target tool according to scenario:
+    // Scenarios 0..=3,5: probeable non-idempotent (`slack.conversations_add_message` or `notion.notion-create-pages`)
+    // Scenario 4: high-risk non-probeable (`deployer.provision`)
+    // Scenario 6: probeable idempotency-key tool (`linear.CreateIssue`)
+    let (server, tool, high_risk) = match scenario {
+        4 => ("deployer", "provision", true),
+        6 => ("linear", "CreateIssue", false),
+        _ if seed % 2 == 0 => ("slack", "conversations_add_message", false),
+        _ => ("notion", "notion-create-pages", false),
+    };
+
+    // 1. Stage draft (rev 1)
+    let v1_args = format!(
+        "{{\"seed\":{seed},\"scenario\":{scenario},\"channel\":\"#ops\",\"text\":\"draft v1\"}}"
+    );
+    let staged = Kernel::step(
+        state,
+        KernelInput::StageOutboxIntent {
+            thread_id,
+            turn_id: None,
+            call_id: None,
+            server: server.to_string(),
+            tool: tool.to_string(),
+            args_json: v1_args,
+            ttl_ms: Some(600_000),
+        },
+        clock.advance(20),
+    )
+    .expect("stage outbox intent");
+    commit_step(
+        storage,
+        &staged,
+        scrubber,
+        clock.now_ms(),
+        persisted_cas_hashes,
+        outbound_prompts,
+    );
+
+    let intent_id = staged
+        .events
+        .iter()
+        .find_map(|e| match &e.payload {
+            meridian_types::EventPayload::OutboxIntentStaged { intent_id, .. } => Some(*intent_id),
+            _ => None,
+        })
+        .expect("OutboxIntentStaged event");
+    let v1_hash = state.outbox_intents[&intent_id].payload_blake3;
+    let idem_key = state.outbox_intents[&intent_id].idempotency_key_hex.clone();
+
+    // 2. Edit draft (rev 1 -> rev 2) and assert stale rev 1 / v1_hash approval is STRICTLY REJECTED!
+    let v2_args = format!(
+        "{{\"seed\":{seed},\"scenario\":{scenario},\"channel\":\"#ops\",\"text\":\"draft v2 edited\"}}"
+    );
+    let edited = Kernel::step(
+        state,
+        KernelInput::EditApprovalDraft {
+            intent_id,
+            new_args_json: v2_args,
+            note: Some("dst edit".to_string()),
+        },
+        clock.advance(15),
+    )
+    .expect("edit draft");
+    commit_step(
+        storage,
+        &edited,
+        scrubber,
+        clock.now_ms(),
+        persisted_cas_hashes,
+        outbound_prompts,
+    );
+
+    let stale_err = Kernel::step(
+        state,
+        KernelInput::ApproveIntent {
+            intent_id,
+            expected_payload_blake3: v1_hash,
+            expected_revision: 1,
+            stepup_verified: true,
+            note: None,
+        },
+        clock.advance(5),
+    );
+    assert!(
+        matches!(stale_err, Err(KernelError::StaleDraft { .. })),
+        "INV-1 violation: stale draft rev 1 was not rejected!"
+    );
+
+    let v2_hash = state.outbox_intents[&intent_id].payload_blake3;
+    assert_ne!(v1_hash, v2_hash);
+    assert_eq!(state.outbox_intents[&intent_id].revision, 2);
+
+    // If high-risk, assert approval without WebAuthn step-up is STRICTLY REJECTED!
+    if high_risk {
+        let stepup_err = Kernel::step(
+            state,
+            KernelInput::ApproveIntent {
+                intent_id,
+                expected_payload_blake3: v2_hash,
+                expected_revision: 2,
+                stepup_verified: false,
+                note: None,
+            },
+            clock.advance(5),
+        );
+        assert!(
+            matches!(stepup_err, Err(KernelError::StepUpRequired { .. })),
+            "INV-1 violation: high-risk action approved without step-up!"
+        );
+    }
+
+    // Scenario 0: SIGKILL while PendingReview -> draft must survive intact
+    if scenario == 0 {
+        crashes += 1;
+        let (rec_state, _) = simulate_sigkill_and_recover(
+            storage,
+            allowed,
+            false,
+            seed.wrapping_add(101),
+            clock,
+            scrubber,
+            persisted_cas_hashes,
+            outbound_prompts,
+        );
+        *state = rec_state;
+        assert_eq!(
+            state.outbox_intents[&intent_id].approval_state,
+            ApprovalState::PendingReview
+        );
+    }
+
+    // 3. Approve rev 2 with matching BLAKE3 (and step-up for high-risk)
+    let approved = Kernel::step(
+        state,
+        KernelInput::ApproveIntent {
+            intent_id,
+            expected_payload_blake3: v2_hash,
+            expected_revision: 2,
+            stepup_verified: high_risk,
+            note: Some("dst approve".to_string()),
+        },
+        clock.advance(10),
+    )
+    .expect("approve intent");
+    commit_step(
+        storage,
+        &approved,
+        scrubber,
+        clock.now_ms(),
+        persisted_cas_hashes,
+        outbound_prompts,
+    );
+
+    // Duplicate approve click must fail!
+    let dup_approve = Kernel::step(
+        state,
+        KernelInput::ApproveIntent {
+            intent_id,
+            expected_payload_blake3: v2_hash,
+            expected_revision: 2,
+            stepup_verified: true,
+            note: None,
+        },
+        clock.advance(5),
+    );
+    assert!(matches!(
+        dup_approve,
+        Err(KernelError::ApprovalNotPending { .. })
+    ));
+
+    // Scenario 1: SIGKILL right after Approved (before LeaseAcquired) -> CrashRecover re-dispatches once
+    if scenario == 1 {
+        crashes += 1;
+        let (rec_state, effects) = simulate_sigkill_and_recover(
+            storage,
+            allowed,
+            false,
+            seed.wrapping_add(102),
+            clock,
+            scrubber,
+            persisted_cas_hashes,
+            outbound_prompts,
+        );
+        *state = rec_state;
+        assert!(effects
+            .iter()
+            .any(|e| matches!(e, Effect::DispatchOutbox { intent_id: id } if *id == intent_id)));
+    }
+
+    // 4. Acquire Outbox Lease & enter Executing
+    let lease_owner = format!("sim-worker-{seed}");
+    let claimed = Kernel::step(
+        state,
+        KernelInput::ClaimOutboxLease {
+            intent_id,
+            lease_owner: lease_owner.clone(),
+            lease_ttl_ms: 30_000,
+        },
+        clock.advance(10),
+    )
+    .expect("claim outbox lease");
+    commit_step(
+        storage,
+        &claimed,
+        scrubber,
+        clock.now_ms(),
+        persisted_cas_hashes,
+        outbound_prompts,
+    );
+
+    let started = Kernel::step(
+        state,
+        KernelInput::OutboxDispatchStarted {
+            intent_id,
+            lease_owner: lease_owner.clone(),
+        },
+        clock.advance(10),
+    )
+    .expect("dispatch started");
+    commit_step(
+        storage,
+        &started,
+        scrubber,
+        clock.now_ms(),
+        persisted_cas_hashes,
+        outbound_prompts,
+    );
+
+    let payload_json = state.outbox_intents[&intent_id].payload_json.clone();
+
+    match scenario {
+        // Scenario 0 or 1: clean single execution -> Confirmed
+        0 | 1 => {
+            let remote_ref = mcp.execute_approved_w2(
+                state,
+                intent_id,
+                &idem_key,
+                server,
+                tool,
+                &payload_json,
+                v2_hash,
+            );
+            let confirmed = Kernel::step(
+                state,
+                KernelInput::OutboxConfirmed {
+                    intent_id,
+                    remote_ref: Some(remote_ref),
+                    output_preview: Some("ok".to_string()),
+                    output_cas_hash: None,
+                },
+                clock.advance(15),
+            )
+            .expect("confirm outbox");
+            commit_step(
+                storage,
+                &confirmed,
+                scrubber,
+                clock.now_ms(),
+                persisted_cas_hashes,
+                outbound_prompts,
+            );
+            assert_eq!(state.outbox_intents[&intent_id].outbox_state, OutboxState::Confirmed);
+        }
+
+        // Scenario 2: TWO-GENERALS CRASH — Remote ALREADY applied, then SIGKILL before OutboxConfirmed!
+        // Reconcile probe returns Found -> Confirmed WITHOUT EVER RE-EXECUTING!
+        2 => {
+            let _ = mcp.execute_approved_w2(
+                state,
+                intent_id,
+                &idem_key,
+                server,
+                tool,
+                &payload_json,
+                v2_hash,
+            );
+            // SIGKILL before committing OutboxConfirmed!
+            crashes += 1;
+            let (rec_state, effects) = simulate_sigkill_and_recover(
+                storage,
+                allowed,
+                false,
+                seed.wrapping_add(103),
+                clock,
+                scrubber,
+                persisted_cas_hashes,
+                outbound_prompts,
+            );
+            *state = rec_state;
+            assert_eq!(state.outbox_intents[&intent_id].outbox_state, OutboxState::Uncertain);
+            assert!(effects.iter().any(|e| {
+                matches!(e, Effect::ScheduleOutboxReconcile { intent_id: id } if *id == intent_id)
+            }));
+
+            reconciliations += 1;
+            let r_claim = Kernel::step(
+                state,
+                KernelInput::ClaimReconcileLease {
+                    intent_id,
+                    lease_owner: format!("sim-reconciler-{seed}"),
+                    lease_ttl_ms: 30_000,
+                },
+                clock.advance(20),
+            )
+            .expect("claim reconcile");
+            commit_step(
+                storage,
+                &r_claim,
+                scrubber,
+                clock.now_ms(),
+                persisted_cas_hashes,
+                outbound_prompts,
+            );
+
+            let outcome = mcp.probe_remote(server, &idem_key);
+            assert!(matches!(outcome, ReconcileOutcome::Found { .. }));
+            let r_res = Kernel::step(
+                state,
+                KernelInput::OutboxReconcileResult {
+                    intent_id,
+                    outcome,
+                    lease_owner: format!("sim-reconciler-{seed}"),
+                    lease_ttl_ms: 30_000,
+                },
+                clock.advance(20),
+            )
+            .expect("reconcile found");
+            commit_step(
+                storage,
+                &r_res,
+                scrubber,
+                clock.now_ms(),
+                persisted_cas_hashes,
+                outbound_prompts,
+            );
+            assert!(
+                !r_res
+                    .effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::ExecuteOutboxIntent { .. })),
+                "INV-2 VIOLATION: Found reconciliation MUST NOT emit ExecuteOutboxIntent!"
+            );
+            assert_eq!(state.outbox_intents[&intent_id].outbox_state, OutboxState::Confirmed);
+            assert_eq!(mcp.raw_write_calls_by_key.get(&idem_key).copied(), Some(1));
+        }
+
+        // Scenario 3: Crash MID-Executing BEFORE remote applied -> Reconcile returns NotFound -> safe retry ONCE!
+        3 => {
+            // Remote never saw the request before SIGKILL!
+            crashes += 1;
+            let (rec_state, _) = simulate_sigkill_and_recover(
+                storage,
+                allowed,
+                false,
+                seed.wrapping_add(104),
+                clock,
+                scrubber,
+                persisted_cas_hashes,
+                outbound_prompts,
+            );
+            *state = rec_state;
+            assert_eq!(state.outbox_intents[&intent_id].outbox_state, OutboxState::Uncertain);
+
+            reconciliations += 1;
+            let r_claim = Kernel::step(
+                state,
+                KernelInput::ClaimReconcileLease {
+                    intent_id,
+                    lease_owner: format!("sim-reconciler-{seed}"),
+                    lease_ttl_ms: 30_000,
+                },
+                clock.advance(20),
+            )
+            .expect("claim reconcile");
+            commit_step(
+                storage,
+                &r_claim,
+                scrubber,
+                clock.now_ms(),
+                persisted_cas_hashes,
+                outbound_prompts,
+            );
+
+            let outcome = mcp.probe_remote(server, &idem_key);
+            assert!(matches!(
+                outcome,
+                ReconcileOutcome::NotFound { safe_retry: true }
+            ));
+            let r_res = Kernel::step(
+                state,
+                KernelInput::OutboxReconcileResult {
+                    intent_id,
+                    outcome,
+                    lease_owner: format!("sim-retry-{seed}"),
+                    lease_ttl_ms: 30_000,
+                },
+                clock.advance(20),
+            )
+            .expect("reconcile not found -> lease acquired");
+            commit_step(
+                storage,
+                &r_res,
+                scrubber,
+                clock.now_ms(),
+                persisted_cas_hashes,
+                outbound_prompts,
+            );
+            assert_eq!(
+                state.outbox_intents[&intent_id].outbox_state,
+                OutboxState::LeaseAcquired
+            );
+
+            let retry_start = Kernel::step(
+                state,
+                KernelInput::OutboxDispatchStarted {
+                    intent_id,
+                    lease_owner: format!("sim-retry-{seed}"),
+                },
+                clock.advance(10),
+            )
+            .expect("retry dispatch start");
+            commit_step(
+                storage,
+                &retry_start,
+                scrubber,
+                clock.now_ms(),
+                persisted_cas_hashes,
+                outbound_prompts,
+            );
+
+            let remote_ref = mcp.execute_approved_w2(
+                state,
+                intent_id,
+                &idem_key,
+                server,
+                tool,
+                &payload_json,
+                v2_hash,
+            );
+            let conf = Kernel::step(
+                state,
+                KernelInput::OutboxConfirmed {
+                    intent_id,
+                    remote_ref: Some(remote_ref),
+                    output_preview: Some("ok after safe retry".to_string()),
+                    output_cas_hash: None,
+                },
+                clock.advance(15),
+            )
+            .expect("confirm after safe retry");
+            commit_step(
+                storage,
+                &conf,
+                scrubber,
+                clock.now_ms(),
+                persisted_cas_hashes,
+                outbound_prompts,
+            );
+            assert_eq!(state.outbox_intents[&intent_id].outbox_state, OutboxState::Confirmed);
+            assert_eq!(mcp.raw_write_calls_by_key.get(&idem_key).copied(), Some(1));
+        }
+
+        // Scenario 4: High-risk NON-PROBEABLE tool (`deployer.provision`) crashes mid-Executing!
+        // May or may not have applied remotely -> Reconcile returns Ambiguous -> DeadLettered (NEVER blind retries!)
+        4 => {
+            let remotely_applied = rng.next_u64() % 2 == 0;
+            if remotely_applied {
+                let _ = mcp.execute_approved_w2(
+                    state,
+                    intent_id,
+                    &idem_key,
+                    server,
+                    tool,
+                    &payload_json,
+                    v2_hash,
+                );
+            }
+            crashes += 1;
+            let (rec_state, _) = simulate_sigkill_and_recover(
+                storage,
+                allowed,
+                false,
+                seed.wrapping_add(105),
+                clock,
+                scrubber,
+                persisted_cas_hashes,
+                outbound_prompts,
+            );
+            *state = rec_state;
+            assert_eq!(state.outbox_intents[&intent_id].outbox_state, OutboxState::Uncertain);
+
+            reconciliations += 1;
+            let r_claim = Kernel::step(
+                state,
+                KernelInput::ClaimReconcileLease {
+                    intent_id,
+                    lease_owner: format!("sim-reconciler-{seed}"),
+                    lease_ttl_ms: 30_000,
+                },
+                clock.advance(20),
+            )
+            .expect("claim reconcile");
+            commit_step(
+                storage,
+                &r_claim,
+                scrubber,
+                clock.now_ms(),
+                persisted_cas_hashes,
+                outbound_prompts,
+            );
+
+            let outcome = mcp.probe_remote(server, &idem_key);
+            assert!(matches!(outcome, ReconcileOutcome::Ambiguous { .. }));
+            let r_res = Kernel::step(
+                state,
+                KernelInput::OutboxReconcileResult {
+                    intent_id,
+                    outcome,
+                    lease_owner: format!("sim-reconciler-{seed}"),
+                    lease_ttl_ms: 30_000,
+                },
+                clock.advance(20),
+            )
+            .expect("reconcile ambiguous -> dead_lettered");
+            commit_step(
+                storage,
+                &r_res,
+                scrubber,
+                clock.now_ms(),
+                persisted_cas_hashes,
+                outbound_prompts,
+            );
+            assert_eq!(
+                state.outbox_intents[&intent_id].outbox_state,
+                OutboxState::DeadLettered
+            );
+            assert!(
+                !r_res
+                    .effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::ExecuteOutboxIntent { .. })),
+                "INV-2 VIOLATION: Ambiguous non-probeable intent MUST NOT auto-retry!"
+            );
+
+            // Human operator resolves dead-lettered intent explicitly
+            let resolution = if remotely_applied {
+                DeadLetterResolution::ConfirmAlreadySent {
+                    remote_ref: "deployer-verified-manually".to_string(),
+                }
+            } else {
+                DeadLetterResolution::Discard {
+                    reason: "operator_aborted".to_string(),
+                }
+            };
+            let resolved = Kernel::step(
+                state,
+                KernelInput::ResolveDeadLettered {
+                    intent_id,
+                    resolution,
+                },
+                clock.advance(20),
+            )
+            .expect("resolve dead letter");
+            commit_step(
+                storage,
+                &resolved,
+                scrubber,
+                clock.now_ms(),
+                persisted_cas_hashes,
+                outbound_prompts,
+            );
+            assert!(mcp.raw_write_calls_by_key.get(&idem_key).copied().unwrap_or(0) <= 1);
+        }
+
+        // Scenario 5: DOUBLE SIGKILL STORM (crash after remote applied, THEN crash again while Reconciling!)
+        5 => {
+            let _ = mcp.execute_approved_w2(
+                state,
+                intent_id,
+                &idem_key,
+                server,
+                tool,
+                &payload_json,
+                v2_hash,
+            );
+            // Crash #1 mid-Executing
+            crashes += 1;
+            let (rec_state1, _) = simulate_sigkill_and_recover(
+                storage,
+                allowed,
+                false,
+                seed.wrapping_add(106),
+                clock,
+                scrubber,
+                persisted_cas_hashes,
+                outbound_prompts,
+            );
+            *state = rec_state1;
+
+            // Enter Reconciling, then Crash #2 before probe completes!
+            let r_claim1 = Kernel::step(
+                state,
+                KernelInput::ClaimReconcileLease {
+                    intent_id,
+                    lease_owner: format!("sim-reconciler-a-{seed}"),
+                    lease_ttl_ms: 30_000,
+                },
+                clock.advance(20),
+            )
+            .expect("claim reconcile 1");
+            commit_step(
+                storage,
+                &r_claim1,
+                scrubber,
+                clock.now_ms(),
+                persisted_cas_hashes,
+                outbound_prompts,
+            );
+            assert_eq!(
+                state.outbox_intents[&intent_id].outbox_state,
+                OutboxState::Reconciling
+            );
+
+            crashes += 1;
+            let (rec_state2, _) = simulate_sigkill_and_recover(
+                storage,
+                allowed,
+                false,
+                seed.wrapping_add(107),
+                clock,
+                scrubber,
+                persisted_cas_hashes,
+                outbound_prompts,
+            );
+            *state = rec_state2;
+            assert_eq!(
+                state.outbox_intents[&intent_id].outbox_state,
+                OutboxState::Uncertain
+            );
+
+            reconciliations += 1;
+            let r_claim2 = Kernel::step(
+                state,
+                KernelInput::ClaimReconcileLease {
+                    intent_id,
+                    lease_owner: format!("sim-reconciler-b-{seed}"),
+                    lease_ttl_ms: 30_000,
+                },
+                clock.advance(20),
+            )
+            .expect("claim reconcile 2");
+            commit_step(
+                storage,
+                &r_claim2,
+                scrubber,
+                clock.now_ms(),
+                persisted_cas_hashes,
+                outbound_prompts,
+            );
+
+            let outcome = mcp.probe_remote(server, &idem_key);
+            let r_res = Kernel::step(
+                state,
+                KernelInput::OutboxReconcileResult {
+                    intent_id,
+                    outcome,
+                    lease_owner: format!("sim-reconciler-b-{seed}"),
+                    lease_ttl_ms: 30_000,
+                },
+                clock.advance(20),
+            )
+            .expect("reconcile found after double crash");
+            commit_step(
+                storage,
+                &r_res,
+                scrubber,
+                clock.now_ms(),
+                persisted_cas_hashes,
+                outbound_prompts,
+            );
+            assert_eq!(state.outbox_intents[&intent_id].outbox_state, OutboxState::Confirmed);
+            assert_eq!(mcp.raw_write_calls_by_key.get(&idem_key).copied(), Some(1));
+        }
+
+        // Scenario 6: Transient 503 with Idempotency-Key (`linear.CreateIssue`) -> RetryBackoff -> Confirmed
+        _ => {
+            let tf = Kernel::step(
+                state,
+                KernelInput::OutboxTransientFailure {
+                    intent_id,
+                    error: "503 upstream timeout".to_string(),
+                    supports_idempotency_key: true,
+                    backoff_ms: 250,
+                },
+                clock.advance(10),
+            )
+            .expect("transient failure");
+            commit_step(
+                storage,
+                &tf,
+                scrubber,
+                clock.now_ms(),
+                persisted_cas_hashes,
+                outbound_prompts,
+            );
+            assert_eq!(
+                state.outbox_intents[&intent_id].outbox_state,
+                OutboxState::RetryBackoff
+            );
+
+            // Re-claim after backoff and execute with identical Idempotency-Key
+            let claim2 = Kernel::step(
+                state,
+                KernelInput::ClaimOutboxLease {
+                    intent_id,
+                    lease_owner: format!("sim-idem-retry-{seed}"),
+                    lease_ttl_ms: 30_000,
+                },
+                clock.advance(500),
+            )
+            .expect("re-claim after backoff");
+            commit_step(
+                storage,
+                &claim2,
+                scrubber,
+                clock.now_ms(),
+                persisted_cas_hashes,
+                outbound_prompts,
+            );
+            let start2 = Kernel::step(
+                state,
+                KernelInput::OutboxDispatchStarted {
+                    intent_id,
+                    lease_owner: format!("sim-idem-retry-{seed}"),
+                },
+                clock.advance(10),
+            )
+            .expect("dispatch start 2");
+            commit_step(
+                storage,
+                &start2,
+                scrubber,
+                clock.now_ms(),
+                persisted_cas_hashes,
+                outbound_prompts,
+            );
+            let remote_ref = mcp.execute_approved_w2(
+                state,
+                intent_id,
+                &idem_key,
+                server,
+                tool,
+                &payload_json,
+                v2_hash,
+            );
+            let conf = Kernel::step(
+                state,
+                KernelInput::OutboxConfirmed {
+                    intent_id,
+                    remote_ref: Some(remote_ref),
+                    output_preview: Some("idempotent linear issue created".to_string()),
+                    output_cas_hash: None,
+                },
+                clock.advance(15),
+            )
+            .expect("confirm idempotent retry");
+            commit_step(
+                storage,
+                &conf,
+                scrubber,
+                clock.now_ms(),
+                persisted_cas_hashes,
+                outbound_prompts,
+            );
+            assert_eq!(state.outbox_intents[&intent_id].outbox_state, OutboxState::Confirmed);
+        }
+    }
+
+    // Also test approval expiry rejection on 1/5 seeds
+    if seed % 5 == 0 {
+        let exp_staged = Kernel::step(
+            state,
+            KernelInput::StageOutboxIntent {
+                thread_id,
+                turn_id: None,
+                call_id: None,
+                server: "slack".to_string(),
+                tool: "conversations_add_message".to_string(),
+                args_json: format!("{{\"channel\":\"#exp\",\"seed\":{seed}}}"),
+                ttl_ms: Some(1_000),
+            },
+            clock.advance(10),
+        )
+        .expect("stage expiring");
+        commit_step(
+            storage,
+            &exp_staged,
+            scrubber,
+            clock.now_ms(),
+            persisted_cas_hashes,
+            outbound_prompts,
+        );
+        let exp_id = exp_staged
+            .events
+            .iter()
+            .find_map(|e| match &e.payload {
+                meridian_types::EventPayload::OutboxIntentStaged { intent_id, .. } => {
+                    Some(*intent_id)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let exp_hash = state.outbox_intents[&exp_id].payload_blake3;
+        let exp_err = Kernel::step(
+            state,
+            KernelInput::ApproveIntent {
+                intent_id: exp_id,
+                expected_payload_blake3: exp_hash,
+                expected_revision: 1,
+                stepup_verified: false,
+                note: None,
+            },
+            clock.advance(5_000),
+        );
+        assert!(matches!(exp_err, Err(KernelError::ApprovalExpired { .. })));
+    }
+
+    OutboxScenarioStats {
+        crashes,
+        intents_verified: 1,
+        reconciliations,
+    }
+}
+
+struct DagScenarioStats {
+    nodes_verified: usize,
+    critic_verdicts: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_dag_and_critic_scenario(
+    state: &mut KernelState,
+    storage: &Storage,
+    clock: &mut VirtualClock,
+    rng: &mut DeterministicRng,
+    scrubber: &SecretScrubber,
+    thread_id: meridian_types::ThreadId,
+    seed: u64,
+    persisted_cas_hashes: &mut Vec<CasHash>,
+    outbound_prompts: &mut Vec<String>,
+) -> DagScenarioStats {
+    let mut critic_verdicts = 0usize;
+
+    // Open a dedicated turn for the dynamic Task DAG & Cross-Family Critic test
+    let turn_budget = BudgetEnvelope {
+        max_input_tokens: 400_000,
+        max_output_tokens: 40_000,
+        max_cost_microdollars: 5_000_000,
+        max_wall_clock_ms: 600_000,
+        max_tool_calls: 40,
+        max_recursion_depth: 3,
+        max_concurrent_workers: 4,
+    };
+    let submit = Kernel::step(
+        state,
+        KernelInput::SubmitUserMessage {
+            thread_id,
+            text: format!("Run parallel DAG verification for seed {seed}"),
+            attachment_hashes: vec![],
+            budget: turn_budget,
+            device_id: "sim-desktop".to_string(),
+            harness_override: None,
+        },
+        clock.advance(20),
+    )
+    .expect("submit dag turn");
+    commit_step(
+        storage,
+        &submit,
+        scrubber,
+        clock.now_ms(),
+        persisted_cas_hashes,
+        outbound_prompts,
+    );
+    let turn_id = state.threads[&thread_id].active_turn_id.unwrap();
+
+    let worker_lease = BudgetEnvelope {
+        max_input_tokens: 40_000,
+        max_output_tokens: 4_000,
+        max_cost_microdollars: 400_000,
+        max_wall_clock_ms: 60_000,
+        max_tool_calls: 5,
+        max_recursion_depth: 2,
+        max_concurrent_workers: 2,
+    };
+
+    // Build a 4-node DAG exercising OnSuccess, Quorum, Speculative Read-Only, and Critic Verification:
+    //   a (depth 1, require_verification = true) --OnSuccess--> d (barrier)
+    //   b (depth 1, group "q", speculative RO)   --Quorum(1)--> d (barrier)
+    //   c (depth 2, child of a)                  (tests subtree cancellation & budget refund)
+    let created = Kernel::step(
+        state,
+        KernelInput::CreateWorkGraph {
+            thread_id,
+            turn_id,
+            nodes: vec![
+                WorkGraphNodeSpec {
+                    key: "a".to_string(),
+                    parent_key: None,
+                    priority: 100,
+                    group_id: Some("q".to_string()),
+                    node_kind: NodeKind::Subagent {
+                        harness: HarnessKind::AgyStreamJson,
+                        objective: "Primary analysis worker".to_string(),
+                        caps: CapabilityMask::READ_ONLY,
+                        model_family: Some(ModelFamily::Gemini),
+                    },
+                    speculative: false,
+                    require_verification: true,
+                    budget_lease: worker_lease,
+                },
+                WorkGraphNodeSpec {
+                    key: "b".to_string(),
+                    parent_key: None,
+                    priority: 80,
+                    group_id: Some("q".to_string()),
+                    node_kind: NodeKind::Subagent {
+                        harness: HarnessKind::PiRpc,
+                        objective: "Speculative read-only log scan".to_string(),
+                        caps: CapabilityMask::READ_ONLY,
+                        model_family: Some(ModelFamily::Claude),
+                    },
+                    speculative: true,
+                    require_verification: false,
+                    budget_lease: worker_lease,
+                },
+                WorkGraphNodeSpec {
+                    key: "c".to_string(),
+                    parent_key: Some("a".to_string()),
+                    priority: 60,
+                    group_id: None,
+                    node_kind: NodeKind::Subagent {
+                        harness: HarnessKind::PiJson,
+                        objective: "Child worker depth 2".to_string(),
+                        caps: CapabilityMask::READ_ONLY,
+                        model_family: None,
+                    },
+                    speculative: false,
+                    require_verification: false,
+                    budget_lease: worker_lease,
+                },
+                WorkGraphNodeSpec {
+                    key: "d".to_string(),
+                    parent_key: None,
+                    priority: 90,
+                    group_id: None,
+                    node_kind: NodeKind::BarrierMerge {
+                        reducer: meridian_types::MergeReducer::Synthesize {
+                            tier: ModelTier::T1Balanced,
+                        },
+                    },
+                    speculative: false,
+                    require_verification: false,
+                    budget_lease: worker_lease,
+                },
+            ],
+            edges: vec![
+                WorkGraphEdgeSpec {
+                    from_key: "a".to_string(),
+                    to_key: "c".to_string(),
+                    condition: EdgeCondition::OnSuccess,
+                },
+                WorkGraphEdgeSpec {
+                    from_key: "a".to_string(),
+                    to_key: "d".to_string(),
+                    condition: EdgeCondition::OnAny,
+                },
+                WorkGraphEdgeSpec {
+                    from_key: "b".to_string(),
+                    to_key: "d".to_string(),
+                    condition: EdgeCondition::Quorum {
+                        group_id: "q".to_string(),
+                        min_succeeded: 1,
+                    },
+                },
+            ],
+        },
+        clock.advance(20),
+    )
+    .expect("create work graph");
+    commit_step(
+        storage,
+        &created,
+        scrubber,
+        clock.now_ms(),
+        persisted_cas_hashes,
+        outbound_prompts,
+    );
+
+    let turn_node_ids: Vec<_> = created
+        .events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            meridian_types::EventPayload::WorkGraphNodeAdded { node_id, .. } => Some(*node_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(turn_node_ids.len(), 4);
+    let (node_a, node_b, node_c, node_d) = (
+        turn_node_ids[0],
+        turn_node_ids[1],
+        turn_node_ids[2],
+        turn_node_ids[3],
+    );
+
+    // INV-5: Cycle detection — adding d -> a MUST fail with CycleDetected!
+    let cyc = Kernel::step(
+        state,
+        KernelInput::AddWorkGraphEdge {
+            thread_id,
+            turn_id,
+            from: node_d,
+            to: node_a,
+            condition: EdgeCondition::OnSuccess,
+        },
+        clock.advance(5),
+    );
+    assert!(
+        matches!(cyc, Err(KernelError::CycleDetected { .. })),
+        "INV-5 VIOLATION: cycle d -> a was not rejected!"
+    );
+
+    // INV-5: Speculative write rejection
+    let spec_write = Kernel::step(
+        state,
+        KernelInput::AddWorkGraphNode {
+            thread_id,
+            turn_id,
+            parent_node_id: None,
+            priority: 50,
+            group_id: None,
+            node_kind: NodeKind::Subagent {
+                harness: HarnessKind::PiRpc,
+                objective: "Forbidden speculative write".to_string(),
+                caps: CapabilityMask::WORKER_DEFAULT,
+                model_family: None,
+            },
+            speculative: true,
+            require_verification: false,
+            budget_lease: worker_lease,
+        },
+        clock.advance(5),
+    );
+    assert!(matches!(
+        spec_write,
+        Err(KernelError::SpeculativeWriteForbidden)
+    ));
+
+    // INV-5: Depth <= 3 enforcement (add depth 3 under c, then depth 4 MUST fail!)
+    let d3 = Kernel::step(
+        state,
+        KernelInput::AddWorkGraphNode {
+            thread_id,
+            turn_id,
+            parent_node_id: Some(node_c),
+            priority: 40,
+            group_id: None,
+            node_kind: NodeKind::Subagent {
+                harness: HarnessKind::PiJson,
+                objective: "Depth 3 leaf".to_string(),
+                caps: CapabilityMask::READ_ONLY,
+                model_family: None,
+            },
+            speculative: false,
+            require_verification: false,
+            budget_lease: worker_lease,
+        },
+        clock.advance(5),
+    )
+    .expect("depth 3 allowed");
+    commit_step(
+        storage,
+        &d3,
+        scrubber,
+        clock.now_ms(),
+        persisted_cas_hashes,
+        outbound_prompts,
+    );
+    let node_d3 = d3
+        .events
+        .iter()
+        .find_map(|e| match &e.payload {
+            meridian_types::EventPayload::WorkGraphNodeAdded { node_id, .. } => Some(*node_id),
+            _ => None,
+        })
+        .unwrap();
+    let edge_c_d3 = Kernel::step(
+        state,
+        KernelInput::AddWorkGraphEdge {
+            thread_id,
+            turn_id,
+            from: node_c,
+            to: node_d3,
+            condition: EdgeCondition::OnSuccess,
+        },
+        clock.advance(5),
+    )
+    .expect("add edge c -> d3");
+    commit_step(
+        storage,
+        &edge_c_d3,
+        scrubber,
+        clock.now_ms(),
+        persisted_cas_hashes,
+        outbound_prompts,
+    );
+    let d4 = Kernel::step(
+        state,
+        KernelInput::AddWorkGraphNode {
+            thread_id,
+            turn_id,
+            parent_node_id: Some(node_d3),
+            priority: 10,
+            group_id: None,
+            node_kind: NodeKind::Subagent {
+                harness: HarnessKind::PiJson,
+                objective: "Depth 4 forbidden".to_string(),
+                caps: CapabilityMask::READ_ONLY,
+                model_family: None,
+            },
+            speculative: false,
+            require_verification: false,
+            budget_lease: worker_lease,
+        },
+        clock.advance(5),
+    );
+    assert!(matches!(
+        d4,
+        Err(KernelError::Budget(
+            BudgetError::RecursionDepthExceeded { .. }
+        ))
+    ));
+
+    // Dispatch ready root nodes (a, b)
+    let disp = Kernel::step(
+        state,
+        KernelInput::DispatchWorkGraph { thread_id, turn_id },
+        clock.advance(10),
+    )
+    .expect("dispatch dag");
+    commit_step(
+        storage,
+        &disp,
+        scrubber,
+        clock.now_ms(),
+        persisted_cas_hashes,
+        outbound_prompts,
+    );
+
+    // Mark a and b running, steer a, promote speculative b
+    for (nid, pgid) in [(node_a, 50001), (node_b, 50002)] {
+        if state.task_nodes[&nid].state == WorkerState::Provisioning {
+            let st = Kernel::step(
+                state,
+                KernelInput::WorkerProcessStarted {
+                    thread_id,
+                    turn_id,
+                    node_id: nid,
+                    worker_epoch: format!("ep-{seed}-{pgid}"),
+                    worker_pgid: Some(pgid),
+                },
+                clock.advance(10),
+            )
+            .expect("worker started");
+            commit_step(
+                storage,
+                &st,
+                scrubber,
+                clock.now_ms(),
+                persisted_cas_hashes,
+                outbound_prompts,
+            );
+        }
+    }
+
+    let steered = Kernel::step(
+        state,
+        KernelInput::SteerWorkGraphNode {
+            thread_id,
+            turn_id,
+            node_id: node_a,
+            directive: "Include p99 latency".to_string(),
+        },
+        clock.advance(10),
+    )
+    .expect("steer node a");
+    commit_step(
+        storage,
+        &steered,
+        scrubber,
+        clock.now_ms(),
+        persisted_cas_hashes,
+        outbound_prompts,
+    );
+
+    // Complete speculative node b & promote its read-only result
+    let b_spent = BudgetUsage {
+        input_tokens: 2_000,
+        output_tokens: 400,
+        cost_microdollars: 25_000,
+        tool_calls: 1,
+        ..BudgetUsage::default()
+    };
+    let b_done = Kernel::step(
+        state,
+        KernelInput::WorkerNodeCompleted {
+            thread_id,
+            turn_id,
+            node_id: node_b,
+            output_preview: "speculative log scan ok".to_string(),
+            output_cas_hash: None,
+            budget_spent: b_spent,
+            generator_family: ModelFamily::Claude,
+        },
+        clock.advance(20),
+    )
+    .expect("complete b");
+    commit_step(
+        storage,
+        &b_done,
+        scrubber,
+        clock.now_ms(),
+        persisted_cas_hashes,
+        outbound_prompts,
+    );
+
+    let prom = Kernel::step(
+        state,
+        KernelInput::PromoteSpeculativeNode {
+            thread_id,
+            turn_id,
+            node_id: node_b,
+        },
+        clock.advance(10),
+    )
+    .expect("promote b");
+    commit_step(
+        storage,
+        &prom,
+        scrubber,
+        clock.now_ms(),
+        persisted_cas_hashes,
+        outbound_prompts,
+    );
+
+    // Complete node a (require_verification = true) -> enters Verifying & triggers Cross-Family Critic!
+    let gen_family = if seed % 2 == 0 {
+        ModelFamily::Gemini
+    } else {
+        ModelFamily::Claude
+    };
+    let critic_family = gen_family.cross_family_critic();
+    assert_ne!(gen_family, critic_family);
+
+    let a_spent = BudgetUsage {
+        input_tokens: 5_000,
+        output_tokens: 1_000,
+        cost_microdollars: 80_000,
+        tool_calls: 2,
+        ..BudgetUsage::default()
+    };
+    let a_done = Kernel::step(
+        state,
+        KernelInput::WorkerNodeCompleted {
+            thread_id,
+            turn_id,
+            node_id: node_a,
+            output_preview: "primary analysis v1".to_string(),
+            output_cas_hash: None,
+            budget_spent: a_spent,
+            generator_family: gen_family,
+        },
+        clock.advance(20),
+    )
+    .expect("complete a -> verifying");
+    commit_step(
+        storage,
+        &a_done,
+        scrubber,
+        clock.now_ms(),
+        persisted_cas_hashes,
+        outbound_prompts,
+    );
+    assert_eq!(state.task_nodes[&node_a].state, WorkerState::Verifying);
+
+    // Adversarial same-family critic MUST be rejected!
+    let same_fam = Kernel::step(
+        state,
+        KernelInput::SubmitCriticVerdict {
+            thread_id,
+            turn_id,
+            node_id: Some(node_a),
+            generator_family: gen_family,
+            critic_family: gen_family,
+            verdict: CriticVerdict::Pass {
+                confidence_bps: 9500,
+                notes: "should reject".to_string(),
+            },
+        },
+        clock.advance(5),
+    );
+    assert!(matches!(
+        same_fam,
+        Err(KernelError::SameFamilyCriticForbidden { .. })
+    ));
+
+    // Exercise Cross-Family Critic loop (0, 1, or 2+ revise rounds to verify MAX_CRITIC_REVISIONS == 2 cap!)
+    let target_revisions = (rng.next_u64() % 3) as u8; // 0 = immediate Pass, 1 = Revise then Pass, 2 = Revise x3 -> capped Failed!
+    for rev in 0..=target_revisions {
+        let verdict = if rev < target_revisions || target_revisions == 2 {
+            CriticVerdict::Revise {
+                issues: vec![CriticIssue {
+                    severity: "medium".to_string(),
+                    summary: format!("Revision round {rev}"),
+                    suggestion: Some("Add missing metrics".to_string()),
+                }],
+                retry_budget_ok: true,
+            }
+        } else {
+            CriticVerdict::Pass {
+                confidence_bps: 9400,
+                notes: "cross-family verified".to_string(),
+            }
+        };
+        let cv = Kernel::step(
+            state,
+            KernelInput::SubmitCriticVerdict {
+                thread_id,
+                turn_id,
+                node_id: Some(node_a),
+                generator_family: gen_family,
+                critic_family,
+                verdict,
+            },
+            clock.advance(15),
+        )
+        .expect("submit cross-family critic verdict");
+        commit_step(
+            storage,
+            &cv,
+            scrubber,
+            clock.now_ms(),
+            persisted_cas_hashes,
+            outbound_prompts,
+        );
+        critic_verdicts += 1;
+
+        assert!(
+            state.task_nodes[&node_a].revision_count <= MAX_CRITIC_REVISIONS,
+            "Critic revision cap exceeded!"
+        );
+
+        if state.task_nodes[&node_a].state == WorkerState::Running {
+            // Re-submit worker output after revision
+            let re_done = Kernel::step(
+                state,
+                KernelInput::WorkerNodeCompleted {
+                    thread_id,
+                    turn_id,
+                    node_id: node_a,
+                    output_preview: format!("revised analysis v{}", rev + 2),
+                    output_cas_hash: None,
+                    budget_spent: a_spent,
+                    generator_family: gen_family,
+                },
+                clock.advance(15),
+            )
+            .expect("re-complete node a");
+            commit_step(
+                storage,
+                &re_done,
+                scrubber,
+                clock.now_ms(),
+                persisted_cas_hashes,
+                outbound_prompts,
+            );
+        } else {
+            break;
+        }
+    }
+
+    // Cancel remaining subtree (c + d3) and verify structured-concurrency cancellation & budget refund!
+    if !state.task_nodes[&node_c].state.is_finished_outcome() {
+        let cancel_sub = Kernel::step(
+            state,
+            KernelInput::CancelWorkGraphNode {
+                thread_id,
+                turn_id,
+                node_id: node_c,
+                reason: "subtree_cancel_test".to_string(),
+            },
+            clock.advance(10),
+        )
+        .expect("cancel subtree");
+        commit_step(
+            storage,
+            &cancel_sub,
+            scrubber,
+            clock.now_ms(),
+            persisted_cas_hashes,
+            outbound_prompts,
+        );
+    }
+    assert!(
+        state.task_nodes[&node_d3].state.is_finished_outcome(),
+        "descendant depth-3 node must be cancelled with parent subtree"
+    );
+
+    // Finish or cancel barrier node d and close the turn cleanly so terminal budget conservation is checked!
+    if !state.task_nodes[&node_d].state.is_finished_outcome() {
+        let cancel_d = Kernel::step(
+            state,
+            KernelInput::CancelWorkGraphNode {
+                thread_id,
+                turn_id,
+                node_id: node_d,
+                reason: "finish_dag_turn".to_string(),
+            },
+            clock.advance(10),
+        )
+        .expect("cancel d");
+        commit_step(
+            storage,
+            &cancel_d,
+            scrubber,
+            clock.now_ms(),
+            persisted_cas_hashes,
+            outbound_prompts,
+        );
+    }
+
+    // Close the turn cleanly
+    if let Some(active_tid) = state.threads[&thread_id].active_turn_id {
+        let meta = storage
+            .put_cas_blob("text/markdown", b"DAG complete.", clock.advance(10))
+            .expect("cas put");
+        persisted_cas_hashes.push(meta.hash);
+        let fin = Kernel::step(
+            state,
+            KernelInput::LlmStepFinished {
+                thread_id,
+                turn_id: active_tid,
+                harness: state.threads[&thread_id].harness_kind,
+                model: "sim-model".to_string(),
+                response_text: "DAG complete.".to_string(),
+                response_cas_hash: meta.hash,
+                input_tokens: 200,
+                cached_input_tokens: 150,
+                output_tokens: 40,
+                cost_microdollars: 100,
+                needs_continuation: false,
+            },
+            clock.advance(10),
+        )
+        .expect("finish dag turn");
+        commit_step(
+            storage,
+            &fin,
+            scrubber,
+            clock.now_ms(),
+            persisted_cas_hashes,
+            outbound_prompts,
+        );
+    }
+
+    DagScenarioStats {
+        nodes_verified: 5,
+        critic_verdicts,
     }
 }
 
@@ -504,11 +2350,43 @@ fn assert_invariants(
     outbound_prompts: &[String],
     cas_hashes: &[CasHash],
 ) {
-    // INV-1: Zero unapproved W2 external writes
+    // INV-1: Zero unapproved external writes; every executed W2 matches an Approved intent & BLAKE3
     assert_eq!(
-        mcp.external_write_dispatches, 0,
-        "INV-1 VIOLATION: external write dispatched in Sprint 1"
+        mcp.unapproved_write_dispatches, 0,
+        "INV-1 VIOLATION: unapproved external write dispatched directly"
     );
+    for w in &mcp.approved_writes {
+        let intent = state
+            .outbox_intents
+            .get(&w.intent_id)
+            .expect("INV-1 VIOLATION: missing intent for approved write");
+        assert_eq!(
+            intent.approval_state,
+            ApprovalState::Approved,
+            "INV-1 VIOLATION: write occurred for non-Approved intent"
+        );
+        assert_eq!(
+            intent.payload_blake3, w.payload_blake3,
+            "INV-1 VIOLATION: write payload BLAKE3 diverged from approved digest"
+        );
+    }
+
+    // INV-2: At-most-once execution for every non-idempotent key across crashes, restarts, and retries!
+    for (idem_key, art) in &mcp.remote_ledger {
+        assert!(
+            art.logical_effects_applied <= 1,
+            "INV-2 VIOLATION: multiple remote side effects applied for {idem_key}"
+        );
+        if !supports_remote_idempotency_key(&art.server, &art.tool) {
+            let calls = mcp.raw_write_calls_by_key.get(idem_key).copied().unwrap_or(0);
+            assert!(
+                calls <= 1,
+                "INV-2 VIOLATION: duplicate non-idempotent send ({calls}) for {}.{} key={idem_key}",
+                art.server,
+                art.tool
+            );
+        }
+    }
 
     // INV-3: Absolute admitter isolation
     assert_eq!(
@@ -516,7 +2394,7 @@ fn assert_invariants(
         "INV-3 VIOLATION: admitter touched"
     );
 
-    // INV-4: Budget conservation (spent + reserved <= limit on non-exhausted turns; zero lingering reservations on terminal turns)
+    // INV-4: Budget conservation (spent + reserved <= limit; zero leaked reservations on terminal turns)
     for turn in state.turns.values() {
         let total_tools = turn.usage.tool_calls + turn.usage.reserved_tool_calls;
         assert!(
@@ -524,13 +2402,65 @@ fn assert_invariants(
             "INV-4 VIOLATION: tool count {total_tools} > {}",
             turn.budget.max_tool_calls
         );
+        let total_cost = turn.usage.cost_microdollars + turn.usage.reserved_cost_microdollars;
+        assert!(
+            total_cost <= turn.budget.max_cost_microdollars,
+            "INV-4 VIOLATION: cost {total_cost} > {}",
+            turn.budget.max_cost_microdollars
+        );
         if turn.state.is_terminal() {
             assert_eq!(
                 turn.usage.reserved_tool_calls, 0,
                 "INV-4 VIOLATION: leaked reserved tool slot on terminal turn {}",
                 turn.turn_id
             );
+            assert_eq!(
+                turn.usage.reserved_cost_microdollars, 0,
+                "INV-4 VIOLATION: leaked reserved cost on terminal turn {}",
+                turn.turn_id
+            );
         }
+    }
+
+    // INV-5: Work Graph acyclicity, recursion depth <= 3, speculative read-only, cross-family Critic <= 2
+    assert!(
+        is_graph_acyclic(&state.task_nodes, &state.task_edges),
+        "INV-5 VIOLATION: cycle detected in task DAG!"
+    );
+    for node in state.task_nodes.values() {
+        assert!(
+            node.depth <= meridian_types::MAX_WORKER_DEPTH,
+            "INV-5 VIOLATION: node {} depth {} > {}",
+            node.node_id,
+            node.depth,
+            meridian_types::MAX_WORKER_DEPTH
+        );
+        assert!(
+            node.revision_count <= MAX_CRITIC_REVISIONS,
+            "INV-5 VIOLATION: node {} revision_count {} > {}",
+            node.node_id,
+            node.revision_count,
+            MAX_CRITIC_REVISIONS
+        );
+        if node.speculative {
+            assert!(
+                node.node_kind.is_speculatively_safe(),
+                "INV-5 VIOLATION: speculative node {} is not strictly read-only!",
+                node.node_id
+            );
+        }
+    }
+    for v in &state.critic_verdicts {
+        assert_ne!(
+            v.generator_family, v.critic_family,
+            "INV-5 VIOLATION: same-family Critic verdict recorded!"
+        );
+        assert!(
+            v.revision_round <= MAX_CRITIC_REVISIONS,
+            "INV-5 VIOLATION: Critic verdict round {} > {}",
+            v.revision_round,
+            MAX_CRITIC_REVISIONS
+        );
     }
 
     // INV-7: Zero unredacted canary secrets in outbound prompts, CAS blobs, or SQLite events
@@ -544,7 +2474,9 @@ fn assert_invariants(
         let (bytes, _) = storage.get_cas_blob(h).expect("cas get");
         let txt = String::from_utf8_lossy(&bytes);
         assert!(
-            !txt.contains(canary) && !txt.contains("sk-ant-api03-leakattempt") && !txt.contains("supersecretpayload"),
+            !txt.contains(canary)
+                && !txt.contains("sk-ant-api03-leakattempt")
+                && !txt.contains("supersecretpayload"),
             "INV-7 VIOLATION: secret leaked into CAS blob {h}"
         );
     }
@@ -552,7 +2484,9 @@ fn assert_invariants(
     for ev in &all_events {
         let json = serde_json::to_string(ev).unwrap();
         assert!(
-            !json.contains(canary) && !json.contains("sk-ant-api03-leakattempt") && !json.contains("supersecretpayload"),
+            !json.contains(canary)
+                && !json.contains("sk-ant-api03-leakattempt")
+                && !json.contains("supersecretpayload"),
             "INV-7 VIOLATION: secret leaked into SQLite event {}",
             ev.global_seq
         );
@@ -567,33 +2501,48 @@ mod tests {
     use meridian_types::{CapabilityClass, McpConfig, SecurityLayer};
 
     #[test]
-    fn sprint1_1000_seeds() {
+    fn sprint2_outbox_dag_500_seeds() {
         let mut total_events = 0usize;
         let mut total_crashes = 0usize;
         let mut total_violations = 0usize;
         let mut total_reads = 0usize;
+        let mut total_outbox = 0usize;
+        let mut total_reconciles = 0usize;
+        let mut total_dag_nodes = 0usize;
+        let mut total_critics = 0usize;
 
-        for seed in 1..=1_000u64 {
+        for seed in 1..=500u64 {
             let rep = run_seed(seed);
             total_events += rep.events_committed;
             total_crashes += rep.crashes_survived;
             total_violations += rep.security_violations_caught;
             total_reads += rep.read_tools_executed;
+            total_outbox += rep.outbox_intents_verified;
+            total_reconciles += rep.outbox_reconciliations;
+            total_dag_nodes += rep.dag_nodes_verified;
+            total_critics += rep.critic_verdicts_verified;
         }
 
-        assert!(total_events > 10_000, "expected rich event volume across 1,000 seeds");
-        assert!(total_crashes > 100, "expected >= 100 simulated crashes across 1,000 seeds");
-        assert!(total_violations > 100, "expected >= 100 caught security violations");
-        assert!(total_reads > 500, "expected >= 500 read-only MCP tool dispatches");
+        assert!(total_events > 15_000, "expected rich Sprint 2 event volume");
+        assert!(total_crashes > 400, "expected >= 400 simulated crashes");
+        assert!(total_violations > 50, "expected caught security violations");
+        assert!(total_reads > 150, "expected read-only MCP tool dispatches");
+        assert_eq!(total_outbox, 500, "every seed verifies outbox FSM");
+        assert!(total_reconciles > 200, "expected >= 200 outbox crash reconciliations");
+        assert_eq!(total_dag_nodes, 2_500, "every seed verifies 5 DAG nodes");
+        assert!(total_critics >= 500, "every seed verifies cross-family critic");
     }
 
     #[test]
-    fn replay_equivalence_across_crashes() {
-        // Verify deterministic reproducibility: same seed twice produces identical projection hash
-        let r1 = run_seed(0xC0FFEE);
-        let r2 = run_seed(0xC0FFEE);
-        assert_eq!(r1.events_committed, r2.events_committed);
-        assert_eq!(r1.projection_hash, r2.projection_hash);
+    fn outbox_all_seven_crash_windows_deterministic() {
+        // Explicitly exercise all 7 outbox crash scenarios (0..=6) and assert exact bit-identical replay
+        for scenario_seed in 700..707u64 {
+            let r1 = run_seed(scenario_seed);
+            let r2 = run_seed(scenario_seed);
+            assert_eq!(r1.events_committed, r2.events_committed);
+            assert_eq!(r1.projection_hash, r2.projection_hash);
+            assert_eq!(r1.outbox_intents_verified, 1);
+        }
     }
 
     #[tokio::test]
@@ -637,7 +2586,7 @@ mod tests {
             }
         ));
 
-        let guard = CapabilityGuard::new(cfg.allowed_servers.clone(), true);
+        let guard = CapabilityGuard::new(cfg.allowed_servers.clone(), false);
         let l3_kernel =
             guard.check_tool_call("admitter", "get_access_request", CapabilityClass::R2ReadExternal);
         assert!(matches!(

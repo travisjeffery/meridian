@@ -1,4 +1,4 @@
-use crate::process::{STRIPPED_ENV_VARS, kill_process_group_and_reap};
+use crate::process::{apply_isolated_env, kill_process_group_and_reap};
 use crate::{AgentHarness, HarnessCapabilities, HarnessError, HarnessEvent, StepRequest, StepUsage};
 use async_trait::async_trait;
 use meridian_types::{HarnessKind, SecretScrubber};
@@ -128,15 +128,13 @@ impl AgentHarness for AgyStreamJsonHarness {
 
         let _ = std::fs::create_dir_all(&req.scratch_cwd);
         let mut cmd = Command::new(&self.binary);
+        apply_isolated_env(&mut cmd);
         cmd.args(&args)
             .current_dir(&req.scratch_cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        for var in STRIPPED_ENV_VARS {
-            cmd.env_remove(var);
-        }
         #[cfg(unix)]
         {
             cmd.process_group(0);
@@ -146,6 +144,14 @@ impl AgentHarness for AgyStreamJsonHarness {
             binary: self.binary.clone(),
             source,
         })?;
+        if let Some(pid) = child.id() {
+            let _ = tx
+                .send(HarnessEvent::ProcessSpawned {
+                    pid,
+                    pgid: pid as i64,
+                })
+                .await;
+        }
 
         let stdout = child
             .stdout
@@ -357,15 +363,13 @@ impl AgentHarness for AgyAcpHarness {
         let _ = std::fs::create_dir_all(&req.scratch_cwd);
 
         let mut cmd = Command::new(&self.binary);
+        apply_isolated_env(&mut cmd);
         cmd.args(&args)
             .current_dir(&req.scratch_cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        for var in STRIPPED_ENV_VARS {
-            cmd.env_remove(var);
-        }
         #[cfg(unix)]
         {
             cmd.process_group(0);
@@ -375,6 +379,14 @@ impl AgentHarness for AgyAcpHarness {
             binary: self.binary.clone(),
             source,
         })?;
+        if let Some(pid) = child.id() {
+            let _ = tx
+                .send(HarnessEvent::ProcessSpawned {
+                    pid,
+                    pgid: pid as i64,
+                })
+                .await;
+        }
 
         let mut stdin = child
             .stdin
@@ -534,6 +546,7 @@ mod tests {
             model_override: None,
             timeout_secs: 30,
             scratch_cwd: PathBuf::from("/tmp"),
+            capability_mask: meridian_types::CapabilityMask::READ_ONLY,
         };
         let args = h.build_args(&req);
         assert!(!args.iter().any(|a| a.contains("dangerously-skip-permissions")));

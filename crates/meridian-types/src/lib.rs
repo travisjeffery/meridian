@@ -1,21 +1,34 @@
 pub mod budget;
+pub mod canonical;
 pub mod config;
+pub mod dag;
 pub mod events;
 pub mod fsm;
 pub mod ids;
+pub mod notify;
 pub mod scrub;
 
 pub use budget::{BudgetEnvelope, BudgetError, BudgetUsage};
+pub use canonical::{
+    canonical_json_bytes, canonical_json_string, canonicalize_json_str, derive_idempotency_key,
+    is_high_risk_action, supports_remote_idempotency_key,
+};
 pub use config::{
     AuthConfig, ConfigError, DEFAULT_ALLOWED_SERVERS, FORBIDDEN_SERVERS, HarnessConfig, McpConfig,
     MeridianConfig, ServerConfig, is_forbidden_server, normalize_server_name,
 };
+pub use dag::{
+    CapabilityMask, CriticIssue, CriticVerdict, DeadLetterResolution, EdgeCondition,
+    MAX_CRITIC_REVISIONS, MAX_WORKER_DEPTH, MergeReducer, ModelFamily, NodeKind, ReconcileOutcome,
+    ToolInvocationSpec,
+};
 pub use events::{EventActor, EventEnvelope, EventPayload, SecurityLayer};
 pub use fsm::{ApprovalState, OutboxState, ToolState, TurnState, WorkerState};
 pub use ids::{
-    CallId, CasHash, EventId, MessageId, NodeId, OutboxIntentId, ThreadId, TimestampMs, TraceId,
-    TurnId,
+    CallId, CasHash, EventId, LeaseId, MessageId, NodeId, NotificationId, OutboxIntentId,
+    ThreadId, TimestampMs, TraceId, TurnId,
 };
+pub use notify::{NotificationPolicyConfig, NotificationUrgency};
 pub use scrub::SecretScrubber;
 
 use serde::{Deserialize, Serialize};
