@@ -14,6 +14,7 @@
     listApprovals,
     listArtifacts,
     listMemoryProposals,
+    listNotifications,
     listReflectorProposals,
     listThreads,
     reportDesktopPresence,
@@ -34,6 +35,7 @@
     HarnessKind,
     HealthResponse,
     KvCacheTelemetry,
+    NotificationRecord,
     OutboxIntentRecord,
     ProvenanceSlice,
     ReflectorProposalRecord,
@@ -70,6 +72,7 @@
   // Inbox state
   let approvals = $state<OutboxIntentRecord[]>([]);
   let leases = $state<CapabilityLeaseRecord[]>([]);
+  let inboxNotifications = $state<NotificationRecord[]>([]);
   let highlightedIntentId = $state<string | null>(null);
   let webauthnEnrolled = $state(false);
 
@@ -321,6 +324,14 @@
     }
   }
 
+  async function refreshNotifications() {
+    try {
+      inboxNotifications = await listNotifications();
+    } catch {
+      // non-fatal if notifications endpoint unavailable
+    }
+  }
+
   async function refreshInbox() {
     try {
       const res = await listApprovals();
@@ -329,6 +340,7 @@
     } catch {
       // keep previous snapshot on transient failure
     }
+    void refreshNotifications();
   }
 
   async function refreshWork() {
@@ -665,6 +677,20 @@
             body: frame.notification.body,
             route: frame.notification.route,
           };
+          inboxNotifications = [
+            {
+              notification_id: `live-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+              urgency: frame.notification.urgency ?? 'p2_digest',
+              channel: 'inline',
+              title: frame.notification.title,
+              body: frame.notification.body,
+              route: frame.notification.route ?? null,
+              dedup_key: '',
+              status: 'delivered',
+              created_at_ms: Date.now(),
+            },
+            ...inboxNotifications.slice(0, 49),
+          ];
         }
         break;
       }
@@ -1125,6 +1151,7 @@
         <InboxView
           {approvals}
           {leases}
+          notifications={inboxNotifications}
           {reflectorProposals}
           {highlightedIntentId}
           vapidPublicKey={health?.vapid_public_key ?? ''}

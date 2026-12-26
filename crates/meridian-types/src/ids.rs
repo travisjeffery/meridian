@@ -65,6 +65,7 @@ define_ulid_id!(ProactiveRunId);
 define_ulid_id!(ArtifactId);
 define_ulid_id!(FeedbackId);
 define_ulid_id!(ReflectorProposalId);
+define_ulid_id!(WatchId);
 
 /// Content-addressed BLAKE3-256 digest.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

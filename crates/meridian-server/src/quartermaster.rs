@@ -765,6 +765,16 @@ async fn post_qm_dispatch(State(state): State<AppState>, Json(raw_body): Json<Va
     let action = QuartermasterAction::Dispatch(dispatch_req.clone());
     match state.runtime.quartermaster().execute_action(&action).await {
         Ok(res) => {
+            state
+                .runtime
+                .watches()
+                .register_auto_quartermaster_dispatch(
+                    &state.runtime,
+                    &staged.id,
+                    thread_id,
+                    res.data.as_ref(),
+                    runtime::now_ms(),
+                );
             if let Some(tid) = thread_id {
                 let user_text = req
                     .source_command

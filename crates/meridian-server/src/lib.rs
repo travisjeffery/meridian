@@ -2,6 +2,8 @@ pub mod quartermaster;
 pub mod runtime;
 pub mod sprint3;
 pub mod sprint4;
+pub mod watch;
+pub mod web_tools;
 pub mod webauthn;
 
 pub use quartermaster::{QuartermasterBridge, QuartermasterError, QuartermasterExecResult};
@@ -10,6 +12,8 @@ pub use runtime::{
     WorkSnapshot,
 };
 pub use sprint3::{AtlasServices, WakeBudgetSnapshot};
+pub use watch::{RegisterWatchRequest, WatchError, WatchPollOutcome, WatchProvider, WatchService};
+pub use web_tools::{WebFetchResult, WebSearchHit, WebSearchResult, WebToolError, WebToolsService};
 pub use webauthn::{
     RegistrationFinishRequest, RegistrationStartResponse, StepUpFinishRequest,
     StepUpFinishResponse, StepUpStartResponse, WebAuthnError, WebAuthnManager,
@@ -180,6 +184,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/mcp/call", post(post_mcp_call))
         .route("/cas/{hash}", get(get_cas_blob));
     let api = quartermaster::attach_quartermaster_routes(api);
+    let api = web_tools::attach_web_routes(api);
+    let api = watch::attach_watch_routes(api);
     let api = sprint3::attach_sprint3_routes(api);
     let api = sprint4::attach_sprint4_routes(api);
 

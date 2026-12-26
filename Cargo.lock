@@ -1499,6 +1499,7 @@ dependencies = [
  "meridian-types",
  "mime_guess",
  "p256",
+ "reqwest",
  "rusqlite",
  "rust-embed",
  "serde",

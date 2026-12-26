@@ -20,7 +20,7 @@ use meridian_memory::{
     BiTemporalSearchParams, McpMuxMemoryReadOnlySource, MemoryGraph, RecordClaimInput,
     SubmitProposalInput, build_embedder,
 };
-use meridian_notify::{NotificationRequest, PushSubscriptionTarget, is_in_quiet_hours};
+use meridian_notify::is_in_quiet_hours;
 use meridian_storage::Storage;
 use meridian_types::{
     BudgetEnvelope, CadenceId, CadenceSpec, CapabilityClass, CapabilityMask, ClaimId, EntityKind,
@@ -28,7 +28,7 @@ use meridian_types::{
     MeridianConfig, MisfirePolicy, ModelTier, NotificationUrgency, ProactiveRunId,
     ProactiveRunRecord, ProposalId, QuietHoursPolicy, RecallCasRequest, ScheduleExpr, SentinelId,
     SentinelPredicate, SentinelProbeKind, SentinelSnooze, SentinelSpec, ThreadId, TimestampMs,
-    is_forbidden_server, normalize_server_name,
+    WatchId, WatchStatus, is_forbidden_server, normalize_server_name,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -42,6 +42,8 @@ use tracing::{debug, info, warn};
 pub enum WheelJob {
     Cadence { cadence_id: CadenceId },
     Sentinel { sentinel_id: SentinelId },
+    Watch { watch_id: WatchId },
+    WatchCatchup,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -286,10 +288,93 @@ impl AtlasServices {
                 );
             }
         }
+
+        // Hydrate active persisted Watches into the Timing Wheel so watches survive restarts
+        let watch_cfg = config.effective_watches_config();
+        if watch_cfg.enabled {
+            if let Ok(active_watches) = storage.list_watches(None, Some(WatchStatus::Active)) {
+                for w in active_watches {
+                    let interval_ms = (w.poll_interval_secs.max(1) as i64) * 1_000;
+                    let next_poll = match w.last_polled_at_ms {
+                        Some(last) => last.saturating_add(interval_ms).max(now_ms + 1_000),
+                        None => now_ms.saturating_add(interval_ms.min(5_000)),
+                    }
+                    .min(w.expires_at_ms.max(now_ms + 200));
+                    let key = format!("watch:{}", w.watch_id);
+                    wheel.upsert_by_key(
+                        key.clone(),
+                        next_poll,
+                        WheelJob::Watch {
+                            watch_id: w.watch_id,
+                        },
+                    );
+                    let _ = storage.upsert_wheel_timer(
+                        &key,
+                        "watch",
+                        &w.watch_id.to_string(),
+                        next_poll,
+                        "{}",
+                        now_ms,
+                    );
+                }
+            }
+            if watch_cfg.quartermaster && watch_cfg.include_catchup && config.quartermaster.enabled
+            {
+                let next_catchup =
+                    now_ms.saturating_add((watch_cfg.poll_interval_secs.max(10) as i64) * 1_000);
+                let key = "watch:catchup".to_string();
+                wheel.upsert_by_key(key.clone(), next_catchup, WheelJob::WatchCatchup);
+                let _ = storage.upsert_wheel_timer(
+                    &key,
+                    "watch_catchup",
+                    "quartermaster",
+                    next_catchup,
+                    "{}",
+                    now_ms,
+                );
+            }
+        }
         info!(
             active_timers = wheel.active_count(),
             "hydrated 4-level 100ms timing wheel from SQLite schedule index"
         );
+    }
+
+    pub fn reschedule_watch_in_wheel(
+        &self,
+        storage: &Storage,
+        watch_id: WatchId,
+        next_poll: Option<TimestampMs>,
+        now_ms: TimestampMs,
+    ) {
+        let key = format!("watch:{watch_id}");
+        let mut wheel = self.wheel.lock().expect("wheel lock");
+        if let Some(t) = next_poll {
+            wheel.upsert_by_key(key.clone(), t, WheelJob::Watch { watch_id });
+            let _ =
+                storage.upsert_wheel_timer(&key, "watch", &watch_id.to_string(), t, "{}", now_ms);
+        } else {
+            wheel.cancel_by_key(&key);
+            let _ = storage.remove_wheel_timer(&key);
+        }
+    }
+
+    pub fn reschedule_watch_catchup_in_wheel(
+        &self,
+        storage: &Storage,
+        next_poll: Option<TimestampMs>,
+        now_ms: TimestampMs,
+    ) {
+        let key = "watch:catchup".to_string();
+        let mut wheel = self.wheel.lock().expect("wheel lock");
+        if let Some(t) = next_poll {
+            wheel.upsert_by_key(key.clone(), t, WheelJob::WatchCatchup);
+            let _ =
+                storage.upsert_wheel_timer(&key, "watch_catchup", "quartermaster", t, "{}", now_ms);
+        } else {
+            wheel.cancel_by_key(&key);
+            let _ = storage.remove_wheel_timer(&key);
+        }
     }
 
     pub fn reschedule_cadence_in_wheel(
@@ -927,6 +1012,37 @@ impl AtlasServices {
                         }
                     }
                 }
+                SentinelProbeKind::LocalMetric { metric_name } if metric_name == "watch_poller" => {
+                    if dry_run {
+                        let active_count = storage
+                            .list_watches(None, Some(WatchStatus::Active))
+                            .map(|v| v.len())
+                            .unwrap_or(0);
+                        json!({
+                            "metric": metric_name,
+                            "active_watches": active_count,
+                            "polled_count": 0,
+                            "notified_count": 0,
+                            "dedup_key": "watch_poller_dry_run",
+                            "status": "dry_run"
+                        })
+                    } else {
+                        let (polled, notified) = runtime
+                            .watches()
+                            .poll_all_active_once(runtime, now_ms)
+                            .await;
+                        // Individual watches already emit deduplicated alerts via WatchService;
+                        // keep notified_count = 0 for Stage-1 predicate so sentinel never double-notifies.
+                        json!({
+                            "metric": metric_name,
+                            "polled_count": polled,
+                            "watch_transitions_notified": notified,
+                            "notified_count": 0,
+                            "dedup_key": "watch_poller",
+                            "status": "ok"
+                        })
+                    }
+                }
                 SentinelProbeKind::LocalMetric { metric_name } => {
                     json!({ "metric": metric_name, "value": 0.0, "status": "ok" })
                 }
@@ -1103,49 +1219,18 @@ impl AtlasServices {
         dedup_key: &str,
         now_ms: TimestampMs,
     ) {
-        let subs: Vec<PushSubscriptionTarget> = runtime
-            .storage()
-            .list_push_subscriptions()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|s| PushSubscriptionTarget {
-                sub_id: s.sub_id,
-                endpoint: s.endpoint,
-                p256dh_b64: s.p256dh_b64,
-                auth_b64: s.auth_b64,
-            })
-            .collect();
-        let req = NotificationRequest {
-            urgency,
-            source_id: source_id.to_string(),
-            title: title.to_string(),
-            body: body.to_string(),
-            route,
-            dedup_key: dedup_key.to_string(),
-            urgent: urgency == NotificationUrgency::P0Critical,
-        };
-        let report = runtime.notifier().dispatch(&req, &subs, now_ms).await;
-        if let Err(err) = runtime
-            .record_notification(
+        runtime
+            .emit_notification(
                 urgency,
-                if report.web_push_sent > 0 {
-                    "web_push"
-                } else if report.dbus_sent {
-                    "dbus"
-                } else {
-                    "inline"
-                }
-                .to_string(),
-                req.title,
-                req.body,
-                req.route,
-                req.dedup_key,
-                report.status,
+                source_id,
+                title,
+                body,
+                route,
+                dedup_key,
+                urgency == NotificationUrgency::P0Critical,
+                now_ms,
             )
-            .await
-        {
-            warn!(%err, "failed to persist proactive notification audit event");
-        }
+            .await;
     }
 }
 

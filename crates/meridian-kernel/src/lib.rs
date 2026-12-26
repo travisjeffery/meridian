@@ -807,6 +807,11 @@ pub enum KernelInput {
         dedup_key: String,
         status: String,
     },
+    AppendThreadNotice {
+        thread_id: ThreadId,
+        text: String,
+        model: String,
+    },
     RecordSecurityViolation {
         thread_id: Option<ThreadId>,
         turn_id: Option<TurnId>,
@@ -4439,6 +4444,125 @@ impl Kernel {
                         route,
                         dedup_key,
                         status,
+                    },
+                )?;
+            }
+
+            KernelInput::AppendThreadNotice {
+                thread_id,
+                text,
+                model,
+            } => {
+                if text.trim().is_empty() {
+                    return Err(KernelError::InvalidInput(
+                        "thread notice text cannot be empty".to_string(),
+                    ));
+                }
+                let thread = state
+                    .threads
+                    .get(&thread_id)
+                    .ok_or(KernelError::ThreadNotFound(thread_id))?
+                    .clone();
+                let parents: SmallVec<[EventId; 2]> = thread.last_event_id.into_iter().collect();
+                let latest_turn = state
+                    .turns
+                    .values()
+                    .filter(|t| t.thread_id == thread_id)
+                    .max_by_key(|t| t.started_at_ms)
+                    .cloned();
+
+                let (turn_id, trace_id, extra_parent) = if let Some(turn) = latest_turn {
+                    (turn.turn_id, turn.trace_id, None)
+                } else {
+                    // Thread has no turns yet: create a completed system turn so the message
+                    // satisfies the `messages.turn_id -> turns(turn_id)` FK cleanly.
+                    let turn_id = state.rng.next_turn_id(now_ms);
+                    let trace_id = state.rng.next_trace_id(now_ms);
+                    let user_msg_id = state.rng.next_message_id(now_ms);
+                    let u_evt = emit(
+                        state,
+                        &mut out,
+                        Some(thread_id),
+                        trace_id,
+                        parents.clone(),
+                        now_ms,
+                        EventActor::System,
+                        EventPayload::UserMessageReceived {
+                            turn_id,
+                            message_id: user_msg_id,
+                            text: "[watch update]".to_string(),
+                            attachment_hashes: Vec::new(),
+                            budget: BudgetEnvelope::default(),
+                        },
+                    )?;
+                    let plan_evt = emit(
+                        state,
+                        &mut out,
+                        Some(thread_id),
+                        trace_id,
+                        smallvec![u_evt],
+                        now_ms,
+                        EventActor::System,
+                        EventPayload::TurnStateChanged {
+                            turn_id,
+                            from: TurnState::Queued,
+                            to: TurnState::Planning,
+                            reason: Some("watch_notice".to_string()),
+                        },
+                    )?;
+                    let run_evt = emit(
+                        state,
+                        &mut out,
+                        Some(thread_id),
+                        trace_id,
+                        smallvec![plan_evt],
+                        now_ms,
+                        EventActor::System,
+                        EventPayload::TurnStateChanged {
+                            turn_id,
+                            from: TurnState::Planning,
+                            to: TurnState::Running,
+                            reason: Some("watch_notice".to_string()),
+                        },
+                    )?;
+                    let done_evt = emit(
+                        state,
+                        &mut out,
+                        Some(thread_id),
+                        trace_id,
+                        smallvec![run_evt],
+                        now_ms,
+                        EventActor::System,
+                        EventPayload::TurnStateChanged {
+                            turn_id,
+                            from: TurnState::Running,
+                            to: TurnState::Completed,
+                            reason: Some("watch_notice".to_string()),
+                        },
+                    )?;
+                    (turn_id, trace_id, Some(done_evt))
+                };
+
+                let message_id = state.rng.next_message_id(now_ms);
+                let content_cas_hash = CasHash::from_bytes(text.as_bytes());
+                let msg_parents = extra_parent
+                    .map(|p| smallvec![p])
+                    .unwrap_or_else(|| parents.clone());
+                emit(
+                    state,
+                    &mut out,
+                    Some(thread_id),
+                    trace_id,
+                    msg_parents,
+                    now_ms,
+                    EventActor::System,
+                    EventPayload::AssistantMessageCompleted {
+                        turn_id,
+                        message_id,
+                        text,
+                        content_cas_hash: Some(content_cas_hash),
+                        harness: HarnessKind::Mock,
+                        model,
                     },
                 )?;
             }

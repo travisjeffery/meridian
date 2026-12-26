@@ -12,6 +12,7 @@
   } from '../lib/api';
   import type {
     CapabilityLeaseRecord,
+    NotificationRecord,
     OutboxIntentRecord,
     ReflectorProposalRecord,
     StepUpRequiredError,
@@ -25,6 +26,7 @@
   interface Props {
     approvals: OutboxIntentRecord[];
     leases: CapabilityLeaseRecord[];
+    notifications?: NotificationRecord[];
     reflectorProposals?: ReflectorProposalRecord[];
     highlightedIntentId: string | null;
     vapidPublicKey: string;
@@ -38,6 +40,7 @@
   let {
     approvals,
     leases,
+    notifications = [],
     reflectorProposals = [],
     highlightedIntentId,
     vapidPublicKey,
@@ -683,6 +686,42 @@
         {/if}
       </article>
     {/each}
+  {/if}
+
+  <!-- Recent Watch & Sentinel Alerts -->
+  {#if notifications.length > 0}
+    <section
+      data-testid="inbox-notifications-section"
+      class="rounded-2xl border border-slate-800/80 bg-[#10151f] p-3.5 space-y-2.5"
+    >
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="text-xs font-semibold text-slate-100">
+          Recent Alerts &amp; Watch Notices ({notifications.length})
+        </div>
+        <span class="text-[11px] text-slate-400">
+          Deduplicated · respects quiet hours
+        </span>
+      </div>
+      <div class="space-y-2">
+        {#each notifications.slice(0, 12) as note (note.notification_id)}
+          <article
+            data-testid="inbox-notification-card"
+            class="rounded-xl border border-slate-800 bg-[#0b0e13] p-2.5 space-y-1"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-1.5 text-xs">
+              <span class="font-semibold text-slate-100 break-words">{note.title}</span>
+              <div class="flex items-center gap-1.5 font-mono text-[10px] text-slate-400">
+                <span class="rounded border border-slate-700 px-1.5 py-0.5 uppercase">
+                  {note.urgency}
+                </span>
+                <span>{new Date(note.created_at_ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+              </div>
+            </div>
+            <p class="text-xs text-slate-300 break-words">{note.body}</p>
+          </article>
+        {/each}
+      </div>
+    </section>
   {/if}
 
   <!-- Weekly Reflector Self-Improvement Proposals (Inbox-Gated Promotion) -->

@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[command(
     name = "mrd",
     version,
-    about = "Meridian CLI: status, doctor, chat, inbox, work, replay, backup, and evals"
+    about = "Meridian CLI: status, doctor, chat, inbox, work, web, watch, replay, backup, and evals"
 )]
 struct Cli {
     /// Base URL for local meridiand daemon
@@ -96,10 +96,129 @@ enum Commands {
         #[command(subcommand)]
         action: EvalCommands,
     },
+    /// Read-only SSRF-safe web search and page fetch via meridiand
+    Web {
+        #[command(subcommand)]
+        action: WebCommands,
+    },
+    /// Manage generic background task watches (quartermaster, systemd_unit, meridian_run, github_pr)
+    Watch {
+        #[command(subcommand)]
+        action: WatchCommands,
+    },
+    /// Convenience aliases for Quartermaster watches
+    Qm {
+        #[command(subcommand)]
+        action: QmCommands,
+    },
     /// Verify deterministic event-log replay equivalence on a Meridian data directory
     ReplayVerify {
         /// Path to Meridian data directory containing meridian.db
         data_dir: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum WebCommands {
+    /// Search the web (read-only; untrusted output)
+    Search {
+        /// Search query text
+        query: String,
+        /// Maximum number of results to return
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fetch a web page as Markdown/text with strict SSRF protection
+    Fetch {
+        /// Public http:// or https:// URL to fetch
+        url: String,
+        /// Optional download cap in bytes
+        #[arg(long)]
+        max_bytes: Option<usize>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum WatchCommands {
+    /// Register a background task watch
+    Add {
+        /// Watch provider kind: quartermaster | systemd_unit | meridian_run | github_pr
+        kind: String,
+        /// Provider target (task id, systemd unit, node:/turn: ULID, or owner/repo#num / PR URL)
+        target: String,
+        /// Optional Meridian chat thread ID to receive status updates
+        #[arg(long)]
+        thread: Option<String>,
+        /// Optional log file path (for systemd_unit bounded tail on completion/failure)
+        #[arg(long)]
+        log: Option<String>,
+        /// Optional human label
+        #[arg(long)]
+        label: Option<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List registered watches across kinds
+    List {
+        /// Optional kind filter (quartermaster, systemd_unit, meridian_run, github_pr)
+        #[arg(long)]
+        kind: Option<String>,
+        /// Optional status filter (active, completed, expired, canceled, all)
+        #[arg(long)]
+        status: Option<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cancel/remove an active watch by watch_id
+    Remove {
+        /// Watch ID (ULID)
+        id: String,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum QmCommands {
+    /// Watch a Quartermaster task by ID (alias for `mrd watch add quartermaster <task_id>`)
+    Watch {
+        /// Quartermaster task ID
+        task_id: String,
+        /// Optional Meridian chat thread ID
+        #[arg(long)]
+        thread: Option<String>,
+        /// Optional human label
+        #[arg(long)]
+        label: Option<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List Quartermaster watches (alias for `mrd watch list --kind quartermaster`)
+    Watches {
+        /// Optional status filter (active, completed, expired, canceled, all)
+        #[arg(long)]
+        status: Option<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cancel a Quartermaster watch by task ID (or watch ID)
+    Unwatch {
+        /// Quartermaster task ID (or watch ID)
+        task_id: String,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -160,7 +279,7 @@ async fn main() -> ExitCode {
     let cli = Cli::parse();
     let base = cli.url.trim_end_matches('/').to_string();
     let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -303,6 +422,76 @@ async fn main() -> ExitCode {
                 strict,
                 json: as_json,
             } => run_eval_command(&suite, strict, as_json),
+        },
+
+        Commands::Web { action } => match action {
+            WebCommands::Search {
+                query,
+                limit,
+                json: as_json,
+            } => run_web_search(&http, &base, &query, limit, as_json).await,
+            WebCommands::Fetch {
+                url,
+                max_bytes,
+                json: as_json,
+            } => run_web_fetch(&http, &base, &url, max_bytes, as_json).await,
+        },
+
+        Commands::Watch { action } => match action {
+            WatchCommands::Add {
+                kind,
+                target,
+                thread,
+                log,
+                label,
+                json: as_json,
+            } => run_watch_add(&http, &base, &kind, &target, thread, log, label, as_json).await,
+            WatchCommands::List {
+                kind,
+                status,
+                json: as_json,
+            } => run_watch_list(&http, &base, kind, status, as_json).await,
+            WatchCommands::Remove { id, json: as_json } => {
+                run_watch_remove(&http, &base, &id, as_json).await
+            }
+        },
+
+        Commands::Qm { action } => match action {
+            QmCommands::Watch {
+                task_id,
+                thread,
+                label,
+                json: as_json,
+            } => {
+                run_watch_add(
+                    &http,
+                    &base,
+                    "quartermaster",
+                    &task_id,
+                    thread,
+                    None,
+                    label,
+                    as_json,
+                )
+                .await
+            }
+            QmCommands::Watches {
+                status,
+                json: as_json,
+            } => {
+                run_watch_list(
+                    &http,
+                    &base,
+                    Some("quartermaster".to_string()),
+                    status,
+                    as_json,
+                )
+                .await
+            }
+            QmCommands::Unwatch {
+                task_id,
+                json: as_json,
+            } => run_qm_unwatch(&http, &base, &task_id, as_json).await,
         },
 
         Commands::ReplayVerify { data_dir } => match Storage::open(&data_dir) {
@@ -1389,10 +1578,476 @@ async fn run_chat(
     Ok(())
 }
 
+async fn run_web_search(
+    http: &reqwest::Client,
+    base: &str,
+    query: &str,
+    limit: Option<usize>,
+    as_json: bool,
+) -> ExitCode {
+    let mut body = json!({ "query": query });
+    if let Some(n) = limit {
+        body["limit"] = json!(n);
+    }
+    match http
+        .post(format!("{base}/api/v1/web/search"))
+        .json(&body)
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status = resp.status();
+            let val: Value = resp.json().await.unwrap_or(Value::Null);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+            } else if status.is_success() {
+                if let Some(notice) = val.get("untrusted_notice").and_then(Value::as_str) {
+                    println!("[UNTRUSTED] {notice}\n");
+                }
+                let results = val
+                    .get("results")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if results.is_empty() {
+                    println!("No results for '{}'.", query);
+                } else {
+                    for (idx, hit) in results.iter().enumerate() {
+                        let title = hit.get("title").and_then(Value::as_str).unwrap_or("");
+                        let url = hit.get("url").and_then(Value::as_str).unwrap_or("");
+                        let snippet = hit.get("snippet").and_then(Value::as_str).unwrap_or("");
+                        println!("{}. {}\n   {}", idx + 1, title, url);
+                        if !snippet.is_empty() {
+                            println!("   {snippet}");
+                        }
+                    }
+                }
+            } else {
+                let err = val
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("web search failed");
+                eprintln!("error (HTTP {}): {err}", status.as_u16());
+            }
+            if status.is_success() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(e) => {
+            eprintln!("meridiand unreachable at {base}: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_web_fetch(
+    http: &reqwest::Client,
+    base: &str,
+    url: &str,
+    max_bytes: Option<usize>,
+    as_json: bool,
+) -> ExitCode {
+    let mut body = json!({ "url": url });
+    if let Some(n) = max_bytes {
+        body["max_bytes"] = json!(n);
+    }
+    match http
+        .post(format!("{base}/api/v1/web/fetch"))
+        .json(&body)
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status = resp.status();
+            let val: Value = resp.json().await.unwrap_or(Value::Null);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+            } else if status.is_success() {
+                let notice = val
+                    .get("untrusted_notice")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Untrusted external web content.");
+                let final_url = val.get("final_url").and_then(Value::as_str).unwrap_or(url);
+                let http_status = val.get("status").and_then(Value::as_u64).unwrap_or(0);
+                let ct = val
+                    .get("content_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                println!("[UNTRUSTED] {notice}");
+                println!("URL: {final_url} (HTTP {http_status}, {ct})");
+                if let Some(title) = val.get("title").and_then(Value::as_str) {
+                    println!("Title: {title}");
+                }
+                println!();
+                if let Some(content) = val.get("content").and_then(Value::as_str) {
+                    println!("{content}");
+                }
+            } else {
+                let err = val
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("web fetch failed");
+                eprintln!("error (HTTP {}): {err}", status.as_u16());
+            }
+            if status.is_success() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(e) => {
+            eprintln!("meridiand unreachable at {base}: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_watch_add(
+    http: &reqwest::Client,
+    base: &str,
+    kind: &str,
+    target: &str,
+    thread: Option<String>,
+    log: Option<String>,
+    label: Option<String>,
+    as_json: bool,
+) -> ExitCode {
+    let mut body = json!({
+        "kind": kind,
+        "target": target,
+    });
+    if let Some(t) = thread {
+        body["thread_id"] = json!(t);
+    }
+    if let Some(l) = label {
+        body["label"] = json!(l);
+    }
+    if let Some(lp) = log {
+        body["options"] = json!({ "log_path": lp });
+    }
+    match http
+        .post(format!("{base}/api/v1/watches"))
+        .json(&body)
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status = resp.status();
+            let val: Value = resp.json().await.unwrap_or(Value::Null);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+            } else if status.is_success() {
+                let w = &val["watch"];
+                let created = val["created"].as_bool().unwrap_or(true);
+                println!(
+                    "{} watch {} [{}] {}",
+                    if created { "Added" } else { "Existing" },
+                    w["watch_id"].as_str().unwrap_or(""),
+                    w["kind"].as_str().unwrap_or(kind),
+                    w["target"].as_str().unwrap_or(target),
+                );
+            } else {
+                let err = val
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("failed to add watch");
+                eprintln!("error (HTTP {}): {err}", status.as_u16());
+            }
+            if status.is_success() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(e) => {
+            eprintln!("meridiand unreachable at {base}: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_watch_list(
+    http: &reqwest::Client,
+    base: &str,
+    kind: Option<String>,
+    status_filter: Option<String>,
+    as_json: bool,
+) -> ExitCode {
+    let mut req = http.get(format!("{base}/api/v1/watches"));
+    let mut query: Vec<(&str, String)> = Vec::new();
+    if let Some(k) = kind {
+        query.push(("kind", k));
+    }
+    if let Some(s) = status_filter {
+        query.push(("status", s));
+    }
+    if !query.is_empty() {
+        req = req.query(&query);
+    }
+    match req.send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            let val: Value = resp.json().await.unwrap_or(Value::Null);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+            } else if status.is_success() {
+                let watches = val
+                    .get("watches")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if watches.is_empty() {
+                    println!("No watches found.");
+                } else {
+                    for w in watches {
+                        let id = w["watch_id"].as_str().unwrap_or("");
+                        let k = w["kind"].as_str().unwrap_or("");
+                        let target = w["target"].as_str().unwrap_or("");
+                        let st = w["status"].as_str().unwrap_or("");
+                        let last_state = w["last_state"].as_str().unwrap_or("");
+                        let title = w["label"]
+                            .as_str()
+                            .or_else(|| w["title"].as_str())
+                            .unwrap_or("");
+                        if title.is_empty() {
+                            println!("{id}  [{k}]  {target}  status={st}  state={last_state}");
+                        } else {
+                            println!(
+                                "{id}  [{k}]  {target}  status={st}  state={last_state}  — {title}"
+                            );
+                        }
+                    }
+                }
+            } else {
+                let err = val
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("failed to list watches");
+                eprintln!("error (HTTP {}): {err}", status.as_u16());
+            }
+            if status.is_success() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(e) => {
+            eprintln!("meridiand unreachable at {base}: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_watch_remove(http: &reqwest::Client, base: &str, id: &str, as_json: bool) -> ExitCode {
+    match http
+        .delete(format!("{base}/api/v1/watches/{id}"))
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status = resp.status();
+            let val: Value = resp.json().await.unwrap_or(Value::Null);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+            } else if status.is_success() {
+                println!("Canceled watch {id}.");
+            } else {
+                let err = val
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("failed to remove watch");
+                eprintln!("error (HTTP {}): {err}", status.as_u16());
+            }
+            if status.is_success() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(e) => {
+            eprintln!("meridiand unreachable at {base}: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_qm_unwatch(
+    http: &reqwest::Client,
+    base: &str,
+    task_id: &str,
+    as_json: bool,
+) -> ExitCode {
+    match http
+        .delete(format!("{base}/api/v1/quartermaster/watches/{task_id}"))
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status = resp.status();
+            let val: Value = resp.json().await.unwrap_or(Value::Null);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+            } else if status.is_success() {
+                println!("Canceled Quartermaster watch for {task_id}.");
+            } else {
+                let err = val
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("failed to unwatch quartermaster task");
+                eprintln!("error (HTTP {}): {err}", status.as_u16());
+            }
+            if status.is_success() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(e) => {
+            eprintln!("meridiand unreachable at {base}: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn cli_parses_web_watch_and_qm_subcommands() {
+        let cli = Cli::try_parse_from([
+            "mrd",
+            "web",
+            "search",
+            "rust async traits",
+            "--limit",
+            "5",
+            "--json",
+        ])
+        .expect("parse mrd web search");
+        match cli.command {
+            Commands::Web {
+                action: WebCommands::Search { query, limit, json },
+            } => {
+                assert_eq!(query, "rust async traits");
+                assert_eq!(limit, Some(5));
+                assert!(json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "mrd",
+            "web",
+            "fetch",
+            "https://example.com",
+            "--max-bytes",
+            "65536",
+            "--json",
+        ])
+        .expect("parse mrd web fetch");
+        match cli.command {
+            Commands::Web {
+                action:
+                    WebCommands::Fetch {
+                        url,
+                        max_bytes,
+                        json,
+                    },
+            } => {
+                assert_eq!(url, "https://example.com");
+                assert_eq!(max_bytes, Some(65536));
+                assert!(json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "mrd",
+            "watch",
+            "add",
+            "systemd_unit",
+            "backup.service",
+            "--thread",
+            "01JH0000000000000000000001",
+            "--log",
+            "/tmp/backup.log",
+            "--json",
+        ])
+        .expect("parse mrd watch add");
+        match cli.command {
+            Commands::Watch {
+                action:
+                    WatchCommands::Add {
+                        kind,
+                        target,
+                        thread,
+                        log,
+                        json,
+                        ..
+                    },
+            } => {
+                assert_eq!(kind, "systemd_unit");
+                assert_eq!(target, "backup.service");
+                assert_eq!(thread.as_deref(), Some("01JH0000000000000000000001"));
+                assert_eq!(log.as_deref(), Some("/tmp/backup.log"));
+                assert!(json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["mrd", "watch", "list", "--kind", "github_pr", "--json"])
+            .expect("parse mrd watch list");
+        assert!(matches!(
+            cli.command,
+            Commands::Watch {
+                action: WatchCommands::List {
+                    kind: Some(_),
+                    json: true,
+                    ..
+                }
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["mrd", "watch", "remove", "01JH0000000000000000000099"])
+            .expect("parse mrd watch remove");
+        assert!(matches!(
+            cli.command,
+            Commands::Watch {
+                action: WatchCommands::Remove { .. }
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["mrd", "qm", "watch", "t-12345", "--json"])
+            .expect("parse mrd qm watch");
+        assert!(matches!(
+            cli.command,
+            Commands::Qm {
+                action: QmCommands::Watch { json: true, .. }
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["mrd", "qm", "watches"]).expect("parse mrd qm watches");
+        assert!(matches!(
+            cli.command,
+            Commands::Qm {
+                action: QmCommands::Watches { .. }
+            }
+        ));
+
+        let cli =
+            Cli::try_parse_from(["mrd", "qm", "unwatch", "t-12345"]).expect("parse mrd qm unwatch");
+        assert!(matches!(
+            cli.command,
+            Commands::Qm {
+                action: QmCommands::Unwatch { .. }
+            }
+        ));
+    }
 
     #[test]
     fn load_config_expands_tilde_in_skills_dir() {

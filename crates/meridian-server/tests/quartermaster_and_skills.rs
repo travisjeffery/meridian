@@ -145,6 +145,7 @@ async fn bridge_executes_allowlisted_actions_scrubs_secrets_isolates_env_and_rej
             bin: fake_bin.to_string_lossy().into_owned(),
             timeout_secs: 10,
             require_approval_for_dispatch: true,
+            watch: None,
         },
         scrubber.clone(),
     );
@@ -237,6 +238,7 @@ async fn bridge_executes_allowlisted_actions_scrubs_secrets_isolates_env_and_rej
             bin: fake_bin.to_string_lossy().into_owned(),
             timeout_secs: 10,
             require_approval_for_dispatch: true,
+            watch: None,
         },
         scrubber.clone(),
     );
@@ -261,6 +263,7 @@ async fn bridge_executes_allowlisted_actions_scrubs_secrets_isolates_env_and_rej
             bin: slow_bin.to_string_lossy().into_owned(),
             timeout_secs: 1,
             require_approval_for_dispatch: true,
+            watch: None,
         },
         scrubber,
     );
@@ -291,6 +294,7 @@ async fn http_endpoints_enforce_approval_for_dispatch_direct_mode_and_auth() {
         bin: fake_bin.to_string_lossy().into_owned(),
         timeout_secs: 10,
         require_approval_for_dispatch: true,
+        watch: None,
     };
 
     let storage = Storage::open(&data_dir_a).unwrap();
@@ -626,6 +630,7 @@ async fn http_endpoints_enforce_approval_for_dispatch_direct_mode_and_auth() {
         bin: fake_bin.to_string_lossy().into_owned(),
         timeout_secs: 10,
         require_approval_for_dispatch: false,
+        watch: None,
     };
     let storage_b = Storage::open(&data_dir_b).unwrap();
     let mcp_b = McpMuxClient::from_config(&cfg_b.mcp).unwrap();
@@ -669,6 +674,7 @@ async fn http_endpoints_enforce_approval_for_dispatch_direct_mode_and_auth() {
         bin: fake_bin.to_string_lossy().into_owned(),
         timeout_secs: 10,
         require_approval_for_dispatch: true,
+        watch: None,
     };
     let storage_c = Storage::open(&data_dir_c).unwrap();
     let mcp_c = McpMuxClient::from_config(&cfg_c.mcp).unwrap();
@@ -776,6 +782,7 @@ async fn model_directives_auto_skills_single_continuation_and_slash_qm_end_to_en
         bin: fake_bin.to_string_lossy().into_owned(),
         timeout_secs: 10,
         require_approval_for_dispatch: true,
+        watch: None,
     };
 
     let captured = Arc::new(Mutex::new(Vec::<StepRequest>::new()));

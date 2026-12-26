@@ -11,6 +11,7 @@ pub mod memory;
 pub mod notify;
 pub mod proactive;
 pub mod scrub;
+pub mod watch;
 
 pub use artifacts::{
     ArtifactRecord, BackupCasEntry, BackupManifest, CardAction, DecisionCardData, DecisionOption,
@@ -29,8 +30,9 @@ pub use canonical::{
 pub use config::{
     AuthConfig, ConfigError, DEFAULT_ALLOWED_SERVERS, FORBIDDEN_SERVERS, HarnessConfig,
     HarnessExecutionMode, HarnessPolicyOverride, HarnessRole, McpConfig, MemoryConfig,
-    MeridianConfig, ProactiveConfig, QuartermasterConfig, ResolvedHarnessPolicyConfig,
-    ServerConfig, SkillsConfig, is_forbidden_server, is_forbidden_subprocess_env_var,
+    MeridianConfig, ProactiveConfig, QuartermasterConfig, QuartermasterWatchOverride,
+    ResolvedHarnessPolicyConfig, ServerConfig, SkillsConfig, WatchesConfig, WebConfig,
+    WebSearchBackend, is_forbidden_server, is_forbidden_subprocess_env_var,
     is_harness_mcp_tool_pattern, normalize_server_name,
 };
 pub use context::{
@@ -48,7 +50,7 @@ pub use ids::{
     ArtifactId, CadenceId, CallId, CasHash, ClaimId, CompactionId, EdgeId, EntityId, EpisodeId,
     EventId, FeedbackId, LeaseId, MessageId, NodeId, NotificationId, OutboxIntentId,
     ProactiveRunId, ProposalId, ReflectorProposalId, SentinelId, ThreadId, TimestampMs, TraceId,
-    TurnId,
+    TurnId, WatchId,
 };
 pub use memory::{
     ConsolidationReport, EntityKind, MemoryClaim, MemoryEdge, MemoryEntity, MemoryEpisode,
@@ -61,6 +63,7 @@ pub use proactive::{
     WakeBudgetConfig,
 };
 pub use scrub::SecretScrubber;
+pub use watch::{WatchKind, WatchObservation, WatchRecord, WatchSource, WatchState, WatchStatus};
 
 use serde::{Deserialize, Serialize};
 

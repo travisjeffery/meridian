@@ -358,6 +358,10 @@ pub struct MeridianConfig {
     pub skills: SkillsConfig,
     #[serde(default)]
     pub quartermaster: QuartermasterConfig,
+    #[serde(default)]
+    pub web: WebConfig,
+    #[serde(default)]
+    pub watches: WatchesConfig,
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
 }
@@ -374,6 +378,8 @@ impl Default for MeridianConfig {
             proactive: ProactiveConfig::default(),
             skills: SkillsConfig::default(),
             quartermaster: QuartermasterConfig::default(),
+            web: WebConfig::default(),
+            watches: WatchesConfig::default(),
             data_dir: default_data_dir(),
         }
     }
@@ -386,6 +392,9 @@ impl MeridianConfig {
         self.mcp.validate()?;
         self.harness.validate()?;
         self.quartermaster.validate()?;
+        self.web.validate()?;
+        self.watches.validate()?;
+        self.effective_watches_config().validate()?;
         if !self.server.listen_addr.starts_with("127.0.0.1:")
             && !self.server.listen_addr.starts_with("[::1]:")
             && !self.server.listen_addr.starts_with("localhost:")
@@ -396,6 +405,27 @@ impl MeridianConfig {
             )));
         }
         Ok(())
+    }
+
+    /// Returns the effective `[watches]` configuration with any `[quartermaster.watch]`
+    /// alias/override fields applied.
+    pub fn effective_watches_config(&self) -> WatchesConfig {
+        let mut cfg = self.watches.clone();
+        if let Some(ref ov) = self.quartermaster.watch {
+            if let Some(enabled) = ov.enabled {
+                cfg.quartermaster = enabled;
+            }
+            if let Some(secs) = ov.poll_interval_secs {
+                cfg.poll_interval_secs = secs;
+            }
+            if let Some(hrs) = ov.max_duration_hours {
+                cfg.max_duration_hours = hrs;
+            }
+            if let Some(inc) = ov.include_catchup {
+                cfg.include_catchup = inc;
+            }
+        }
+        cfg
     }
 
     /// Expands leading `~/` paths across config directory fields using `$HOME`.
@@ -958,6 +988,19 @@ impl Default for SkillsConfig {
     }
 }
 
+/// Optional `[quartermaster.watch]` alias/override block applied onto `[watches]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuartermasterWatchOverride {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub poll_interval_secs: Option<u64>,
+    #[serde(default)]
+    pub max_duration_hours: Option<u64>,
+    #[serde(default)]
+    pub include_catchup: Option<bool>,
+}
+
 /// Controlled Quartermaster CLI bridge configuration (strict 4-action allowlist, no shell execution).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuartermasterConfig {
@@ -969,6 +1012,9 @@ pub struct QuartermasterConfig {
     pub timeout_secs: u64,
     #[serde(default = "default_true")]
     pub require_approval_for_dispatch: bool,
+    /// Optional `[quartermaster.watch]` alias/override merged onto `[watches]`.
+    #[serde(default)]
+    pub watch: Option<QuartermasterWatchOverride>,
 }
 
 impl Default for QuartermasterConfig {
@@ -978,6 +1024,7 @@ impl Default for QuartermasterConfig {
             bin: default_quartermaster_bin(),
             timeout_secs: default_quartermaster_timeout_secs(),
             require_approval_for_dispatch: true,
+            watch: None,
         }
     }
 }
@@ -985,20 +1032,7 @@ impl Default for QuartermasterConfig {
 impl QuartermasterConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.enabled {
-            let trimmed = self.bin.trim();
-            if trimmed.is_empty()
-                || trimmed.chars().any(|c| c.is_control())
-                || trimmed.contains(';')
-                || trimmed.contains('|')
-                || trimmed.contains('&')
-                || trimmed.contains('$')
-                || trimmed.contains('`')
-            {
-                return Err(ConfigError::Invalid(format!(
-                    "quartermaster.bin '{}' is invalid",
-                    self.bin
-                )));
-            }
+            validate_safe_binary_name("quartermaster.bin", &self.bin)?;
             if self.timeout_secs == 0 || self.timeout_secs > 600 {
                 return Err(ConfigError::Invalid(format!(
                     "quartermaster.timeout_secs '{}' must be in 1..=600",
@@ -1006,8 +1040,361 @@ impl QuartermasterConfig {
                 )));
             }
         }
+        if let Some(ref ov) = self.watch {
+            if let Some(secs) = ov.poll_interval_secs
+                && (secs == 0 || secs > 86_400)
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "quartermaster.watch.poll_interval_secs '{secs}' must be in 1..=86400"
+                )));
+            }
+            if let Some(hrs) = ov.max_duration_hours
+                && (hrs == 0 || hrs > 720)
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "quartermaster.watch.max_duration_hours '{hrs}' must be in 1..=720"
+                )));
+            }
+        }
         Ok(())
     }
+}
+
+fn validate_safe_binary_name(field: &str, raw: &str) -> Result<(), ConfigError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control())
+        || trimmed.contains(';')
+        || trimmed.contains('|')
+        || trimmed.contains('&')
+        || trimmed.contains('$')
+        || trimmed.contains('`')
+    {
+        return Err(ConfigError::Invalid(format!("{field} '{raw}' is invalid")));
+    }
+    Ok(())
+}
+
+/// Supported built-in read-only web search backends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebSearchBackend {
+    #[default]
+    Duckduckgo,
+    Brave,
+    Tavily,
+    Searxng,
+}
+
+impl WebSearchBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Duckduckgo => "duckduckgo",
+            Self::Brave => "brave",
+            Self::Tavily => "tavily",
+            Self::Searxng => "searxng",
+        }
+    }
+}
+
+impl fmt::Display for WebSearchBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for WebSearchBackend {
+    type Err = ConfigError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "duckduckgo" | "ddg" => Ok(Self::Duckduckgo),
+            "brave" => Ok(Self::Brave),
+            "tavily" => Ok(Self::Tavily),
+            "searxng" => Ok(Self::Searxng),
+            other => Err(ConfigError::Invalid(format!(
+                "unknown web.search_backend '{other}': expected one of \"duckduckgo\", \"brave\", \"tavily\", \"searxng\""
+            ))),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for WebSearchBackend {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse::<Self>().map_err(serde::de::Error::custom)
+    }
+}
+
+/// Built-in SSRF-safe read-only web search & fetch configuration (`[web]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_web_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_web_max_fetch_bytes")]
+    pub max_fetch_bytes: usize,
+    #[serde(default = "default_web_max_output_chars")]
+    pub max_output_chars: usize,
+    #[serde(default = "default_web_max_redirects")]
+    pub max_redirects: u8,
+    #[serde(default)]
+    pub search_backend: WebSearchBackend,
+    /// Required when `search_backend = "searxng"`. Must be an http:// or https:// base URL.
+    #[serde(default)]
+    pub searxng_url: Option<String>,
+    /// Default number of web search results returned when caller omits `limit`.
+    #[serde(default = "default_web_search_limit")]
+    pub limit: usize,
+    /// Hard upper bound on web search results per query.
+    #[serde(default = "default_web_max_search_limit")]
+    pub max_limit: usize,
+    /// Descriptive HTTP User-Agent sent for web search & fetch requests.
+    #[serde(default = "default_web_user_agent")]
+    pub user_agent: String,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            timeout_secs: default_web_timeout_secs(),
+            max_fetch_bytes: default_web_max_fetch_bytes(),
+            max_output_chars: default_web_max_output_chars(),
+            max_redirects: default_web_max_redirects(),
+            search_backend: WebSearchBackend::default(),
+            searxng_url: None,
+            limit: default_web_search_limit(),
+            max_limit: default_web_max_search_limit(),
+            user_agent: default_web_user_agent(),
+        }
+    }
+}
+
+impl WebConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.timeout_secs == 0 || self.timeout_secs > 120 {
+            return Err(ConfigError::Invalid(format!(
+                "web.timeout_secs '{}' must be in 1..=120",
+                self.timeout_secs
+            )));
+        }
+        if self.max_fetch_bytes < 1024 || self.max_fetch_bytes > 20 * 1024 * 1024 {
+            return Err(ConfigError::Invalid(format!(
+                "web.max_fetch_bytes '{}' must be in 1024..=20971520",
+                self.max_fetch_bytes
+            )));
+        }
+        if self.max_output_chars < 256 || self.max_output_chars > 500_000 {
+            return Err(ConfigError::Invalid(format!(
+                "web.max_output_chars '{}' must be in 256..=500000",
+                self.max_output_chars
+            )));
+        }
+        if self.max_redirects > 10 {
+            return Err(ConfigError::Invalid(format!(
+                "web.max_redirects '{}' must be in 0..=10",
+                self.max_redirects
+            )));
+        }
+        if self.max_limit == 0 || self.max_limit > 50 {
+            return Err(ConfigError::Invalid(format!(
+                "web.max_limit '{}' must be in 1..=50",
+                self.max_limit
+            )));
+        }
+        if self.limit == 0 || self.limit > self.max_limit {
+            return Err(ConfigError::Invalid(format!(
+                "web.limit '{}' must be in 1..={}",
+                self.limit, self.max_limit
+            )));
+        }
+        let ua = self.user_agent.trim();
+        if ua.is_empty() || ua.chars().any(|c| c.is_control()) {
+            return Err(ConfigError::Invalid(
+                "web.user_agent must be non-empty and contain no control characters".to_string(),
+            ));
+        }
+        if let Some(ref raw_url) = self.searxng_url {
+            let trimmed = raw_url.trim();
+            if !(trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+                || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "web.searxng_url '{}' must be a valid http:// or https:// URL",
+                    raw_url
+                )));
+            }
+        }
+        if self.enabled
+            && self.search_backend == WebSearchBackend::Searxng
+            && self
+                .searxng_url
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                .is_empty()
+        {
+            return Err(ConfigError::Invalid(
+                "web.searxng_url is required when web.search_backend = \"searxng\"".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Generic pluggable Watch / Task Watcher subsystem configuration (`[watches]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchesConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_watch_poll_interval_secs")]
+    pub poll_interval_secs: u64,
+    #[serde(default = "default_watch_max_duration_hours")]
+    pub max_duration_hours: u64,
+    /// When true and `quartermaster` is enabled, periodically scan `quartermaster-rs catchup --json`
+    /// for newly surfaced needs-you / blocked tasks.
+    #[serde(default = "default_true")]
+    pub include_catchup: bool,
+    #[serde(default = "default_true")]
+    pub quartermaster: bool,
+    #[serde(default = "default_true")]
+    pub systemd_unit: bool,
+    #[serde(default = "default_true")]
+    pub meridian_run: bool,
+    #[serde(default = "default_true")]
+    pub github_pr: bool,
+    #[serde(default = "default_watch_max_concurrent_polls")]
+    pub max_concurrent_polls: usize,
+    #[serde(default = "default_watch_error_notify_threshold")]
+    pub error_notify_threshold: u32,
+    #[serde(default = "default_systemctl_bin")]
+    pub systemctl_bin: String,
+    #[serde(default = "default_gh_bin")]
+    pub gh_bin: String,
+}
+
+impl Default for WatchesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            poll_interval_secs: default_watch_poll_interval_secs(),
+            max_duration_hours: default_watch_max_duration_hours(),
+            include_catchup: true,
+            quartermaster: true,
+            systemd_unit: true,
+            meridian_run: true,
+            github_pr: true,
+            max_concurrent_polls: default_watch_max_concurrent_polls(),
+            error_notify_threshold: default_watch_error_notify_threshold(),
+            systemctl_bin: default_systemctl_bin(),
+            gh_bin: default_gh_bin(),
+        }
+    }
+}
+
+impl WatchesConfig {
+    pub fn is_kind_enabled(&self, kind: crate::WatchKind) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        match kind {
+            crate::WatchKind::Quartermaster => self.quartermaster,
+            crate::WatchKind::SystemdUnit => self.systemd_unit,
+            crate::WatchKind::MeridianRun => self.meridian_run,
+            crate::WatchKind::GithubPr => self.github_pr,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.poll_interval_secs == 0 || self.poll_interval_secs > 86_400 {
+            return Err(ConfigError::Invalid(format!(
+                "watches.poll_interval_secs '{}' must be in 1..=86400",
+                self.poll_interval_secs
+            )));
+        }
+        if self.max_duration_hours == 0 || self.max_duration_hours > 720 {
+            return Err(ConfigError::Invalid(format!(
+                "watches.max_duration_hours '{}' must be in 1..=720",
+                self.max_duration_hours
+            )));
+        }
+        if self.max_concurrent_polls == 0 || self.max_concurrent_polls > 32 {
+            return Err(ConfigError::Invalid(format!(
+                "watches.max_concurrent_polls '{}' must be in 1..=32",
+                self.max_concurrent_polls
+            )));
+        }
+        if self.error_notify_threshold == 0 || self.error_notify_threshold > 100 {
+            return Err(ConfigError::Invalid(format!(
+                "watches.error_notify_threshold '{}' must be in 1..=100",
+                self.error_notify_threshold
+            )));
+        }
+        if self.enabled && self.systemd_unit {
+            validate_safe_binary_name("watches.systemctl_bin", &self.systemctl_bin)?;
+        }
+        if self.enabled && self.github_pr {
+            validate_safe_binary_name("watches.gh_bin", &self.gh_bin)?;
+        }
+        Ok(())
+    }
+}
+
+fn default_web_timeout_secs() -> u64 {
+    10
+}
+
+fn default_web_max_fetch_bytes() -> usize {
+    2 * 1024 * 1024
+}
+
+fn default_web_max_output_chars() -> usize {
+    50_000
+}
+
+fn default_web_max_redirects() -> u8 {
+    5
+}
+
+fn default_web_search_limit() -> usize {
+    8
+}
+
+fn default_web_max_search_limit() -> usize {
+    20
+}
+
+fn default_web_user_agent() -> String {
+    "Meridian/0.1 (local personal assistant)".to_string()
+}
+
+fn default_watch_poll_interval_secs() -> u64 {
+    60
+}
+
+fn default_watch_max_duration_hours() -> u64 {
+    24
+}
+
+fn default_watch_max_concurrent_polls() -> usize {
+    4
+}
+
+fn default_watch_error_notify_threshold() -> u32 {
+    3
+}
+
+fn default_systemctl_bin() -> String {
+    "systemctl".to_string()
+}
+
+fn default_gh_bin() -> String {
+    "gh".to_string()
 }
 
 fn default_quartermaster_bin() -> String {
@@ -1195,5 +1582,55 @@ mod tests {
         cfg.roles
             .insert("invalid_role".into(), HarnessPolicyOverride::default());
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn web_and_watches_config_defaults_validation_and_qm_alias() {
+        let cfg = MeridianConfig::default();
+        assert!(cfg.web.enabled);
+        assert_eq!(cfg.web.timeout_secs, 10);
+        assert_eq!(cfg.web.max_redirects, 5);
+        assert_eq!(cfg.web.search_backend, WebSearchBackend::Duckduckgo);
+        assert!(cfg.watches.enabled);
+        assert_eq!(cfg.watches.poll_interval_secs, 60);
+        assert_eq!(cfg.watches.max_duration_hours, 24);
+        assert!(cfg.watches.include_catchup);
+        assert!(cfg.validate().is_ok());
+
+        // SearXNG backend requires valid http(s) searxng_url
+        let mut bad_web = MeridianConfig::default();
+        bad_web.web.search_backend = WebSearchBackend::Searxng;
+        assert!(bad_web.validate().is_err());
+        bad_web.web.searxng_url = Some("file:///etc/passwd".into());
+        assert!(bad_web.validate().is_err());
+        bad_web.web.searxng_url = Some("http://127.0.0.1:8080".into());
+        assert!(bad_web.validate().is_ok());
+
+        // Invalid web bounds rejected
+        let mut bad_limit = MeridianConfig::default();
+        bad_limit.web.limit = 25;
+        bad_limit.web.max_limit = 20;
+        assert!(bad_limit.validate().is_err());
+
+        // [quartermaster.watch] alias/override merges onto [watches]
+        let mut aliased = MeridianConfig::default();
+        aliased.quartermaster.watch = Some(QuartermasterWatchOverride {
+            enabled: Some(false),
+            poll_interval_secs: Some(30),
+            max_duration_hours: Some(12),
+            include_catchup: Some(false),
+        });
+        assert!(aliased.validate().is_ok());
+        let eff = aliased.effective_watches_config();
+        assert!(!eff.quartermaster);
+        assert!(eff.systemd_unit);
+        assert_eq!(eff.poll_interval_secs, 30);
+        assert_eq!(eff.max_duration_hours, 12);
+        assert!(!eff.include_catchup);
+
+        // Dangerous binary names rejected in [watches]
+        let mut bad_bin = MeridianConfig::default();
+        bad_bin.watches.systemctl_bin = "systemctl; rm -rf /".into();
+        assert!(bad_bin.validate().is_err());
     }
 }
