@@ -138,3 +138,39 @@ enabled = true
 bin = "quartermaster-rs"
 timeout_secs = 30
 require_approval_for_dispatch = true
+# Optional alias/override for [watches] Quartermaster polling settings:
+# [quartermaster.watch]
+# enabled = true
+# poll_interval_secs = 60
+# max_duration_hours = 24
+# include_catchup = true
+
+[web]
+# Built-in read-only SSRF-safe web search & fetch (/api/v1/web/{search,fetch}, `mrd web ...`).
+enabled = true
+timeout_secs = 10
+max_fetch_bytes = 2097152     # 2 MiB download cap
+max_output_chars = 50000      # returned Markdown/text cap
+max_redirects = 5
+# Search backend: "duckduckgo" (default, zero API key) | "brave" | "tavily" | "searxng"
+# Optional API keys are read from BRAVE_API_KEY / TAVILY_API_KEY env vars and never logged.
+search_backend = "duckduckgo"
+# searxng_url = "http://127.0.0.1:8080"
+limit = 8
+max_limit = 20
+
+[watches]
+# Unified pluggable Watch / Task Watcher subsystem (/api/v1/watches, `mrd watch ...`).
+# Watches survive meridiand restarts, deduplicate alerts, and respect notification quiet hours.
+enabled = true
+poll_interval_secs = 60
+max_duration_hours = 24
+include_catchup = true
+quartermaster = true
+systemd_unit = true
+meridian_run = true
+github_pr = true
+max_concurrent_polls = 4
+error_notify_threshold = 3
+systemctl_bin = "systemctl"
+gh_bin = "gh"

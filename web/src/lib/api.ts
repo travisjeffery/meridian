@@ -18,6 +18,7 @@ import type {
   MemoryProposal,
   MemorySearchResponse,
   MeridianCard,
+  NotificationRecord,
   OutboxIntentRecord,
   ProactiveRunRecord,
   ProvenanceSlice,
@@ -34,6 +35,9 @@ import type {
   ThreadSummary,
   TimingWheelStats,
   WakeBudgetSnapshot,
+  WatchKind,
+  WatchRecord,
+  WatchStatus,
   WebAuthnCredentialRecord,
   WorkResponse,
 } from './types';
@@ -1019,4 +1023,45 @@ export async function dismissReflectorProposal(
     method: 'POST',
     body: JSON.stringify({ note }),
   });
+}
+
+// =============================================================================
+// Generic Watches & Notifications Endpoints
+// =============================================================================
+
+export async function listWatches(params?: {
+  kind?: WatchKind | '';
+  status?: WatchStatus | 'all';
+}): Promise<{ watches: WatchRecord[]; active_count: number; enabled?: boolean }> {
+  const qs = new URLSearchParams();
+  if (params?.kind) qs.set('kind', params.kind);
+  if (params?.status) qs.set('status', params.status);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return apiFetch(`/api/v1/watches${suffix}`);
+}
+
+export async function createWatch(payload: {
+  kind: WatchKind;
+  target: string;
+  thread_id?: string | null;
+  label?: string;
+  options?: Record<string, unknown>;
+}): Promise<{ watch: WatchRecord; created: boolean }> {
+  return apiFetch('/api/v1/watches', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteWatch(
+  watchId: string,
+): Promise<{ canceled: boolean; watch: WatchRecord }> {
+  return apiFetch(`/api/v1/watches/${encodeURIComponent(watchId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function listNotifications(): Promise<NotificationRecord[]> {
+  const data = await apiFetch<{ notifications: NotificationRecord[] }>('/api/v1/notifications');
+  return data.notifications ?? [];
 }

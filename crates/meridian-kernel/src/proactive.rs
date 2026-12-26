@@ -823,6 +823,25 @@ pub fn default_seed_sentinels() -> Vec<SentinelSpec> {
             urgency: NotificationUrgency::P1Action,
             enabled: false,
         },
+        SentinelSpec {
+            id: SentinelId::from_parts(1_766_700_000_000, 0x5E04),
+            name: "Watch Poller".to_string(),
+            poll_interval_secs: 60,
+            probe: SentinelProbeKind::LocalMetric {
+                metric_name: "watch_poller".to_string(),
+            },
+            predicate: SentinelPredicate::JsonPathGt {
+                path: "notified_count".to_string(),
+                threshold: 0.0,
+            },
+            dedup_key_path: Some("dedup_key".to_string()),
+            min_consecutive_matches: 1,
+            cooldown_secs: 60,
+            triage_tier: ModelTier::T0Fast,
+            triage_budget,
+            urgency: NotificationUrgency::P1Action,
+            enabled: false,
+        },
     ]
 }
 

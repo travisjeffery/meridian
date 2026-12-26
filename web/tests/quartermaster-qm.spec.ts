@@ -242,6 +242,12 @@ test.describe('Quartermaster /qm slash commands (client parser & web composer UX
     await page.route('**/api/v1/notifications/presence', async (route) => {
       await route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' });
     });
+    await page.route('**/api/v1/notifications', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: '{"notifications":[]}' });
+    });
+    await page.route('**/api/v1/watches**', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: '{"watches":[],"active_count":0,"enabled":true}' });
+    });
 
     await page.route('**/api/v1/quartermaster/dispatch', async (route) => {
       const payload = route.request().postDataJSON() as Record<string, unknown>;

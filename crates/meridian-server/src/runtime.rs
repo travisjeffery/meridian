@@ -1,5 +1,7 @@
 use crate::quartermaster::{QuartermasterBridge, QuartermasterError};
 use crate::sprint3::{AtlasServices, WheelJob};
+use crate::watch::{RegisterWatchRequest, WatchService};
+use crate::web_tools::WebToolsService;
 use meridian_harness::{HarnessEvent, HarnessRouter, LlmPriority, StepRequest};
 use meridian_kernel::{
     CompactionPolicy, ContextBudgetConfig, ContextBuildRequest, CriticVerdictRecord,
@@ -20,7 +22,7 @@ use meridian_types::{
     CriticVerdict, DeadLetterResolution, EventEnvelope, EventPayload, HarnessKind, HarnessRole,
     LeaseId, MeridianConfig, ModelFamily, ModelTier, NodeId, NodeKind, OutboxIntentId, OutboxState,
     ReconcileOutcome, SecretScrubber, SecurityLayer, ThreadId, TimestampMs, TurnId, TurnState,
-    supports_remote_idempotency_key,
+    WatchId, WatchKind, WatchSource, WatchStatus, supports_remote_idempotency_key,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -246,6 +248,8 @@ pub struct RuntimeHandle {
     storage: Storage,
     mcp: McpMuxClient,
     quartermaster: QuartermasterBridge,
+    web_tools: WebToolsService,
+    watches: WatchService,
     harness_router: HarnessRouter,
     notifier: NotificationRouter,
     atlas: AtlasServices,
@@ -305,6 +309,13 @@ impl RuntimeHandle {
         let _ = std::fs::create_dir_all(&scratch_dir);
         let quartermaster =
             QuartermasterBridge::new(config_arc.quartermaster.clone(), scrubber.clone());
+        let web_tools = WebToolsService::new(config_arc.web.clone(), scrubber.clone());
+        let watches = WatchService::new(
+            config_arc.effective_watches_config(),
+            storage.clone(),
+            quartermaster.clone(),
+            scrubber.clone(),
+        );
 
         let boot_epoch = Ulid::new().to_string();
 
@@ -315,6 +326,8 @@ impl RuntimeHandle {
             storage: storage.clone(),
             mcp: mcp.clone(),
             quartermaster: quartermaster.clone(),
+            web_tools: web_tools.clone(),
+            watches: watches.clone(),
             harness_router: harness_router.clone(),
             notifier: notifier.clone(),
             atlas: atlas.clone(),
@@ -326,6 +339,7 @@ impl RuntimeHandle {
             storage,
             mcp,
             quartermaster,
+            watches,
             harness_router,
             notifier,
             atlas,
@@ -362,6 +376,14 @@ impl RuntimeHandle {
 
     pub fn quartermaster(&self) -> &QuartermasterBridge {
         &self.quartermaster
+    }
+
+    pub fn web_tools(&self) -> &WebToolsService {
+        &self.web_tools
+    }
+
+    pub fn watches(&self) -> &WatchService {
+        &self.watches
     }
 
     pub fn harness_router(&self) -> &HarnessRouter {
@@ -441,6 +463,11 @@ impl RuntimeHandle {
         if is_qm_slash_command(&text) {
             return self
                 .submit_qm_slash_command(thread_id, text, device_id)
+                .await;
+        }
+        if is_watch_slash_command(&text) {
+            return self
+                .submit_watch_slash_command(thread_id, text, device_id)
                 .await;
         }
 
@@ -688,6 +715,15 @@ impl RuntimeHandle {
             };
             match runtime.quartermaster.execute_action(&parsed).await {
                 Ok(res) => {
+                    if let QuartermasterAction::Dispatch(ref dispatch_req) = parsed {
+                        runtime.watches.register_auto_quartermaster_dispatch(
+                            &runtime,
+                            &dispatch_req.id,
+                            Some(thread_id),
+                            res.data.as_ref(),
+                            now_ms(),
+                        );
+                    }
                     let cas_hash = runtime
                         .storage
                         .put_cas_blob("application/json", res.raw_output.as_bytes(), now_ms())
@@ -966,6 +1002,120 @@ impl RuntimeHandle {
         Ok(())
     }
 
+    /// Unified notification emitter used by both Sentinel alerts and Watch alerts:
+    /// applies quiet hours + urgency policy via `NotificationRouter`, broadcasts an inline SSE
+    /// notification frame when permitted, and persists a durable record into `notifications_log`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn emit_notification(
+        &self,
+        urgency: meridian_types::NotificationUrgency,
+        source_id: &str,
+        title: &str,
+        body: &str,
+        route: Option<String>,
+        dedup_key: &str,
+        urgent: bool,
+        now_ms: TimestampMs,
+    ) {
+        let subs: Vec<PushSubscriptionTarget> = self
+            .storage
+            .list_push_subscriptions()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| PushSubscriptionTarget {
+                sub_id: s.sub_id,
+                endpoint: s.endpoint,
+                p256dh_b64: s.p256dh_b64,
+                auth_b64: s.auth_b64,
+            })
+            .collect();
+        let req = NotificationRequest {
+            urgency,
+            source_id: source_id.to_string(),
+            title: title.to_string(),
+            body: body.to_string(),
+            route: route.clone(),
+            dedup_key: dedup_key.to_string(),
+            urgent,
+        };
+        let report = self.notifier.dispatch(&req, &subs, now_ms).await;
+        let channel = if report.web_push_sent > 0 && report.dbus_sent {
+            "dbus+web_push"
+        } else if report.web_push_sent > 0 {
+            "web_push"
+        } else if report.dbus_sent {
+            "dbus"
+        } else {
+            "inline"
+        }
+        .to_string();
+
+        if report.plan.send_inline {
+            let mut frame = StreamFrame::empty("notification");
+            frame.notification = Some(serde_json::json!({
+                "urgency": urgency.as_str(),
+                "channel": channel,
+                "title": title,
+                "body": body,
+                "route": route,
+                "dedup_key": dedup_key,
+                "status": report.status,
+            }));
+            let _ = self.stream_tx.send(frame);
+        }
+
+        if let Err(err) = self
+            .record_notification(
+                urgency,
+                channel,
+                req.title,
+                req.body,
+                req.route,
+                req.dedup_key,
+                report.status,
+            )
+            .await
+        {
+            warn!(%err, "failed to persist notification audit event");
+        }
+    }
+
+    pub async fn append_thread_notice(
+        &self,
+        thread_id: ThreadId,
+        text: String,
+        model: String,
+    ) -> Result<(), RuntimeError> {
+        self.send_data(KernelInput::AppendThreadNotice {
+            thread_id,
+            text,
+            model,
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn submit_watch_slash_command(
+        &self,
+        thread_id: ThreadId,
+        text: String,
+        device_id: String,
+    ) -> Result<TurnId, RuntimeError> {
+        let turn_id = self
+            .start_direct_turn(thread_id, text.clone(), device_id)
+            .await?;
+        let runtime = self.clone();
+
+        tokio::spawn(async move {
+            let reply_md = execute_watch_slash_command(&runtime, thread_id, &text);
+            let _ = runtime
+                .finish_direct_turn(thread_id, turn_id, "watch:slash".to_string(), reply_md)
+                .await;
+        });
+
+        Ok(turn_id)
+    }
+
     pub async fn cancel_active_turn(
         &self,
         thread_id: ThreadId,
@@ -1162,13 +1312,17 @@ impl RuntimeHandle {
                 edges,
             })
             .await?;
-        let ids = events
+        let ids: Vec<NodeId> = events
             .iter()
             .filter_map(|e| match &e.payload {
                 EventPayload::WorkGraphNodeAdded { node_id, .. } => Some(*node_id),
                 _ => None,
             })
             .collect();
+        if !ids.is_empty() {
+            self.watches
+                .register_auto_meridian_run(self, turn_id, thread_id, ids.len(), now_ms());
+        }
         Ok(ids)
     }
 
@@ -1395,6 +1549,7 @@ struct RuntimeActor {
     storage: Storage,
     mcp: McpMuxClient,
     quartermaster: QuartermasterBridge,
+    watches: WatchService,
     harness_router: HarnessRouter,
     notifier: NotificationRouter,
     atlas: AtlasServices,
@@ -1532,6 +1687,7 @@ impl RuntimeActor {
         let due_jobs = self.atlas.poll_due_wheel_jobs(now);
         for job in due_jobs {
             let atlas = self.atlas.clone();
+            let watches = self.watches.clone();
             let rt = self.runtime_self.clone();
             tokio::spawn(async move {
                 match job {
@@ -1546,6 +1702,16 @@ impl RuntimeActor {
                             .await
                         {
                             warn!(%sentinel_id, error = %e, "scheduled sentinel poll failed");
+                        }
+                    }
+                    WheelJob::Watch { watch_id } => {
+                        if let Err(e) = watches.poll_watch_once(&rt, watch_id, now).await {
+                            warn!(%watch_id, error = %e, "scheduled watch poll failed");
+                        }
+                    }
+                    WheelJob::WatchCatchup => {
+                        if let Err(e) = watches.run_catchup_scan_once(&rt, now).await {
+                            warn!(error = %e, "scheduled watch catchup scan failed");
                         }
                     }
                 }
@@ -1951,6 +2117,8 @@ impl RuntimeActor {
             } => {
                 let mcp = self.mcp.clone();
                 let quartermaster = self.quartermaster.clone();
+                let watches = self.watches.clone();
+                let runtime_self = self.runtime_self.clone();
                 let data_tx = self.data_tx.clone();
                 let storage = self.storage.clone();
                 tokio::spawn(async move {
@@ -1984,6 +2152,7 @@ impl RuntimeActor {
                                     .map(|m| m.hash);
                                 let preview: String = res.summary.chars().take(4000).collect();
                                 let remote_ref = format!("quartermaster:dispatch:{intent_id}");
+                                let (confirm_tx, confirm_rx) = oneshot::channel();
                                 let _ = data_tx
                                     .send(DataCommand::Step {
                                         input: KernelInput::OutboxConfirmed {
@@ -1993,9 +2162,27 @@ impl RuntimeActor {
                                             output_cas_hash: cas_hash,
                                         },
                                         tool_error_kind: None,
-                                        reply: None,
+                                        reply: Some(confirm_tx),
                                     })
                                     .await;
+                                // Auto-register watch ONLY after approved dispatch executed & confirmed!
+                                if matches!(confirm_rx.await, Ok(Ok(_)))
+                                    && let Ok(staged) =
+                                        StagedQuartermasterDispatch::parse_and_verify(&payload_json)
+                                {
+                                    let intent_thread_id = storage
+                                        .get_outbox_intent(intent_id)
+                                        .ok()
+                                        .flatten()
+                                        .and_then(|i| i.thread_id);
+                                    watches.register_auto_quartermaster_dispatch(
+                                        &runtime_self,
+                                        &staged.id,
+                                        intent_thread_id,
+                                        res.data.as_ref(),
+                                        now_ms(),
+                                    );
+                                }
                             }
                             Err(err) => {
                                 let _ = data_tx
@@ -2787,6 +2974,8 @@ impl RuntimeActor {
                 let storage = self.storage.clone();
                 let atlas = self.atlas.clone();
                 let quartermaster = self.quartermaster.clone();
+                let watches = self.watches.clone();
+                let runtime_self = self.runtime_self.clone();
                 let allowed_servers = self.config.mcp.allowed_servers.clone();
                 let scrubber = self.scrubber.clone();
                 let timeout_secs = self.config.harness.turn_timeout_secs;
@@ -3186,6 +3375,17 @@ impl RuntimeActor {
                                 };
                                 match exec_res {
                                     Ok(res) => {
+                                        if let QuartermasterAction::Dispatch(ref dispatch_req) =
+                                            action
+                                        {
+                                            watches.register_auto_quartermaster_dispatch(
+                                                &runtime_self,
+                                                &dispatch_req.id,
+                                                Some(thread_id),
+                                                res.data.as_ref(),
+                                                now_ms(),
+                                            );
+                                        }
                                         let cas_hash = storage
                                             .put_cas_blob(
                                                 "application/json",
@@ -4321,6 +4521,120 @@ pub(crate) fn resolve_critic_verdict(result: Result<&str, &str>) -> CriticVerdic
                 backend_err.chars().take(240).collect::<String>()
             ),
         },
+    }
+}
+
+pub fn is_watch_slash_command(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed == "/watch" || trimmed.starts_with("/watch ") || trimmed.starts_with("/watch\t")
+}
+
+fn execute_watch_slash_command(runtime: &RuntimeHandle, thread_id: ThreadId, text: &str) -> String {
+    use std::str::FromStr;
+
+    let parts: Vec<&str> = text.split_whitespace().collect();
+    if parts.len() <= 1 || parts[1] == "list" {
+        let mut kind_filter = None;
+        let mut i = 2usize;
+        while i < parts.len() {
+            if parts[i] == "--kind" && i + 1 < parts.len() {
+                match WatchKind::from_str(parts[i + 1]) {
+                    Ok(k) => kind_filter = Some(k),
+                    Err(e) => return format!("**Watch Error:** `{e}`"),
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        match runtime
+            .storage()
+            .list_watches(kind_filter, Some(WatchStatus::Active))
+        {
+            Ok(list) if list.is_empty() => "No active watches.".to_string(),
+            Ok(list) => {
+                let mut out = format!("### Active Watches ({})\n\n", list.len());
+                for w in list {
+                    let title = w
+                        .label
+                        .as_deref()
+                        .or(w.title.as_deref())
+                        .unwrap_or(&w.target);
+                    out.push_str(&format!(
+                        "- `{}` [{}] `{}` — state: `{}` ({})\n",
+                        w.watch_id,
+                        w.kind.as_str(),
+                        w.target,
+                        w.last_state,
+                        title
+                    ));
+                }
+                out.trim().to_string()
+            }
+            Err(e) => format!("**Watch Error:** `{e}`"),
+        }
+    } else if parts[1] == "add" {
+        if parts.len() < 4 {
+            return "**Usage:** `/watch add <quartermaster|systemd_unit|meridian_run|github_pr> <target> [--log PATH]`".to_string();
+        }
+        let kind = match WatchKind::from_str(parts[2]) {
+            Ok(k) => k,
+            Err(e) => return format!("**Watch Error:** `{e}`"),
+        };
+        let target = parts[3].to_string();
+        let mut log_path: Option<String> = None;
+        let mut i = 4usize;
+        while i < parts.len() {
+            if parts[i] == "--log" && i + 1 < parts.len() {
+                log_path = Some(parts[i + 1].to_string());
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        let options = match log_path {
+            Some(lp) => serde_json::json!({ "log_path": lp }),
+            None => serde_json::json!({}),
+        };
+        let req = RegisterWatchRequest {
+            kind,
+            target,
+            thread_id: Some(thread_id),
+            source: WatchSource::Manual,
+            label: None,
+            title: None,
+            options,
+            poll_interval_secs: None,
+            max_duration_hours: None,
+        };
+        match runtime.watches().register_watch(runtime, req, now_ms()) {
+            Ok((w, created)) => format!(
+                "{} watch `{}` for `{}` (`{}`).",
+                if created {
+                    "Registered"
+                } else {
+                    "Already watching"
+                },
+                w.watch_id,
+                w.kind.as_str(),
+                w.target
+            ),
+            Err(e) => format!("**Watch Error:** `{e}`"),
+        }
+    } else if parts[1] == "remove" || parts[1] == "cancel" {
+        let Some(id_raw) = parts.get(2) else {
+            return "**Usage:** `/watch remove <watch_id>`".to_string();
+        };
+        let Ok(wid) = WatchId::from_str(id_raw) else {
+            return format!("**Watch Error:** invalid watch_id `{id_raw}`");
+        };
+        match runtime.watches().cancel_watch(runtime, wid, now_ms()) {
+            Ok(Some(w)) => format!("Canceled watch `{}` (`{}`).", w.watch_id, w.target),
+            Ok(None) => format!("Watch `{id_raw}` not found."),
+            Err(e) => format!("**Watch Error:** `{e}`"),
+        }
+    } else {
+        "**Usage:** `/watch list [--kind K]` | `/watch add <kind> <target> [--log PATH]` | `/watch remove <id>`".to_string()
     }
 }
 

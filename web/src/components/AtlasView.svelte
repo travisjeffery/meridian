@@ -6,6 +6,8 @@
     correctMemoryClaim,
     createCadence,
     createMemoryClaim,
+    createWatch,
+    deleteWatch,
     getMcpHealth,
     getMemoryGraph,
     getThreadContext,
@@ -15,6 +17,7 @@
     listMemoryProposals,
     listProactiveRuns,
     listSentinels,
+    listWatches,
     loadThreadSkill,
     mountThreadTools,
     pinMemoryClaim,
@@ -43,9 +46,11 @@
     ThreadContextResponse,
     TimingWheelStats,
     WakeBudgetSnapshot,
+    WatchKind,
+    WatchRecord,
   } from '../lib/types';
 
-  type AtlasSubTab = 'memory' | 'proactive' | 'tools' | 'mcp';
+  type AtlasSubTab = 'memory' | 'proactive' | 'watches' | 'tools' | 'mcp';
 
   interface Props {
     activeThreadId: string | null;
@@ -106,6 +111,18 @@
 
   // MCP Health state
   let mcpHealth = $state<McpHealthResponse | null>(null);
+
+  // Watches state
+  let watches = $state<WatchRecord[]>([]);
+  let watchKindFilter = $state<WatchKind | ''>('');
+  let watchStatusFilter = $state<'active' | 'all'>('active');
+  let showAddWatch = $state(false);
+  let newWatchKind = $state<WatchKind>('quartermaster');
+  let newWatchTarget = $state('');
+  let newWatchLabel = $state('');
+  let newWatchLogPath = $state('');
+
+  const activeWatchCount = $derived(watches.filter((w) => w.status === 'active').length);
 
   const pendingProposals = $derived(proposals.filter((p) => p.status === 'pending'));
 
@@ -268,11 +285,99 @@
     mcpHealth = await getMcpHealth();
   }
 
+  async function refreshWatchesData() {
+    const res = await listWatches({
+      kind: watchKindFilter || undefined,
+      status: watchStatusFilter,
+    });
+    watches = res.watches ?? [];
+  }
+
+  function watchTargetPlaceholder(kind: WatchKind): string {
+    switch (kind) {
+      case 'quartermaster':
+        return 'Task ID (e.g. t-abc123)';
+      case 'systemd_unit':
+        return 'Unit name (e.g. nightly-build.service)';
+      case 'meridian_run':
+        return 'turn:<ULID> or node:<ULID>';
+      case 'github_pr':
+        return 'owner/repo#number or PR URL';
+    }
+  }
+
+  function watchStateBadgeTone(state: string): string {
+    switch (state) {
+      case 'succeeded':
+      case 'ci_passed':
+      case 'merged':
+        return 'border-teal-500/40 bg-teal-500/15 text-teal-200';
+      case 'needs_attention':
+      case 'ci_failed':
+        return 'border-amber-500/40 bg-amber-500/15 text-amber-200';
+      case 'failed':
+        return 'border-rose-500/40 bg-rose-500/15 text-rose-200';
+      case 'running':
+        return 'border-sky-500/40 bg-sky-500/15 text-sky-200';
+      default:
+        return 'border-slate-700 bg-slate-800 text-slate-300';
+    }
+  }
+
+  async function handleAddWatch() {
+    if (!newWatchTarget.trim()) return;
+    busyKey = 'add-watch';
+    feedback = null;
+    try {
+      const options: Record<string, unknown> = {};
+      if (newWatchKind === 'systemd_unit' && newWatchLogPath.trim()) {
+        options.log_path = newWatchLogPath.trim();
+      }
+      const res = await createWatch({
+        kind: newWatchKind,
+        target: newWatchTarget.trim(),
+        thread_id: activeThreadId,
+        label: newWatchLabel.trim() || undefined,
+        options,
+      });
+      newWatchTarget = '';
+      newWatchLabel = '';
+      newWatchLogPath = '';
+      showAddWatch = false;
+      feedback = {
+        tone: 'ok',
+        text: res.created
+          ? `Registered ${res.watch.kind} watch for ${res.watch.target}.`
+          : `Already watching ${res.watch.kind} ${res.watch.target}.`,
+      };
+      await refreshWatchesData();
+    } catch (e) {
+      feedback = { tone: 'err', text: e instanceof Error ? e.message : String(e) };
+    } finally {
+      busyKey = null;
+    }
+  }
+
+  async function handleCancelWatch(watch: WatchRecord) {
+    busyKey = `watch-cancel:${watch.watch_id}`;
+    feedback = null;
+    try {
+      await deleteWatch(watch.watch_id);
+      feedback = { tone: 'ok', text: `Canceled watch for ${watch.target}.` };
+      await refreshWatchesData();
+    } catch (e) {
+      feedback = { tone: 'err', text: e instanceof Error ? e.message : String(e) };
+    } finally {
+      busyKey = null;
+    }
+  }
+
   export async function refreshActiveSubTab() {
     loading = true;
     try {
       if (subTab === 'memory') await refreshMemoryData();
       else if (subTab === 'proactive') await refreshProactiveData();
+      else if (subTab === 'watches') await refreshWatchesData();
       else if (subTab === 'tools') await refreshToolsData();
       else await refreshMcpHealthData();
     } catch (e) {
@@ -571,12 +676,19 @@
 
   onMount(() => {
     void refreshMemoryData();
+    void listWatches({ status: 'active' })
+      .then((res) => {
+        watches = res.watches ?? [];
+      })
+      .catch(() => {
+        // non-fatal if watches endpoint unavailable in mocks
+      });
   });
 </script>
 
 <div class="mx-auto flex w-full max-w-4xl flex-col gap-3 py-4" data-testid="atlas-view">
-  <!-- Atlas Sub-Navigation (2x2 mobile, 4-col desktop, >=44px touch targets) -->
-  <div class="grid grid-cols-2 gap-1.5 sm:grid-cols-4" role="tablist" aria-label="Atlas sections">
+  <!-- Atlas Sub-Navigation (2-col mobile, 5-col desktop, >=44px touch targets) -->
+  <div class="grid grid-cols-2 gap-1.5 sm:grid-cols-5" role="tablist" aria-label="Atlas sections">
     <button
       type="button"
       role="tab"
@@ -609,6 +721,27 @@
       onclick={() => void switchSubTab('proactive')}
     >
       Proactive
+    </button>
+
+    <button
+      type="button"
+      role="tab"
+      aria-selected={subTab === 'watches'}
+      data-testid="atlas-subtab-watches"
+      class="touch-target flex items-center justify-center gap-1.5 rounded-xl border px-2 text-xs font-semibold transition {subTab === 'watches'
+        ? 'border-teal-400/60 bg-teal-500/15 text-teal-100'
+        : 'border-slate-800 bg-[#121721] text-slate-300 hover:border-slate-700'}"
+      onclick={() => void switchSubTab('watches')}
+    >
+      <span>Watches</span>
+      {#if activeWatchCount > 0}
+        <span
+          data-testid="atlas-watches-active-badge"
+          class="rounded-full bg-teal-400 px-1.5 py-0.5 text-[10px] font-bold leading-none text-slate-950"
+        >
+          {activeWatchCount}
+        </span>
+      {/if}
     </button>
 
     <button
@@ -1432,7 +1565,212 @@
     </section>
 
   <!-- ====================================================================== -->
-  <!-- SUB-TAB 3: PROGRESSIVE TOOLS, SKILLS & COMPACTION/KV-CACHE             -->
+  <!-- SUB-TAB 3: UNIFIED TASK WATCHES (ALL PROVIDERS)                        -->
+  <!-- ====================================================================== -->
+  {:else if subTab === 'watches'}
+    <section class="space-y-3" data-testid="atlas-watches-section">
+      <div class="rounded-2xl border border-slate-800 bg-[#121721] p-3 space-y-2.5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 class="text-xs font-semibold uppercase tracking-wide text-slate-200">
+              Task Watches ({watches.length})
+            </h2>
+            <p class="text-[11px] text-slate-400">
+              Unified watcher across Quartermaster, systemd --user units, Meridian DAG runs, and GitHub PRs.
+            </p>
+          </div>
+          <button
+            type="button"
+            data-testid="watch-add-toggle"
+            class="touch-target shrink-0 rounded-xl border border-teal-500/40 bg-teal-500/10 px-3 text-xs font-semibold text-teal-200 hover:bg-teal-500/20"
+            onclick={() => (showAddWatch = !showAddWatch)}
+          >
+            {showAddWatch ? 'Close' : '+ Add Watch'}
+          </button>
+        </div>
+
+        <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
+          <select
+            bind:value={watchKindFilter}
+            onchange={() => void refreshWatchesData()}
+            aria-label="Filter watches by kind"
+            data-testid="watch-kind-filter"
+            class="mobile-safe-input rounded-xl border border-slate-700/80 bg-[#0b0e13] px-3 py-2 text-slate-100"
+          >
+            <option value="">All kinds</option>
+            <option value="quartermaster">quartermaster</option>
+            <option value="systemd_unit">systemd_unit</option>
+            <option value="meridian_run">meridian_run</option>
+            <option value="github_pr">github_pr</option>
+          </select>
+
+          <div class="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              data-testid="watch-status-active-btn"
+              class="touch-target rounded-xl border px-3 text-xs font-medium transition {watchStatusFilter === 'active'
+                ? 'border-teal-400/60 bg-teal-500/15 text-teal-100'
+                : 'border-slate-700/80 bg-slate-900/70 text-slate-300'}"
+              onclick={() => {
+                watchStatusFilter = 'active';
+                void refreshWatchesData();
+              }}
+            >
+              Active
+            </button>
+            <button
+              type="button"
+              data-testid="watch-status-all-btn"
+              class="touch-target rounded-xl border px-3 text-xs font-medium transition {watchStatusFilter === 'all'
+                ? 'border-teal-400/60 bg-teal-500/15 text-teal-100'
+                : 'border-slate-700/80 bg-slate-900/70 text-slate-300'}"
+              onclick={() => {
+                watchStatusFilter = 'all';
+                void refreshWatchesData();
+              }}
+            >
+              All History
+            </button>
+          </div>
+        </div>
+
+        {#if showAddWatch}
+          <form
+            data-testid="watch-add-form"
+            class="space-y-2 rounded-xl border border-slate-700/80 bg-[#0b0e13] p-3"
+            onsubmit={(ev) => {
+              ev.preventDefault();
+              void handleAddWatch();
+            }}
+          >
+            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <select
+                bind:value={newWatchKind}
+                aria-label="Watch kind"
+                data-testid="watch-add-kind"
+                class="mobile-safe-input rounded-xl border border-slate-700 bg-[#121721] px-3 py-2 text-slate-100"
+              >
+                <option value="quartermaster">quartermaster</option>
+                <option value="systemd_unit">systemd_unit</option>
+                <option value="meridian_run">meridian_run</option>
+                <option value="github_pr">github_pr</option>
+              </select>
+              <input
+                type="text"
+                bind:value={newWatchTarget}
+                placeholder={watchTargetPlaceholder(newWatchKind)}
+                aria-label="Watch target"
+                data-testid="watch-add-target"
+                class="mobile-safe-input rounded-xl border border-slate-700 bg-[#121721] px-3 py-2 font-mono text-slate-100 placeholder-slate-400"
+              />
+            </div>
+            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <input
+                type="text"
+                bind:value={newWatchLabel}
+                placeholder="Optional label..."
+                aria-label="Watch label"
+                data-testid="watch-add-label"
+                class="mobile-safe-input rounded-xl border border-slate-700 bg-[#121721] px-3 py-2 text-slate-100 placeholder-slate-400"
+              />
+              {#if newWatchKind === 'systemd_unit'}
+                <input
+                  type="text"
+                  bind:value={newWatchLogPath}
+                  placeholder="Optional log file path (4 KiB tail)..."
+                  aria-label="Log file path"
+                  data-testid="watch-add-log-path"
+                  class="mobile-safe-input rounded-xl border border-slate-700 bg-[#121721] px-3 py-2 font-mono text-slate-100 placeholder-slate-400"
+                />
+              {/if}
+            </div>
+            <button
+              type="submit"
+              data-testid="watch-add-submit-btn"
+              disabled={busyKey === 'add-watch' || !newWatchTarget.trim()}
+              class="touch-target rounded-xl bg-teal-400 px-4 text-xs font-semibold text-slate-950 hover:bg-teal-300 disabled:opacity-40"
+            >
+              Start Watching
+            </button>
+          </form>
+        {/if}
+      </div>
+
+      {#if watches.length === 0}
+        <div
+          data-testid="watches-empty"
+          class="rounded-2xl border border-slate-800 bg-[#121721] p-4 text-xs text-slate-400"
+        >
+          No watches match this filter. Watches are auto-registered on Quartermaster dispatches and background DAG runs, or added manually above.
+        </div>
+      {:else}
+        <div class="space-y-2" data-testid="watches-list">
+          {#each watches as w (w.watch_id)}
+            <article
+              data-testid="watch-card"
+              class="rounded-2xl border border-slate-800 bg-[#121721] p-3 space-y-2"
+            >
+              <div class="flex flex-wrap items-start justify-between gap-2">
+                <div class="min-w-0 flex-1 space-y-1">
+                  <div class="flex flex-wrap items-center gap-1.5 text-xs">
+                    <span class="rounded-md border border-slate-700 bg-slate-900 px-2 py-0.5 font-mono text-[10px] font-semibold text-teal-200">
+                      {w.kind}
+                    </span>
+                    <span
+                      data-testid="watch-state-badge"
+                      class="rounded-full border px-2 py-0.5 text-[10px] font-semibold {watchStateBadgeTone(w.last_state)}"
+                    >
+                      {w.last_state}
+                    </span>
+                    <span class="rounded-full border border-slate-700/80 bg-slate-900/70 px-2 py-0.5 text-[10px] text-slate-400">
+                      {w.status} · {w.source}
+                    </span>
+                  </div>
+                  <div class="font-mono text-xs font-semibold text-slate-100 break-all">
+                    {w.target}
+                  </div>
+                  {#if w.label || w.title}
+                    <div class="text-xs text-slate-300 break-words">
+                      {w.label ?? w.title}
+                    </div>
+                  {/if}
+                </div>
+
+                {#if w.status === 'active'}
+                  <button
+                    type="button"
+                    data-testid="watch-cancel-btn"
+                    disabled={busyKey === `watch-cancel:${w.watch_id}`}
+                    class="touch-target shrink-0 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 text-xs font-medium text-rose-200 hover:bg-rose-500/20 disabled:opacity-40"
+                    onclick={() => void handleCancelWatch(w)}
+                  >
+                    Cancel
+                  </button>
+                {/if}
+              </div>
+
+              {#if w.last_summary}
+                <p class="text-xs text-slate-300 break-words">{w.last_summary}</p>
+              {/if}
+              {#if w.last_error}
+                <p class="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-200 break-words">
+                  Poll error ({w.consecutive_errors}): {w.last_error}
+                </p>
+              {/if}
+
+              <div class="flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11px] text-slate-400">
+                <span>polled: {formatTs(w.last_polled_at_ms)}</span>
+                <span>expires: {formatTs(w.expires_at_ms)}</span>
+                <span>every {w.poll_interval_secs}s</span>
+              </div>
+            </article>
+          {/each}
+        </div>
+      {/if}
+    </section>
+
+  <!-- ====================================================================== -->
+  <!-- SUB-TAB 4: PROGRESSIVE TOOLS, SKILLS & COMPACTION/KV-CACHE             -->
   <!-- ====================================================================== -->
   {:else if subTab === 'tools'}
     <section class="space-y-3" data-testid="atlas-tools-section">

@@ -57,7 +57,8 @@ pub const DEFAULT_LIBERAL_ALLOW_COMMANDS: &[&str] = &[
     "go",
     "make",
     "just",
-    // Task & GitHub workflow CLIs
+    // Task, Meridian CLI & GitHub workflow CLIs
+    "mrd",
     "quartermaster-rs",
     "quartermaster",
     "gh",

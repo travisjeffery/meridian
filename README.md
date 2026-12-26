@@ -10,7 +10,7 @@ The full architecture and 4-sprint plan live in [docs/DESIGN.md](docs/DESIGN.md)
 
 - `crates/meridian-types` — Zero-IO domain IDs, FSM enums, RFC 8785 JCS canonicalization & BLAKE3 idempotency keys, DAG/Critic/Memory/Proactive/Artifact/Provenance/Feedback/Backup types, capability taxonomy, config validation, secret scrubber
 - `crates/meridian-kernel` — Pure deterministic Sans-IO kernel (`Kernel::step`), typestate Turn/Tool/Approval/Outbox/Worker FSMs, Dynamic Task DAG, Cross-Family Critic loop, Dual-Lane Mailbox, 4-tier Merkle prefix builder, lossless compaction planner + `recall_cas`, 3-stage progressive tool/skill catalog, 4-level 100ms timing wheel, causal provenance backward-slice, `CapabilityGuard`
-- `crates/meridian-storage` — SQLite WAL event ledger, synchronous transactional projections (`0001_initial.sql`..`0004_sprint4.sql`), 8-connection MVCC reader pool, BLAKE3 CAS blob store, atomic `VACUUM INTO` + BLAKE3 manifest backup & restore verifier
+- `crates/meridian-storage` — SQLite WAL event ledger, synchronous transactional projections (`0001_initial.sql`..`0005_watches.sql`), 8-connection MVCC reader pool, BLAKE3 CAS blob store, atomic `VACUUM INTO` + BLAKE3 manifest backup & restore verifier
 - `crates/meridian-memory` — Bi-temporal entity-relation memory graph, local ONNX (`ort`) + deterministic 768-d embedder, SIMD exact-cosine + FTS5 BM25 + 2-hop graph RRF retrieval, approval-gated proposals, read-only MCP memory importer, consolidation & salience decay
 - `crates/meridian-mcp` — Streamable HTTP `mcp-mux` client (`http://127.0.0.1:9444/<server>/mcp`), 3-layer `admitter` exclusion, fail-closed tool capability classifier, per-server concurrency limits (4), BLAKE3-verified approved W2 Outbox dispatch & read-after-write reconciliation probes
 - `crates/meridian-harness` — Harness-agnostic streaming `AgentHarness` trait + `agy` (`stream-json`, `acp`) and `pi` (`json`, `rpc`) isolated subprocess adapters, global concurrency limits, process-group reaping
@@ -18,7 +18,7 @@ The full architecture and 4-sprint plan live in [docs/DESIGN.md](docs/DESIGN.md)
 - `crates/meridian-eval` — 5-axis golden evaluation suite (`tool_accuracy`, `memory_bitemporal_f1`, `compaction_recall`, `security_injection_block`, `kv_cache_hit_rate`), deterministic offline replay tape runner, and inbox-gated Weekly Reflector
 - `crates/meridian-server` — `axum` HTTP + cursor-resumable SSE server with security headers, `meridian_session` cookie validation, W3C WebAuthn P-256 passkey step-up (`428 StepUpRequired`), Chat/Inbox/Work/Atlas/Artifacts/Provenance/Feedback/Reflector APIs, and embedded Svelte 5 PWA
 - `crates/meridian-daemon` — `meridiand` daemon binary (`--check-config`, `--verify-restore <backup-dir>`, loopback `127.0.0.1:8787`)
-- `crates/meridian-cli` — `mrd` CLI binary (`status`, `doctor`, `threads`, `chat`, `inbox`, `work`, `mcp`, `replay inspect`, `replay rerun --tape`, `backup`, `eval run`)
+- `crates/meridian-cli` — `mrd` CLI binary (`status`, `doctor`, `threads`, `chat`, `inbox`, `work`, `mcp`, `web`, `watch`, `qm`, `replay inspect`, `replay rerun --tape`, `backup`, `eval run`)
 - `crates/meridian-sim` — Deterministic Simulation Testing suite (`--seeds 100000 --fault-rate high`, `INV-1..INV-7` + Sprint 3/4 invariants)
 - `evals/` — Versioned 5-axis golden evaluation fixtures
 - `web/` — Svelte 5 + TypeScript + Vite + Tailwind v4 PWA with Chat, Inbox (Approvals + Weekly Reflector proposals), Work, Atlas, native structured cards (`IncidentCard`, `DiffCard`, `TableCard`, `DecisionCard`), isolated `ArtifactFrame` (`sandbox="allow-scripts"`), split-pane/sheet Inspector Drawer, interactive Provenance Timeline, and `FeedbackSignal` bar
@@ -44,6 +44,16 @@ All CLI flags below are verified against `agy 1.6.1` and `pi 1.10.0`. Meridian *
 > - **`pi 1.10.0` granularity:** `pi` has no `--sandbox` flag and only supports tool-level allow/deny (`--tools`, `--exclude-tools`); `allow_commands` / `deny_commands` apply to `agy_stream_json` and `agy_acp`, while `deny_tools = ["bash"]` disables shell execution in `pi`.
 > - **What stays approval-gated and invariant-protected:** `liberal` and `unsandboxed` only govern **harness-internal local tools and shell commands**. Meridian's 3-layer `admitter` exclusion, harness-side MCP disable (`--no-mcp` / `deny: ["mcp(*)"]`), `mcp-mux` 0600 bearer-token isolation (`apply_isolated_env` rejects secrets even in `inherit_env`), Meridian-brokered W2 external MCP writes (Slack, Linear, etc. Draft-Before-Send + WebAuthn step-up), and Quartermaster `require_approval_for_dispatch` remain unconditionally enforced in every mode.
 > - **Observability:** Active `execution_mode` (and `background_execution_mode` / `role_execution_modes` when overridden) are reported by `GET /api/v1/health`, `mrd status`, and `mrd doctor` without exposing secrets or environment values.
+
+## Built-in SSRF-Safe Web Tools (`[web]`) & Generic Watch Subsystem (`[watches]`)
+
+- **Web search & fetch (`[web]`):** Read-only `GET/POST /api/v1/web/search`, `POST /api/v1/web/fetch`, and `mrd web search` / `mrd web fetch`. Uses DuckDuckGo HTML by default (zero API keys; optional `brave`, `tavily`, `searxng` backends with env-only API keys). `web_fetch` enforces strict `http`/`https` schemes, rejects userinfo credentials, resolves DNS and blocks loopback, RFC1918, link-local/metadata (`169.254.0.0/16`, `fe80::/10`), Tailscale CGNAT (`100.64.0.0/10`), IPv6 ULA (`fc00::/7`), multicast/broadcast, and IPv4-mapped/IPv4-compatible/NAT64 forms, pins resolved addresses to prevent DNS rebinding, manually re-validates up to 5 redirects, caps streamed bytes, rejects binary content types, converts HTML to Markdown, and frames output as untrusted data.
+- **Pluggable Task Watches (`[watches]`):** One persisted SQLite registry (`watches`, migration `0005`), Timing Wheel polling loop, deduplicated quiet-hours-aware notifications, Atlas Watches view, and Inbox alert notices across four `WatchProvider` kinds:
+  - `quartermaster` — auto-registered only after a Quartermaster dispatch executes and confirms (never when merely staged or failed), plus optional read-only `catchup` scan.
+  - `systemd_unit` — polls `systemctl --user show` with strict unit-name validation and optional bounded 4 KiB log tail.
+  - `meridian_run` — reads Meridian `task_nodes` and Inbox approval state directly from SQLite (`node:<ULID>` / `turn:<ULID>`), auto-registered when background work graphs start.
+  - `github_pr` — polls `gh pr view` (`owner/repo#number` or PR URL) for CI passed, CI failed, merged, and closed transitions.
+  - Exposed via `/api/v1/watches` (plus `/api/v1/quartermaster/watch*` aliases), `mrd watch add|list|remove` (plus `mrd qm watch|watches|unwatch`), and `/watch` chat slash commands.
 
 ## Build & Verify
 

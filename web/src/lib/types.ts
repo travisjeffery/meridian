@@ -977,3 +977,42 @@ export interface ReflectorRunReport {
   baseline_pass_bps: number;
   rejected_unsafe_candidates: number;
 }
+
+export type WatchKind = 'quartermaster' | 'systemd_unit' | 'meridian_run' | 'github_pr';
+export type WatchSource = 'auto_dispatch' | 'auto_run' | 'manual' | 'catchup';
+export type WatchStatus = 'active' | 'completed' | 'expired' | 'canceled';
+
+export interface WatchRecord {
+  watch_id: string;
+  kind: WatchKind;
+  target: string;
+  thread_id: string | null;
+  source: WatchSource;
+  label: string | null;
+  title: string | null;
+  created_at_ms: number;
+  expires_at_ms: number;
+  poll_interval_secs: number;
+  last_polled_at_ms: number | null;
+  last_state: string;
+  last_notified_state: string | null;
+  status: WatchStatus;
+  options_json: string;
+  last_summary: string | null;
+  last_error: string | null;
+  consecutive_errors: number;
+  error_notified: boolean;
+  updated_at_ms: number;
+}
+
+export interface NotificationRecord {
+  notification_id: string;
+  urgency: string;
+  channel: string;
+  title: string;
+  body: string;
+  route: string | null;
+  dedup_key: string;
+  status: string;
+  created_at_ms: number;
+}
