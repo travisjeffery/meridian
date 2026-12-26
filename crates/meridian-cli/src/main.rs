@@ -559,6 +559,110 @@ async fn run_doctor(
         }
     }
 
+    // 4b. Controlled Quartermaster bridge probe (non-fatal WARN when disabled or binary absent)
+    if !cfg.quartermaster.enabled {
+        record(
+            "quartermaster",
+            "warn",
+            format!("bridge disabled in config (bin={})", cfg.quartermaster.bin),
+        );
+    } else {
+        let probe_timeout = Duration::from_secs(cfg.quartermaster.timeout_secs.clamp(1, 10));
+        let mut qm_cmd = tokio::process::Command::new(&cfg.quartermaster.bin);
+        qm_cmd.env_clear();
+        for key in [
+            "PATH",
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "TERM",
+            "LANG",
+            "LC_ALL",
+            "TMPDIR",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_RUNTIME_DIR",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+        ] {
+            if let Ok(val) = std::env::var(key) {
+                if !val.is_empty() {
+                    qm_cmd.env(key, val);
+                }
+            }
+        }
+        qm_cmd
+            .args(["catchup", "--json"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        match qm_cmd.spawn() {
+            Ok(child) => {
+                match tokio::time::timeout(probe_timeout, child.wait_with_output()).await {
+                    Ok(Ok(out)) if out.status.success() => {
+                        record(
+                            "quartermaster",
+                            "ok",
+                            format!(
+                                "bin={}, read-only catchup probe succeeded (require_approval_for_dispatch={})",
+                                cfg.quartermaster.bin,
+                                cfg.quartermaster.require_approval_for_dispatch
+                            ),
+                        );
+                    }
+                    Ok(Ok(out)) => {
+                        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        let detail = if stderr.is_empty() {
+                            format!("exit status {:?}", out.status.code())
+                        } else {
+                            stderr.chars().take(160).collect()
+                        };
+                        record(
+                            "quartermaster",
+                            "warn",
+                            format!("'{}' probe failed ({detail})", cfg.quartermaster.bin),
+                        );
+                    }
+                    Ok(Err(e)) => {
+                        record(
+                            "quartermaster",
+                            "warn",
+                            format!("'{}' probe I/O error: {e}", cfg.quartermaster.bin),
+                        );
+                    }
+                    Err(_) => {
+                        record(
+                            "quartermaster",
+                            "warn",
+                            format!(
+                                "'{}' probe timed out after {}s",
+                                cfg.quartermaster.bin,
+                                probe_timeout.as_secs()
+                            ),
+                        );
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                record(
+                    "quartermaster",
+                    "warn",
+                    format!("'{}' not found in PATH", cfg.quartermaster.bin),
+                );
+            }
+            Err(e) => {
+                record(
+                    "quartermaster",
+                    "warn",
+                    format!("unable to spawn '{}': {e}", cfg.quartermaster.bin),
+                );
+            }
+        }
+    }
+
     // 5. Tailscale Serve status (never Funnel!)
     let ts = inspect_tailscale_serve();
     if ts["funnel_detected"].as_bool() == Some(true) {
@@ -1053,6 +1157,7 @@ fn load_config(explicit: Option<&Path>) -> Result<MeridianConfig, String> {
                 .map_err(|e| format!("parsing {}: {e}", p.display()))?;
             cfg.data_dir = expand_tilde(&cfg.data_dir);
             cfg.mcp.token_path = expand_tilde(&cfg.mcp.token_path);
+            cfg.skills.skills_dir = expand_tilde(&cfg.skills.skills_dir);
             Ok(cfg)
         }
         None => Ok(MeridianConfig::default()),
@@ -1199,4 +1304,44 @@ async fn run_chat(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn load_config_expands_tilde_in_skills_dir() {
+        let home = std::env::var("HOME").expect("HOME must be set in test environment");
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("meridian.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+data_dir = "~/.local/share/meridian"
+
+[mcp]
+token_path = "~/.local/state/mcp-mux/token"
+
+[skills]
+skills_dir = "~/.config/meridian/skills"
+"#,
+        )
+        .unwrap();
+
+        let cfg = load_config(Some(&cfg_path)).expect("load_config");
+        assert_eq!(
+            cfg.skills.skills_dir,
+            PathBuf::from(&home).join(".config/meridian/skills")
+        );
+        assert_eq!(
+            cfg.data_dir,
+            PathBuf::from(&home).join(".local/share/meridian")
+        );
+        assert_eq!(
+            cfg.mcp.token_path,
+            PathBuf::from(&home).join(".local/state/mcp-mux/token")
+        );
+    }
 }

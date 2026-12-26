@@ -258,6 +258,7 @@ fn load_config(explicit: Option<&std::path::Path>) -> Result<MeridianConfig, Str
                 .map_err(|e| format!("parsing {}: {e}", p.display()))?;
             cfg.data_dir = expand_tilde(&cfg.data_dir);
             cfg.mcp.token_path = expand_tilde(&cfg.mcp.token_path);
+            cfg.skills.skills_dir = expand_tilde(&cfg.skills.skills_dir);
             Ok(cfg)
         }
         None => Ok(MeridianConfig::default()),
@@ -305,5 +306,45 @@ async fn wait_for_shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {}
         _ = terminate => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn load_config_expands_tilde_in_skills_dir() {
+        let home = std::env::var("HOME").expect("HOME must be set in test environment");
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("meridian.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+data_dir = "~/.local/share/meridian"
+
+[mcp]
+token_path = "~/.local/state/mcp-mux/token"
+
+[skills]
+skills_dir = "~/.config/meridian/skills"
+"#,
+        )
+        .unwrap();
+
+        let cfg = load_config(Some(&cfg_path)).expect("load_config");
+        assert_eq!(
+            cfg.skills.skills_dir,
+            PathBuf::from(&home).join(".config/meridian/skills")
+        );
+        assert_eq!(
+            cfg.data_dir,
+            PathBuf::from(&home).join(".local/share/meridian")
+        );
+        assert_eq!(
+            cfg.mcp.token_path,
+            PathBuf::from(&home).join(".local/state/mcp-mux/token")
+        );
     }
 }

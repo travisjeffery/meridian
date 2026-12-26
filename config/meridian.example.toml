@@ -87,3 +87,10 @@ max_daily_cost_microdollars = 2000000
 
 [skills]
 skills_dir = "~/.config/meridian/skills"
+
+[quartermaster]
+# Controlled Quartermaster CLI bridge (allowlisted read-only catchup/tasks/task + approval-gated dispatch).
+enabled = true
+bin = "quartermaster-rs"
+timeout_secs = 30
+require_approval_for_dispatch = true

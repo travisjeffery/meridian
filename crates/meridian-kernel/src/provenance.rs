@@ -590,6 +590,12 @@ fn build_provenance_node(ev: &EventEnvelope, hop_distance: u32) -> ProvenanceEve
             "event",
             format!("Turn state {} -> {}", from.as_str(), to.as_str()),
         ),
+        EventPayload::SkillLoaded {
+            skill_id, reason, ..
+        } => {
+            let src = reason.as_deref().unwrap_or("manual");
+            ("skill", format!("Skill loaded ({src}): {skill_id}"))
+        }
         EventPayload::WorkGraphNodeTransition {
             to,
             output_cas_hash,

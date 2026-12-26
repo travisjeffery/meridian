@@ -50,7 +50,10 @@ impl CapabilityLeaseRecord {
             return false;
         }
         let norm_srv = normalize_server_name(server);
-        if is_forbidden_server(&norm_srv) || is_high_risk_action(&norm_srv, tool) {
+        if is_forbidden_server(&norm_srv)
+            || norm_srv == "quartermaster"
+            || is_high_risk_action(&norm_srv, tool)
+        {
             return false;
         }
         if normalize_server_name(&self.server) != norm_srv {
@@ -118,6 +121,34 @@ impl CapabilityGuard {
         }
 
         let norm_server = normalize_server_name(server);
+        if norm_server == "quartermaster" {
+            let norm_tool = tool.trim().to_ascii_lowercase();
+            return match norm_tool.as_str() {
+                "catchup" | "tasks" | "task" if cap.is_read_only() => PolicyDecision::Allow,
+                "dispatch" if cap == CapabilityClass::W2WriteExternal => {
+                    if self.read_only_mode {
+                        PolicyDecision::Deny {
+                            rule: "read_only_mode_blocks_external_write".to_string(),
+                            security_violation: None,
+                        }
+                    } else {
+                        PolicyDecision::StageForApproval { high_risk: false }
+                    }
+                }
+                _ => {
+                    let rule = format!("quartermaster_action_not_allowlisted:{norm_tool}");
+                    PolicyDecision::Deny {
+                        rule: rule.clone(),
+                        security_violation: Some(SecurityViolationInfo {
+                            attempted_server: server.to_string(),
+                            attempted_tool: tool.to_string(),
+                            rule,
+                            layer: SecurityLayer::ToolCall,
+                        }),
+                    }
+                }
+            };
+        }
         if norm_server != "meridian" && !self.allowed_servers.contains(&norm_server) {
             let rule = format!("server_not_in_allowlist:{norm_server}");
             return PolicyDecision::Deny {

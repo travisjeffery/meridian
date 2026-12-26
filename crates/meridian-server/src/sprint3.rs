@@ -5,12 +5,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use meridian_kernel::{
-    CompactionPolicy, MerkleContextBuilder, PrefixCacheCheckpoint, ProgressiveToolCatalog,
-    SentinelStage1Decision, SentinelWatermark, SkillRegistry, TIER0_MAX_TOKENS, TimingWheel,
-    TimingWheelStats, TurnContextBundle, WakeBudgetGuard, compact_server_directory,
-    compute_next_cadence_fire_ms, default_seed_cadences, default_seed_sentinels,
-    estimate_tokens_str, evaluate_sentinel_stage1, execute_recall_cas, next_quiet_hours_end_ms,
-    normalize_cas_hash_query, reconcile_cadence_misfire, validate_cadence_spec,
+    AUTO_LOAD_MAX_SKILLS, CompactionPolicy, ContextBudgetConfig, ContextBuildRequest,
+    MerkleContextBuilder, PrefixCacheCheckpoint, ProgressiveToolCatalog, SentinelStage1Decision,
+    SentinelWatermark, SkillRegistry, TIER0_MAX_TOKENS, TimingWheel, TimingWheelStats,
+    TurnContextBundle, WakeBudgetGuard, compact_server_directory, compute_next_cadence_fire_ms,
+    default_seed_cadences, default_seed_sentinels, estimate_tokens_str, evaluate_sentinel_stage1,
+    execute_recall_cas, next_quiet_hours_end_ms, normalize_cas_hash_query,
+    reconcile_cadence_misfire, validate_cadence_spec,
 };
 use meridian_mcp::{
     McpPolicyError, McpServerHealthRow, PER_MCP_SERVER_SLOTS, classify_tool_capability,
@@ -380,6 +381,26 @@ impl AtlasServices {
         cat.pre_mount_for_prompt(user_prompt, &mounted_tools)
     }
 
+    /// Deterministically matches skills relevant to `user_prompt`, skipping skills already loaded
+    /// in `thread_id`, capped at `AUTO_LOAD_MAX_SKILLS`.
+    pub fn auto_match_skills(
+        &self,
+        storage: &Storage,
+        thread_id: ThreadId,
+        user_prompt: &str,
+    ) -> Vec<String> {
+        let loaded_skills = storage
+            .list_threads(true)
+            .ok()
+            .and_then(|list| list.into_iter().find(|t| t.thread_id == thread_id))
+            .map(|t| t.mounted_skills)
+            .unwrap_or_default();
+        self.skills
+            .read()
+            .expect("skills lock")
+            .match_skills_for_prompt(user_prompt, &loaded_skills, AUTO_LOAD_MAX_SKILLS)
+    }
+
     /// Returns true when the thread's uncompacted Tier-2 history plus latest compaction summary
     /// has crossed the 75% high-water compaction trigger (`policy.trigger_threshold_tokens()`).
     pub fn should_auto_compact(
@@ -404,15 +425,16 @@ impl AtlasServices {
         parent_tokens.saturating_add(items_tokens) >= policy.trigger_threshold_tokens()
     }
 
-    /// Gathers the deterministic `TurnContextBundle` (pinned profile claims, bi-temporal memory
-    /// snippets, mounted tool JSON schemas, loaded skill docs, and previous prefix checkpoint)
-    /// to pass into `KernelInput::SubmitUserMessage` so `Kernel::step` compiles the single
-    /// authoritative prompt used for CAS, telemetry, and harness execution.
+    /// Gathers the deterministic `TurnContextBundle` (Tier-0 skill catalog, auto-matched skills,
+    /// pinned profile claims, bi-temporal memory snippets, mounted tool JSON schemas, loaded skill
+    /// docs, and previous prefix checkpoint) to pass into `KernelInput::SubmitUserMessage` so
+    /// `Kernel::step` compiles the single authoritative prompt used for CAS, telemetry, and harness execution.
     pub fn prepare_turn_context(
         &self,
         storage: &Storage,
         thread_id: ThreadId,
         user_prompt: &str,
+        auto_load_skills: &[String],
         now_ms: TimestampMs,
     ) -> TurnContextBundle {
         let thread = storage
@@ -423,20 +445,27 @@ impl AtlasServices {
             .as_ref()
             .map(|t| t.mounted_tools.clone())
             .unwrap_or_default();
-        let mounted_skills = thread
+        let mut effective_skills = thread
             .as_ref()
             .map(|t| t.mounted_skills.clone())
             .unwrap_or_default();
+        for sid in auto_load_skills {
+            if !effective_skills.iter().any(|existing| existing == sid) {
+                effective_skills.push(sid.clone());
+            }
+        }
 
         let mounted_schemas = {
             let cat = self.catalog.read().expect("catalog lock");
             cat.render_mounted_schemas(&mounted_tools)
         };
-        let loaded_skill_docs = self
-            .skills
-            .read()
-            .expect("skills lock")
-            .render_loaded_skills(&mounted_skills);
+        let (skill_catalog_block, loaded_skill_docs) = {
+            let skills_guard = self.skills.read().expect("skills lock");
+            (
+                skills_guard.render_tier0_catalog_block(),
+                skills_guard.render_loaded_skills(&effective_skills),
+            )
+        };
 
         // Fetch active pinned profile claims in deterministic monotonic order for Tier-1 stability.
         let pinned_claims = self
@@ -475,6 +504,8 @@ impl AtlasServices {
             .cloned();
 
         TurnContextBundle {
+            skill_catalog_block: Some(skill_catalog_block),
+            auto_load_skills: auto_load_skills.to_vec(),
             pinned_profile_claims,
             mounted_tool_schemas: Some(mounted_schemas),
             loaded_skill_docs: if loaded_skill_docs.trim().is_empty() {
@@ -1747,13 +1778,26 @@ async fn get_thread_context(State(state): State<AppState>, Path(id): Path<String
         .atlas()
         .latest_telemetry_for(thread_id)
         .unwrap_or_else(|| {
-            let compiled = MerkleContextBuilder::build(
-                &state.runtime.config().mcp.allowed_servers,
-                &thread.mounted_tools,
-                &[],
-                &[],
-                "",
-                runtime::now_ms(),
+            let skill_catalog = state.runtime.atlas().skills().render_tier0_catalog_block();
+            let compiled = MerkleContextBuilder::build_v3(
+                &ContextBuildRequest {
+                    allowed_servers: &state.runtime.config().mcp.allowed_servers,
+                    skill_catalog_block: Some(&skill_catalog),
+                    pinned_profile_claims: &[],
+                    mounted_tools: &thread.mounted_tools,
+                    mounted_tool_schemas: None,
+                    loaded_skills: &thread.mounted_skills,
+                    loaded_skill_docs: None,
+                    latest_compaction: compactions.last(),
+                    history: &[],
+                    retrieved_memory_snippets: &[],
+                    active_work_summary: None,
+                    steers: &[],
+                    current_user_message: "",
+                    now_ms: runtime::now_ms(),
+                    budget: ContextBudgetConfig::default(),
+                },
+                None,
             );
             compiled.telemetry
         });
@@ -1845,7 +1889,7 @@ async fn post_load_thread_skill(
     }
     match state
         .runtime
-        .load_thread_skill(thread_id, None, req.skill_id)
+        .load_thread_skill(thread_id, None, req.skill_id, Some("manual".to_string()))
         .await
     {
         Ok(skills) => (StatusCode::OK, Json(json!({ "mounted_skills": skills }))).into_response(),
@@ -1924,7 +1968,27 @@ async fn get_catalog_tools(
     match res {
         Ok(tools) => {
             let allowed = &state.runtime.config().mcp.allowed_servers;
-            let compiled = MerkleContextBuilder::build(allowed, &[], &[], &[], "", 0);
+            let skill_catalog = state.runtime.atlas().skills().render_tier0_catalog_block();
+            let compiled = MerkleContextBuilder::build_v3(
+                &ContextBuildRequest {
+                    allowed_servers: allowed,
+                    skill_catalog_block: Some(&skill_catalog),
+                    pinned_profile_claims: &[],
+                    mounted_tools: &[],
+                    mounted_tool_schemas: None,
+                    loaded_skills: &[],
+                    loaded_skill_docs: None,
+                    latest_compaction: None,
+                    history: &[],
+                    retrieved_memory_snippets: &[],
+                    active_work_summary: None,
+                    steers: &[],
+                    current_user_message: "",
+                    now_ms: 0,
+                    budget: ContextBudgetConfig::default(),
+                },
+                None,
+            );
             let directory = compact_server_directory(allowed);
             (
                 StatusCode::OK,

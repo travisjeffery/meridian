@@ -28,8 +28,8 @@ pub use canonical::{
 };
 pub use config::{
     AuthConfig, ConfigError, DEFAULT_ALLOWED_SERVERS, FORBIDDEN_SERVERS, HarnessConfig, McpConfig,
-    MemoryConfig, MeridianConfig, ProactiveConfig, ServerConfig, SkillsConfig, is_forbidden_server,
-    normalize_server_name,
+    MemoryConfig, MeridianConfig, ProactiveConfig, QuartermasterConfig, ServerConfig, SkillsConfig,
+    is_forbidden_server, normalize_server_name,
 };
 pub use context::{
     CasPointerStub, CompactionNode, KvCacheTelemetry, RecallCasMode, RecallCasRequest,

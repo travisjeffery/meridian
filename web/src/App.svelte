@@ -5,6 +5,7 @@
     callMcpTool,
     compactThread,
     createThread,
+    dispatchQuartermaster,
     getHealth,
     getProvenance,
     getThreadContext,
@@ -22,6 +23,7 @@
     subscribeEventStream,
   } from './lib/api';
   import { renderMarkdown } from './lib/markdown';
+  import { isQmSlashCommand, parseQmSlashCommand } from './lib/qm';
   import type {
     AppTab,
     ArtifactRecord,
@@ -465,6 +467,49 @@
           bannerError = res.error;
         }
         await selectThread(tid);
+        return;
+      }
+
+      // Built-in `/qm <catchup|tasks|task|dispatch> [options]` controlled Quartermaster bridge shortcut
+      if (isQmSlashCommand(text)) {
+        const parsed = parseQmSlashCommand(text);
+        if (!parsed.ok) {
+          bannerError = parsed.error;
+          return;
+        }
+        composerText = '';
+        autoResizeTextarea();
+        if (parsed.command.action === 'dispatch') {
+          const res = await dispatchQuartermaster({
+            id: parsed.command.id,
+            agent: parsed.command.agent,
+            model: parsed.command.model,
+            actor: parsed.command.actor,
+            ttl: parsed.command.ttl,
+            verify: parsed.command.verify,
+            candidates: parsed.command.candidates,
+            thread_id: tid,
+            source_command: text,
+          });
+          if (res.staged_for_approval && res.intent_id) {
+            await refreshInbox();
+            notificationToast = {
+              title: 'Draft staged in Inbox',
+              body: `quartermaster.dispatch (${parsed.command.id}) awaits explicit approval.`,
+              route: `/inbox/approval/${res.intent_id}`,
+            };
+          }
+          await selectThread(tid);
+          return;
+        }
+
+        // Read-only /qm catchup|tasks|task executes server-side in the thread and streams completion
+        streamingText = '';
+        streamingThinking = '';
+        const res = await sendMessage(tid, text, selectedHarness);
+        streamingTurnId = res.turn_id;
+        await selectThread(tid);
+        scrollToBottom(true);
         return;
       }
 

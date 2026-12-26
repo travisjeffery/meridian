@@ -97,6 +97,8 @@ pub struct MeridianConfig {
     pub proactive: ProactiveConfig,
     #[serde(default)]
     pub skills: SkillsConfig,
+    #[serde(default)]
+    pub quartermaster: QuartermasterConfig,
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
 }
@@ -112,6 +114,7 @@ impl Default for MeridianConfig {
             memory: MemoryConfig::default(),
             proactive: ProactiveConfig::default(),
             skills: SkillsConfig::default(),
+            quartermaster: QuartermasterConfig::default(),
             data_dir: default_data_dir(),
         }
     }
@@ -122,6 +125,7 @@ impl MeridianConfig {
     /// or if server/MCP settings violate invariants.
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.mcp.validate()?;
+        self.quartermaster.validate()?;
         if !self.server.listen_addr.starts_with("127.0.0.1:")
             && !self.server.listen_addr.starts_with("[::1]:")
             && !self.server.listen_addr.starts_with("localhost:")
@@ -430,6 +434,66 @@ impl Default for SkillsConfig {
             skills_dir: default_skills_dir(),
         }
     }
+}
+
+/// Controlled Quartermaster CLI bridge configuration (strict 4-action allowlist, no shell execution).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuartermasterConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_quartermaster_bin")]
+    pub bin: String,
+    #[serde(default = "default_quartermaster_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_true")]
+    pub require_approval_for_dispatch: bool,
+}
+
+impl Default for QuartermasterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            bin: default_quartermaster_bin(),
+            timeout_secs: default_quartermaster_timeout_secs(),
+            require_approval_for_dispatch: true,
+        }
+    }
+}
+
+impl QuartermasterConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.enabled {
+            let trimmed = self.bin.trim();
+            if trimmed.is_empty()
+                || trimmed.chars().any(|c| c.is_control())
+                || trimmed.contains(';')
+                || trimmed.contains('|')
+                || trimmed.contains('&')
+                || trimmed.contains('$')
+                || trimmed.contains('`')
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "quartermaster.bin '{}' is invalid",
+                    self.bin
+                )));
+            }
+            if self.timeout_secs == 0 || self.timeout_secs > 600 {
+                return Err(ConfigError::Invalid(format!(
+                    "quartermaster.timeout_secs '{}' must be in 1..=600",
+                    self.timeout_secs
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn default_quartermaster_bin() -> String {
+    "quartermaster-rs".to_string()
+}
+
+fn default_quartermaster_timeout_secs() -> u64 {
+    30
 }
 
 fn default_memory_token_budget() -> u64 {

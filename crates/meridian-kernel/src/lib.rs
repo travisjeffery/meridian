@@ -1,6 +1,7 @@
 pub mod compaction;
 pub mod context;
 pub mod dag;
+pub mod directives;
 pub mod fsm;
 pub mod mailbox;
 pub mod policy;
@@ -23,6 +24,15 @@ pub use dag::{
     critical_path_lengths, evaluate_node_readiness, is_graph_acyclic,
     select_ready_nodes_to_dispatch,
 };
+pub use directives::{
+    DirectiveError, MAX_CONTINUATIONS_PER_TURN, MAX_DIRECTIVES_PER_TURN, ModelDirective,
+    ParsedModelReply, QuartermasterAction, QuartermasterDispatchRequest, QuartermasterTaskRequest,
+    QuartermasterTaskStatus, QuartermasterTasksRequest, StagedQuartermasterDispatch,
+    is_qm_slash_command, parse_model_directives, parse_qm_slash_command,
+    render_directive_protocol_block, strip_model_directives, validate_actor, validate_agent,
+    validate_candidates, validate_limit, validate_model, validate_repo, validate_task_id,
+    validate_ttl,
+};
 pub use fsm::{
     ApprovalFsm, FsmError, OutboxFsm, ToolCallFsm, TurnFsm, WorkerFsm,
     validate_approval_transition, validate_outbox_transition, validate_tool_transition,
@@ -37,9 +47,10 @@ pub use proactive::{
     reconcile_cadence_misfire, validate_cadence_spec,
 };
 pub use progressive::{
-    CatalogToolEntry, PRE_MOUNT_MAX_TOKENS, PRE_MOUNT_MAX_TOOLS, ProgressiveLoadError,
-    ProgressiveToolCatalog, ServerDirectoryEntry, SkillRegistry, TIER0_MAX_TOKENS,
-    compact_server_directory, default_allowed_server_set, render_stage0_directory_block,
+    AUTO_LOAD_MAX_SKILLS, CatalogToolEntry, PRE_MOUNT_MAX_TOKENS, PRE_MOUNT_MAX_TOOLS,
+    ProgressiveLoadError, ProgressiveToolCatalog, ServerDirectoryEntry, SkillRegistry,
+    TIER0_MAX_TOKENS, TIER0_SKILL_CATALOG_MAX_DESC_CHARS, compact_server_directory,
+    default_allowed_server_set, render_stage0_directory_block,
 };
 pub use provenance::{DEFAULT_PROVENANCE_MAX_HOPS, compute_provenance_slice, is_root_trigger};
 pub use wheel::{
@@ -495,6 +506,10 @@ pub struct WorkGraphEdgeSpec {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnContextBundle {
     #[serde(default)]
+    pub skill_catalog_block: Option<String>,
+    #[serde(default)]
+    pub auto_load_skills: Vec<String>,
+    #[serde(default)]
     pub pinned_profile_claims: Vec<String>,
     #[serde(default)]
     pub mounted_tool_schemas: Option<String>,
@@ -533,6 +548,28 @@ pub enum KernelInput {
         device_id: String,
         harness_override: Option<HarnessKind>,
         context: TurnContextBundle,
+    },
+    /// Starts a user turn directly in `Running` state without emitting `Effect::RunHarnessStep`
+    /// (used for deterministic slash commands like `/qm` that execute via a local bridge).
+    StartDirectTurn {
+        thread_id: ThreadId,
+        text: String,
+        budget: BudgetEnvelope,
+        device_id: String,
+    },
+    /// Records a completed or failed local bridge tool call (e.g. Quartermaster) on an active
+    /// turn, enforcing tool-call budget limits and emitting provenance events.
+    RecordBridgeToolCall {
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        server: String,
+        tool: String,
+        cap: CapabilityClass,
+        args_json: String,
+        succeeded: bool,
+        output_preview: Option<String>,
+        output_cas_hash: Option<CasHash>,
+        error: Option<String>,
     },
     SteerTurn {
         thread_id: ThreadId,
@@ -593,6 +630,15 @@ pub enum KernelInput {
         thread_id: ThreadId,
         turn_id: Option<TurnId>,
         call_id: Option<CallId>,
+        server: String,
+        tool: String,
+        args_json: String,
+        ttl_ms: Option<i64>,
+    },
+    /// Stages an OutboxIntent with an optional thread association and no turn binding
+    /// (used by direct HTTP bridge endpoints and turn-completing staged dispatches).
+    StageDetachedOutboxIntent {
+        thread_id: Option<ThreadId>,
         server: String,
         tool: String,
         args_json: String,
@@ -786,6 +832,7 @@ pub enum KernelInput {
         thread_id: ThreadId,
         turn_id: Option<TurnId>,
         skill_id: String,
+        reason: Option<String>,
     },
     CompactThreadContext {
         thread_id: ThreadId,
@@ -1087,13 +1134,47 @@ impl Kernel {
                     },
                 )?;
 
+                let mut last_evt = msg_evt;
+                for raw_sid in &context.auto_load_skills {
+                    let clean_sid = raw_sid.trim();
+                    if clean_sid.is_empty() {
+                        continue;
+                    }
+                    let already_loaded = state
+                        .threads
+                        .get(&thread_id)
+                        .map(|t| t.mounted_skills.iter().any(|s| s == clean_sid))
+                        .unwrap_or(false);
+                    if !already_loaded {
+                        last_evt = emit(
+                            state,
+                            &mut out,
+                            Some(thread_id),
+                            trace_id,
+                            smallvec![last_evt],
+                            now_ms,
+                            EventActor::System,
+                            EventPayload::SkillLoaded {
+                                turn_id: Some(turn_id),
+                                skill_id: clean_sid.to_string(),
+                                reason: Some("auto".to_string()),
+                            },
+                        )?;
+                    }
+                }
+                let thread = state
+                    .threads
+                    .get(&thread_id)
+                    .ok_or(KernelError::ThreadNotFound(thread_id))?
+                    .clone();
+
                 let fsm_planning = fsm_queued.dispatch();
                 let plan_evt = emit(
                     state,
                     &mut out,
                     Some(thread_id),
                     trace_id,
-                    smallvec![msg_evt],
+                    smallvec![last_evt],
                     now_ms,
                     EventActor::Orchestrator { turn_id },
                     EventPayload::TurnStateChanged {
@@ -1132,6 +1213,7 @@ impl Kernel {
 
                 let ctx_req = ContextBuildRequest {
                     allowed_servers: &state.allowed_servers,
+                    skill_catalog_block: context.skill_catalog_block.as_deref(),
                     pinned_profile_claims: &context.pinned_profile_claims,
                     mounted_tools: &thread.mounted_tools,
                     mounted_tool_schemas: context.mounted_tool_schemas.as_deref(),
@@ -1216,6 +1298,185 @@ impl Kernel {
                     telemetry: compiled.telemetry,
                     prefix_checkpoint,
                 });
+            }
+
+            KernelInput::StartDirectTurn {
+                thread_id,
+                text,
+                budget,
+                device_id,
+            } => {
+                if text.trim().is_empty() {
+                    return Err(KernelError::InvalidInput(
+                        "user message text cannot be empty".to_string(),
+                    ));
+                }
+                let thread = state
+                    .threads
+                    .get(&thread_id)
+                    .ok_or(KernelError::ThreadNotFound(thread_id))?
+                    .clone();
+                if let Some(active) = thread.active_turn_id {
+                    return Err(KernelError::ThreadBusy {
+                        thread_id,
+                        active_turn_id: active,
+                    });
+                }
+
+                let turn_id = state.rng.next_turn_id(now_ms);
+                let trace_id = state.rng.next_trace_id(now_ms);
+                let message_id = state.rng.next_message_id(now_ms);
+                let initial_parents: SmallVec<[EventId; 2]> =
+                    thread.last_event_id.into_iter().collect();
+
+                let fsm_queued = TurnFsm::new(turn_id);
+                let msg_evt = emit(
+                    state,
+                    &mut out,
+                    Some(thread_id),
+                    trace_id,
+                    initial_parents,
+                    now_ms,
+                    EventActor::User { device_id },
+                    EventPayload::UserMessageReceived {
+                        turn_id,
+                        message_id,
+                        text,
+                        attachment_hashes: Vec::new(),
+                        budget,
+                    },
+                )?;
+                let fsm_planning = fsm_queued.dispatch();
+                let plan_evt = emit(
+                    state,
+                    &mut out,
+                    Some(thread_id),
+                    trace_id,
+                    smallvec![msg_evt],
+                    now_ms,
+                    EventActor::Orchestrator { turn_id },
+                    EventPayload::TurnStateChanged {
+                        turn_id,
+                        from: TurnState::Queued,
+                        to: TurnState::Planning,
+                        reason: Some("direct_bridge_turn".to_string()),
+                    },
+                )?;
+                let _fsm_running = fsm_planning.plan_ready();
+                emit(
+                    state,
+                    &mut out,
+                    Some(thread_id),
+                    trace_id,
+                    smallvec![plan_evt],
+                    now_ms,
+                    EventActor::Orchestrator { turn_id },
+                    EventPayload::TurnStateChanged {
+                        turn_id,
+                        from: TurnState::Planning,
+                        to: TurnState::Running,
+                        reason: Some("direct_bridge_ready".to_string()),
+                    },
+                )?;
+            }
+
+            KernelInput::RecordBridgeToolCall {
+                thread_id,
+                turn_id,
+                server,
+                tool,
+                cap,
+                args_json,
+                succeeded,
+                output_preview,
+                output_cas_hash,
+                error,
+            } => {
+                let turn = state
+                    .turns
+                    .get(&turn_id)
+                    .ok_or(KernelError::TurnNotFound(turn_id))?
+                    .clone();
+                if turn.thread_id != thread_id || turn.state.is_terminal() {
+                    return Ok(out);
+                }
+                let elapsed = now_ms.saturating_sub(turn.started_at_ms).max(0) as u64;
+                let mut projected_usage = turn.usage;
+                projected_usage.elapsed_wall_clock_ms =
+                    projected_usage.elapsed_wall_clock_ms.max(elapsed);
+                if let Err(budget_err) = projected_usage
+                    .check_within(&turn.budget)
+                    .and_then(|_| projected_usage.reserve_tool_call(&turn.budget))
+                {
+                    return Err(KernelError::Budget(budget_err));
+                }
+
+                let call_id = state.rng.next_call_id(now_ms);
+                let parents: SmallVec<[EventId; 2]> = turn.last_event_id.into_iter().collect();
+                let req_evt = emit(
+                    state,
+                    &mut out,
+                    Some(thread_id),
+                    turn.trace_id,
+                    parents,
+                    now_ms,
+                    EventActor::Orchestrator { turn_id },
+                    EventPayload::ToolCallRequested {
+                        turn_id,
+                        call_id,
+                        server: server.clone(),
+                        tool: tool.clone(),
+                        cap,
+                        args_json,
+                    },
+                )?;
+                let disp_evt = emit(
+                    state,
+                    &mut out,
+                    Some(thread_id),
+                    turn.trace_id,
+                    smallvec![req_evt],
+                    now_ms,
+                    EventActor::Orchestrator { turn_id },
+                    EventPayload::ToolCallTransition {
+                        turn_id,
+                        call_id,
+                        server: server.clone(),
+                        tool: tool.clone(),
+                        cap,
+                        from: ToolState::PendingPolicy,
+                        to: ToolState::Dispatched,
+                        output_preview: None,
+                        output_cas_hash: None,
+                        error: None,
+                    },
+                )?;
+                let final_state = if succeeded {
+                    ToolState::Succeeded
+                } else {
+                    ToolState::Failed
+                };
+                emit(
+                    state,
+                    &mut out,
+                    Some(thread_id),
+                    turn.trace_id,
+                    smallvec![disp_evt],
+                    now_ms,
+                    EventActor::Orchestrator { turn_id },
+                    EventPayload::ToolCallTransition {
+                        turn_id,
+                        call_id,
+                        server,
+                        tool,
+                        cap,
+                        from: ToolState::Dispatched,
+                        to: final_state,
+                        output_preview,
+                        output_cas_hash,
+                        error,
+                    },
+                )?;
             }
 
             KernelInput::SteerTurn {
@@ -1761,6 +2022,7 @@ impl Kernel {
                         .unwrap_or_default();
                     let ctx_req = ContextBuildRequest {
                         allowed_servers: &state.allowed_servers,
+                        skill_catalog_block: carried_ctx.skill_catalog_block.as_deref(),
                         pinned_profile_claims: &carried_ctx.pinned_profile_claims,
                         mounted_tools: &thread.mounted_tools,
                         mounted_tool_schemas: carried_ctx.mounted_tool_schemas.as_deref(),
@@ -2177,8 +2439,19 @@ impl Kernel {
                         };
                         let parent_opt = parent.map(|_| parent_evt);
                         stage_outbox_intent_inner_opt_parent(
-                            state, &mut out, thread_id, turn_id, call_id, trace_id, parent_opt,
-                            &server, &tool, &args_json, high_risk, ttl_ms, now_ms,
+                            state,
+                            &mut out,
+                            Some(thread_id),
+                            turn_id,
+                            call_id,
+                            trace_id,
+                            parent_opt,
+                            &server,
+                            &tool,
+                            &args_json,
+                            high_risk,
+                            ttl_ms,
+                            now_ms,
                         )?;
                     }
                     PolicyDecision::Deny { rule, .. } => {
@@ -2187,8 +2460,70 @@ impl Kernel {
                     PolicyDecision::Allow => {
                         let high_risk = is_high_risk_action(&server, &tool);
                         stage_outbox_intent_inner_opt_parent(
-                            state, &mut out, thread_id, turn_id, call_id, trace_id, parent,
-                            &server, &tool, &args_json, high_risk, ttl_ms, now_ms,
+                            state,
+                            &mut out,
+                            Some(thread_id),
+                            turn_id,
+                            call_id,
+                            trace_id,
+                            parent,
+                            &server,
+                            &tool,
+                            &args_json,
+                            high_risk,
+                            ttl_ms,
+                            now_ms,
+                        )?;
+                    }
+                }
+            }
+
+            KernelInput::StageDetachedOutboxIntent {
+                thread_id,
+                server,
+                tool,
+                args_json,
+                ttl_ms,
+            } => {
+                let (trace_id, parent) = match thread_id {
+                    Some(tid) => {
+                        let thread = state
+                            .threads
+                            .get(&tid)
+                            .ok_or(KernelError::ThreadNotFound(tid))?
+                            .clone();
+                        let trace = thread
+                            .active_turn_id
+                            .and_then(|active| state.turns.get(&active).map(|t| t.trace_id))
+                            .unwrap_or_else(|| state.rng.next_trace_id(now_ms));
+                        let par = thread
+                            .active_turn_id
+                            .and_then(|active| {
+                                state.turns.get(&active).and_then(|t| t.last_event_id)
+                            })
+                            .or(thread.last_event_id);
+                        (trace, par)
+                    }
+                    None => (state.rng.next_trace_id(now_ms), None),
+                };
+
+                let guard =
+                    CapabilityGuard::new(state.allowed_servers.clone(), state.read_only_mode);
+                match guard.check_tool_call(&server, &tool, CapabilityClass::W2WriteExternal) {
+                    PolicyDecision::StageForApproval { high_risk } => {
+                        stage_outbox_intent_inner_opt_parent(
+                            state, &mut out, thread_id, None, None, trace_id, parent, &server,
+                            &tool, &args_json, high_risk, ttl_ms, now_ms,
+                        )?;
+                    }
+                    PolicyDecision::Deny { rule, .. } => {
+                        return Err(KernelError::InvalidInput(rule));
+                    }
+                    PolicyDecision::Allow => {
+                        let high_risk = is_high_risk_action(&server, &tool);
+                        stage_outbox_intent_inner_opt_parent(
+                            state, &mut out, thread_id, None, None, trace_id, parent, &server,
+                            &tool, &args_json, high_risk, ttl_ms, now_ms,
                         )?;
                     }
                 }
@@ -4269,6 +4604,7 @@ impl Kernel {
                 thread_id,
                 turn_id,
                 skill_id,
+                reason,
             } => {
                 let thread = state
                     .threads
@@ -4283,8 +4619,11 @@ impl Kernel {
                     let trace_id = turn_id
                         .and_then(|tid| state.turns.get(&tid).map(|t| t.trace_id))
                         .unwrap_or_else(|| state.rng.next_trace_id(now_ms));
-                    let parents: SmallVec<[EventId; 2]> =
-                        thread.last_event_id.into_iter().collect();
+                    let parents: SmallVec<[EventId; 2]> = turn_id
+                        .and_then(|tid| state.turns.get(&tid).and_then(|t| t.last_event_id))
+                        .or(thread.last_event_id)
+                        .into_iter()
+                        .collect();
                     emit(
                         state,
                         &mut out,
@@ -4296,6 +4635,7 @@ impl Kernel {
                         EventPayload::SkillLoaded {
                             turn_id,
                             skill_id: clean,
+                            reason,
                         },
                     )?;
                 }
@@ -5907,7 +6247,7 @@ fn stage_outbox_intent_inner(
     stage_outbox_intent_inner_opt_parent(
         state,
         out,
-        thread_id,
+        Some(thread_id),
         turn_id,
         call_id,
         trace_id,
@@ -5925,7 +6265,7 @@ fn stage_outbox_intent_inner(
 fn stage_outbox_intent_inner_opt_parent(
     state: &mut KernelState,
     out: &mut StepOutcome,
-    thread_id: ThreadId,
+    thread_id: Option<ThreadId>,
     turn_id: Option<TurnId>,
     call_id: Option<CallId>,
     trace_id: TraceId,
@@ -5942,8 +6282,14 @@ fn stage_outbox_intent_inner_opt_parent(
         canonicalize_json_str(args_json).map_err(|e| KernelError::InvalidJson(e.to_string()))?;
     let intent_id = state.rng.next_intent_id(now_ms);
     let nonce = state.intent_nonce.saturating_add(1);
-    let idempotency_key =
-        derive_idempotency_key(thread_id, &norm_server, tool, canon_json.as_bytes(), nonce);
+    let key_thread_id = thread_id.unwrap_or_else(|| ThreadId::from_parts(0, 0));
+    let idempotency_key = derive_idempotency_key(
+        key_thread_id,
+        &norm_server,
+        tool,
+        canon_json.as_bytes(),
+        nonce,
+    );
     let preview_json = build_preview_card_json(
         &norm_server,
         tool,
@@ -5980,7 +6326,7 @@ fn stage_outbox_intent_inner_opt_parent(
     let staged_evt = emit(
         state,
         out,
-        Some(thread_id),
+        thread_id,
         trace_id,
         parent_event.into_iter().collect(),
         now_ms,
@@ -6004,7 +6350,7 @@ fn stage_outbox_intent_inner_opt_parent(
     let pending_evt = emit(
         state,
         out,
-        Some(thread_id),
+        thread_id,
         trace_id,
         smallvec![staged_evt],
         now_ms,
@@ -6039,7 +6385,7 @@ fn stage_outbox_intent_inner_opt_parent(
         let used_evt = emit(
             state,
             out,
-            Some(thread_id),
+            thread_id,
             trace_id,
             smallvec![pending_evt],
             now_ms,
@@ -6052,7 +6398,7 @@ fn stage_outbox_intent_inner_opt_parent(
         let appr_evt = emit(
             state,
             out,
-            Some(thread_id),
+            thread_id,
             trace_id,
             smallvec![used_evt],
             now_ms,
@@ -6074,7 +6420,7 @@ fn stage_outbox_intent_inner_opt_parent(
         emit(
             state,
             out,
-            Some(thread_id),
+            thread_id,
             trace_id,
             smallvec![appr_evt],
             now_ms,
@@ -6098,7 +6444,7 @@ fn stage_outbox_intent_inner_opt_parent(
                     emit(
                         state,
                         out,
-                        Some(thread_id),
+                        thread_id,
                         trace_id,
                         smallvec![pending_evt],
                         now_ms,
@@ -7849,6 +8195,8 @@ mod tests {
         let thread_id = t_out.events[0].thread_id.unwrap();
 
         let bundle = TurnContextBundle {
+            skill_catalog_block: None,
+            auto_load_skills: vec![],
             pinned_profile_claims: vec!["Travis prefers America/Toronto timestamps".into()],
             mounted_tool_schemas: Some(
                 "kubernetes.pods_list: {\"type\":\"object\",\"properties\":{\"namespace\":{\"type\":\"string\"}}}"

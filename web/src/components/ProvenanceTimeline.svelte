@@ -30,6 +30,8 @@
         return 'border-amber-400/50 bg-amber-500/15 text-amber-200';
       case 'artifact':
         return 'border-emerald-400/50 bg-emerald-500/15 text-emerald-200';
+      case 'skill':
+        return 'border-cyan-400/50 bg-cyan-500/15 text-cyan-200';
       case 'critic':
       case 'steering':
         return 'border-rose-400/50 bg-rose-500/15 text-rose-200';

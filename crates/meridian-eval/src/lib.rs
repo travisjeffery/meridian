@@ -751,6 +751,7 @@ pub fn run_compaction_recall_axis(threshold: f64) -> AxisReport {
             let compiled = MerkleContextBuilder::build_v3(
                 &ContextBuildRequest {
                     allowed_servers: &allowed,
+                    skill_catalog_block: None,
                     pinned_profile_claims: &[],
                     mounted_tools: &[],
                     mounted_tool_schemas: None,
@@ -1201,6 +1202,7 @@ pub fn run_kv_cache_axis_with_skills(threshold: f64, skills: &SkillRegistry) -> 
 
     let mounted_schemas = catalog.render_mounted_schemas(&mounted_tools);
     let loaded_skill_docs = skills.render_loaded_skills(&loaded_skills);
+    let skill_catalog_block = skills.render_tier0_catalog_block();
 
     let mut history: Vec<HistoryEntry> = Vec::new();
     let mut checkpoint: Option<PrefixCacheCheckpoint> = None;
@@ -1217,6 +1219,7 @@ pub fn run_kv_cache_axis_with_skills(threshold: f64, skills: &SkillRegistry) -> 
             format!("Turn {turn_idx}: correlate pod status, metrics, and error budget delta.");
         let req = ContextBuildRequest {
             allowed_servers: &allowed,
+            skill_catalog_block: Some(&skill_catalog_block),
             pinned_profile_claims: &cfg.pinned_profile_claims,
             mounted_tools: &mounted_tools,
             mounted_tool_schemas: Some(&mounted_schemas),

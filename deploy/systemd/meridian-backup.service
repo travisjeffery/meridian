@@ -21,11 +21,11 @@ Environment=MERIDIAN_BACKUP_ROOT=%h/.local/share/meridian-backups
 # 3. Retain the 14 most recent verified daily snapshots
 ExecStart=/bin/sh -eu -c '\
   STAMP="$(date -u +%%Y%%m%%dT%%H%%M%%SZ)"; \
-  DEST="${MERIDIAN_BACKUP_ROOT}/${STAMP}"; \
-  mkdir -p "${MERIDIAN_BACKUP_ROOT}"; \
-  "%h/.local/bin/mrd" backup "${DEST}" --data-dir "${MERIDIAN_DATA_DIR}"; \
-  "%h/.local/bin/meridiand" --verify-restore "${DEST}"; \
-  ls -1dt "${MERIDIAN_BACKUP_ROOT}"/20* 2>/dev/null | tail -n +15 | xargs -r rm -rf -- \
+  DEST="$${MERIDIAN_BACKUP_ROOT}/$${STAMP}"; \
+  mkdir -p "$${MERIDIAN_BACKUP_ROOT}"; \
+  "%h/.local/bin/mrd" backup "$${DEST}" --data-dir "$${MERIDIAN_DATA_DIR}"; \
+  "%h/.local/bin/meridiand" --verify-restore "$${DEST}"; \
+  ls -1dt "$${MERIDIAN_BACKUP_ROOT}"/20* 2>/dev/null | tail -n +15 | xargs -r rm -rf -- \
 '
 
 # Sandboxing & hardening

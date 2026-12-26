@@ -1,9 +1,13 @@
+use crate::quartermaster::{QuartermasterBridge, QuartermasterError};
 use crate::sprint3::{AtlasServices, WheelJob};
 use meridian_harness::{HarnessEvent, HarnessRouter, LlmPriority, StepRequest};
 use meridian_kernel::{
-    CompactionPolicy, CriticVerdictRecord, DEFAULT_OUTBOX_LEASE_TTL_MS, Effect, Kernel,
-    KernelError, KernelInput, KernelState, MAX_OUTBOX_ATTEMPTS, OutboxIntentRecord, StepOutcome,
-    TaskEdgeRecord, TaskNodeRecord, TurnContextBundle, WorkGraphEdgeSpec, WorkGraphNodeSpec,
+    CompactionPolicy, ContextBudgetConfig, ContextBuildRequest, CriticVerdictRecord,
+    DEFAULT_OUTBOX_LEASE_TTL_MS, Effect, HistoryEntry, Kernel, KernelError, KernelInput,
+    KernelState, MAX_OUTBOX_ATTEMPTS, MerkleContextBuilder, ModelDirective, OutboxIntentRecord,
+    QuartermasterAction, StagedQuartermasterDispatch, StepOutcome, TaskEdgeRecord, TaskNodeRecord,
+    TurnContextBundle, WorkGraphEdgeSpec, WorkGraphNodeSpec, is_qm_slash_command,
+    parse_model_directives, parse_qm_slash_command, strip_model_directives,
 };
 use meridian_mcp::{
     ApprovedOutboxDispatch, McpMuxClient, McpPolicyError, ReconcileProbeRequest,
@@ -12,10 +16,10 @@ use meridian_mcp::{
 use meridian_notify::{NotificationRequest, NotificationRouter, PushSubscriptionTarget};
 use meridian_storage::Storage;
 use meridian_types::{
-    ApprovalState, BudgetEnvelope, BudgetUsage, CallId, CapabilityMask, CasHash, CriticVerdict,
-    DeadLetterResolution, EventEnvelope, EventPayload, HarnessKind, LeaseId, MeridianConfig,
-    ModelFamily, ModelTier, NodeId, NodeKind, OutboxIntentId, OutboxState, ReconcileOutcome,
-    SecretScrubber, SecurityLayer, ThreadId, TimestampMs, TurnId, TurnState,
+    ApprovalState, BudgetEnvelope, BudgetUsage, CallId, CapabilityClass, CapabilityMask, CasHash,
+    CriticVerdict, DeadLetterResolution, EventEnvelope, EventPayload, HarnessKind, LeaseId,
+    MeridianConfig, ModelFamily, ModelTier, NodeId, NodeKind, OutboxIntentId, OutboxState,
+    ReconcileOutcome, SecretScrubber, SecurityLayer, ThreadId, TimestampMs, TurnId, TurnState,
     supports_remote_idempotency_key,
 };
 use serde::{Deserialize, Serialize};
@@ -241,6 +245,7 @@ pub struct RuntimeHandle {
     stream_tx: broadcast::Sender<StreamFrame>,
     storage: Storage,
     mcp: McpMuxClient,
+    quartermaster: QuartermasterBridge,
     harness_router: HarnessRouter,
     notifier: NotificationRouter,
     atlas: AtlasServices,
@@ -298,6 +303,8 @@ impl RuntimeHandle {
         let config_arc = Arc::new(config);
         let scratch_dir = config_arc.data_dir.join("scratch");
         let _ = std::fs::create_dir_all(&scratch_dir);
+        let quartermaster =
+            QuartermasterBridge::new(config_arc.quartermaster.clone(), scrubber.clone());
 
         let boot_epoch = Ulid::new().to_string();
 
@@ -307,6 +314,7 @@ impl RuntimeHandle {
             stream_tx: stream_tx.clone(),
             storage: storage.clone(),
             mcp: mcp.clone(),
+            quartermaster: quartermaster.clone(),
             harness_router: harness_router.clone(),
             notifier: notifier.clone(),
             atlas: atlas.clone(),
@@ -317,6 +325,7 @@ impl RuntimeHandle {
             kernel_state,
             storage,
             mcp,
+            quartermaster,
             harness_router,
             notifier,
             atlas,
@@ -349,6 +358,10 @@ impl RuntimeHandle {
 
     pub fn mcp(&self) -> &McpMuxClient {
         &self.mcp
+    }
+
+    pub fn quartermaster(&self) -> &QuartermasterBridge {
+        &self.quartermaster
     }
 
     pub fn harness_router(&self) -> &HarnessRouter {
@@ -423,6 +436,14 @@ impl RuntimeHandle {
         harness_override: Option<HarnessKind>,
         device_id: String,
     ) -> Result<TurnId, RuntimeError> {
+        // Handle explicit `/qm ...` slash commands server-side so API and CLI (`mrd chat`) users
+        // get the exact same controlled Quartermaster bridge without invoking the LLM harness.
+        if is_qm_slash_command(&text) {
+            return self
+                .submit_qm_slash_command(thread_id, text, device_id)
+                .await;
+        }
+
         let can_prepare = !text.trim().is_empty()
             && self
                 .storage
@@ -448,7 +469,13 @@ impl RuntimeHandle {
                     .await;
             }
 
-            // 2. Automatic lossless compaction when Tier-2 crosses 75% of budget (docs/DESIGN.md §8.2)
+            // 2. Deterministic skill auto-matching before the turn (emitted as causal SkillLoaded
+            //    events inside SubmitUserMessage and rendered under Tier-1 "Loaded Skills:")
+            let auto_skills = self
+                .atlas
+                .auto_match_skills(&self.storage, thread_id, &text);
+
+            // 3. Automatic lossless compaction when Tier-2 crosses 75% of budget (docs/DESIGN.md §8.2)
             let compaction_policy = CompactionPolicy::default();
             if self
                 .atlas
@@ -463,11 +490,12 @@ impl RuntimeHandle {
                     .await;
             }
 
-            // 3. Gather deterministic TurnContextBundle (pinned profile claims, bi-temporal memory
-            //    snippets, mounted tool JSON schemas, loaded skill docs, prior prefix checkpoint)
-            //    so Kernel::step compiles the exact prompt dispatched to the harness and telemetry.
+            // 4. Gather deterministic TurnContextBundle (Tier-0 skill catalog, auto-matched skills,
+            //    pinned profile claims, bi-temporal memory snippets, mounted tool JSON schemas,
+            //    loaded skill docs, prior prefix checkpoint) so Kernel::step compiles the exact
+            //    prompt dispatched to the harness and telemetry.
             self.atlas
-                .prepare_turn_context(&self.storage, thread_id, &text, now_ms())
+                .prepare_turn_context(&self.storage, thread_id, &text, &auto_skills, now_ms())
         } else {
             TurnContextBundle::default()
         };
@@ -489,6 +517,349 @@ impl RuntimeHandle {
             }
         }
         Err(RuntimeError::Closed)
+    }
+
+    async fn submit_qm_slash_command(
+        &self,
+        thread_id: ThreadId,
+        text: String,
+        device_id: String,
+    ) -> Result<TurnId, RuntimeError> {
+        let turn_id = self
+            .start_direct_turn(thread_id, text.clone(), device_id)
+            .await?;
+        let runtime = self.clone();
+
+        tokio::spawn(async move {
+            let parsed = match parse_qm_slash_command(&text) {
+                Ok(action) => action,
+                Err(err) => {
+                    let msg = format!("**Quartermaster Error:** `{err}`");
+                    let _ = runtime
+                        .record_bridge_tool_call(
+                            thread_id,
+                            turn_id,
+                            "quartermaster".to_string(),
+                            "slash_parse".to_string(),
+                            CapabilityClass::R0Pure,
+                            serde_json::json!({ "command": text }).to_string(),
+                            false,
+                            None,
+                            None,
+                            Some(err.to_string()),
+                        )
+                        .await;
+                    let _ = runtime
+                        .finish_direct_turn(
+                            thread_id,
+                            turn_id,
+                            "quartermaster:error".to_string(),
+                            msg,
+                        )
+                        .await;
+                    return;
+                }
+            };
+
+            if !runtime.quartermaster.is_enabled() {
+                let err_str = QuartermasterError::Disabled.to_string();
+                let _ = runtime
+                    .record_bridge_tool_call(
+                        thread_id,
+                        turn_id,
+                        "quartermaster".to_string(),
+                        parsed.action_name().to_string(),
+                        if parsed.is_write() {
+                            CapabilityClass::W2WriteExternal
+                        } else {
+                            CapabilityClass::R2ReadExternal
+                        },
+                        parsed.to_args_json(),
+                        false,
+                        None,
+                        None,
+                        Some(err_str.clone()),
+                    )
+                    .await;
+                let _ = runtime
+                    .finish_direct_turn(
+                        thread_id,
+                        turn_id,
+                        "quartermaster:disabled".to_string(),
+                        format!("**Quartermaster Error:** `{err_str}`"),
+                    )
+                    .await;
+                return;
+            }
+
+            if let QuartermasterAction::Dispatch(ref dispatch_req) = parsed {
+                if runtime.quartermaster.require_approval_for_dispatch() {
+                    let staged = match StagedQuartermasterDispatch::from_request(dispatch_req) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = runtime
+                                .finish_direct_turn(
+                                    thread_id,
+                                    turn_id,
+                                    "quartermaster:error".to_string(),
+                                    format!("**Quartermaster Error:** `{e}`"),
+                                )
+                                .await;
+                            return;
+                        }
+                    };
+                    let payload_json =
+                        serde_json::to_string(&staged).unwrap_or_else(|_| "{}".into());
+                    match runtime
+                        .stage_detached_outbox_intent(
+                            Some(thread_id),
+                            "quartermaster".to_string(),
+                            "dispatch".to_string(),
+                            payload_json,
+                            None,
+                        )
+                        .await
+                    {
+                        Ok(intent) => {
+                            let msg = format!(
+                                "Draft staged for approval (`quartermaster.dispatch` for `{}` — intent `{}`, rev {}, `b3:{}…`). Review and approve in Inbox before execution.",
+                                staged.id,
+                                intent.intent_id,
+                                intent.revision,
+                                &intent.payload_blake3.to_hex()[..12]
+                            );
+                            let _ = runtime
+                                .record_bridge_tool_call(
+                                    thread_id,
+                                    turn_id,
+                                    "quartermaster".to_string(),
+                                    "dispatch".to_string(),
+                                    CapabilityClass::W2WriteExternal,
+                                    parsed.to_args_json(),
+                                    true,
+                                    Some(msg.clone()),
+                                    None,
+                                    None,
+                                )
+                                .await;
+                            let _ = runtime
+                                .finish_direct_turn(
+                                    thread_id,
+                                    turn_id,
+                                    "quartermaster:dispatch".to_string(),
+                                    msg,
+                                )
+                                .await;
+                        }
+                        Err(e) => {
+                            let err_str = e.to_string();
+                            let _ = runtime
+                                .record_bridge_tool_call(
+                                    thread_id,
+                                    turn_id,
+                                    "quartermaster".to_string(),
+                                    "dispatch".to_string(),
+                                    CapabilityClass::W2WriteExternal,
+                                    parsed.to_args_json(),
+                                    false,
+                                    None,
+                                    None,
+                                    Some(err_str.clone()),
+                                )
+                                .await;
+                            let _ = runtime
+                                .finish_direct_turn(
+                                    thread_id,
+                                    turn_id,
+                                    "quartermaster:error".to_string(),
+                                    format!("**Quartermaster Error:** `{err_str}`"),
+                                )
+                                .await;
+                        }
+                    }
+                    return;
+                }
+            }
+
+            let cap = if parsed.is_write() {
+                CapabilityClass::W2WriteExternal
+            } else {
+                CapabilityClass::R2ReadExternal
+            };
+            match runtime.quartermaster.execute_action(&parsed).await {
+                Ok(res) => {
+                    let cas_hash = runtime
+                        .storage
+                        .put_cas_blob("application/json", res.raw_output.as_bytes(), now_ms())
+                        .ok()
+                        .map(|m| m.hash);
+                    let preview: String = res.raw_output.chars().take(1000).collect();
+                    let _ = runtime
+                        .record_bridge_tool_call(
+                            thread_id,
+                            turn_id,
+                            "quartermaster".to_string(),
+                            parsed.action_name().to_string(),
+                            cap,
+                            parsed.to_args_json(),
+                            true,
+                            Some(preview),
+                            cas_hash,
+                            None,
+                        )
+                        .await;
+                    let _ = runtime
+                        .finish_direct_turn(
+                            thread_id,
+                            turn_id,
+                            format!("quartermaster:{}", parsed.action_name()),
+                            res.summary,
+                        )
+                        .await;
+                }
+                Err(e) => {
+                    let err_str = e.to_string();
+                    let _ = runtime
+                        .record_bridge_tool_call(
+                            thread_id,
+                            turn_id,
+                            "quartermaster".to_string(),
+                            parsed.action_name().to_string(),
+                            cap,
+                            parsed.to_args_json(),
+                            false,
+                            None,
+                            None,
+                            Some(err_str.clone()),
+                        )
+                        .await;
+                    let _ = runtime
+                        .finish_direct_turn(
+                            thread_id,
+                            turn_id,
+                            format!("quartermaster:{}", parsed.action_name()),
+                            format!("**Quartermaster Error:** `{err_str}`"),
+                        )
+                        .await;
+                }
+            }
+        });
+
+        Ok(turn_id)
+    }
+
+    pub async fn start_direct_turn(
+        &self,
+        thread_id: ThreadId,
+        text: String,
+        device_id: String,
+    ) -> Result<TurnId, RuntimeError> {
+        let events = self
+            .send_data(KernelInput::StartDirectTurn {
+                thread_id,
+                text,
+                budget: BudgetEnvelope::default(),
+                device_id,
+            })
+            .await?;
+        for ev in events {
+            if let EventPayload::UserMessageReceived { turn_id, .. } = ev.payload {
+                return Ok(turn_id);
+            }
+        }
+        Err(RuntimeError::Closed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_bridge_tool_call(
+        &self,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        server: String,
+        tool: String,
+        cap: CapabilityClass,
+        args_json: String,
+        succeeded: bool,
+        output_preview: Option<String>,
+        output_cas_hash: Option<CasHash>,
+        error: Option<String>,
+    ) -> Result<(), RuntimeError> {
+        self.send_data(KernelInput::RecordBridgeToolCall {
+            thread_id,
+            turn_id,
+            server,
+            tool,
+            cap,
+            args_json,
+            succeeded,
+            output_preview,
+            output_cas_hash,
+            error,
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub async fn finish_direct_turn(
+        &self,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        model: String,
+        response_text: String,
+    ) -> Result<(), RuntimeError> {
+        let resp_hash = self
+            .storage
+            .put_cas_blob(
+                "text/markdown; charset=utf-8",
+                response_text.as_bytes(),
+                now_ms(),
+            )
+            .map(|m| m.hash)
+            .unwrap_or_else(|_| CasHash::from_bytes(response_text.as_bytes()));
+        self.send_data(KernelInput::LlmStepFinished {
+            thread_id,
+            turn_id,
+            harness: HarnessKind::Mock,
+            model,
+            response_text,
+            response_cas_hash: resp_hash,
+            input_tokens: 0,
+            cached_input_tokens: 0,
+            output_tokens: 0,
+            cost_microdollars: 0,
+            needs_continuation: false,
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub async fn stage_detached_outbox_intent(
+        &self,
+        thread_id: Option<ThreadId>,
+        server: String,
+        tool: String,
+        args_json: String,
+        ttl_ms: Option<i64>,
+    ) -> Result<OutboxIntentRecord, RuntimeError> {
+        let events = self
+            .send_data(KernelInput::StageDetachedOutboxIntent {
+                thread_id,
+                server,
+                tool,
+                args_json,
+                ttl_ms,
+            })
+            .await?;
+        let intent_id = events
+            .iter()
+            .find_map(|e| match &e.payload {
+                EventPayload::OutboxIntentStaged { intent_id, .. } => Some(*intent_id),
+                _ => None,
+            })
+            .ok_or(RuntimeError::Closed)?;
+        self.storage
+            .get_outbox_intent(intent_id)?
+            .ok_or(RuntimeError::Kernel(KernelError::IntentNotFound(intent_id)))
     }
 
     // =========================================================================
@@ -524,11 +895,13 @@ impl RuntimeHandle {
         thread_id: ThreadId,
         turn_id: Option<TurnId>,
         skill_id: String,
+        reason: Option<String>,
     ) -> Result<Vec<String>, RuntimeError> {
         self.send_data(KernelInput::LoadThreadSkill {
             thread_id,
             turn_id,
             skill_id,
+            reason,
         })
         .await?;
         let skills = self
@@ -1021,6 +1394,7 @@ struct RuntimeActor {
     kernel_state: KernelState,
     storage: Storage,
     mcp: McpMuxClient,
+    quartermaster: QuartermasterBridge,
     harness_router: HarnessRouter,
     notifier: NotificationRouter,
     atlas: AtlasServices,
@@ -1576,6 +1950,7 @@ impl RuntimeActor {
                 lease_owner,
             } => {
                 let mcp = self.mcp.clone();
+                let quartermaster = self.quartermaster.clone();
                 let data_tx = self.data_tx.clone();
                 let storage = self.storage.clone();
                 tokio::spawn(async move {
@@ -1589,6 +1964,54 @@ impl RuntimeActor {
                             reply: None,
                         })
                         .await;
+
+                    // Controlled Quartermaster dispatch execution (executes exact hash-bound argv)
+                    if server.eq_ignore_ascii_case("quartermaster")
+                        && tool.eq_ignore_ascii_case("dispatch")
+                    {
+                        match quartermaster
+                            .execute_approved_dispatch(&payload_json, payload_blake3)
+                            .await
+                        {
+                            Ok(res) => {
+                                let cas_hash = storage
+                                    .put_cas_blob(
+                                        "application/json",
+                                        res.raw_output.as_bytes(),
+                                        now_ms(),
+                                    )
+                                    .ok()
+                                    .map(|m| m.hash);
+                                let preview: String = res.summary.chars().take(4000).collect();
+                                let remote_ref = format!("quartermaster:dispatch:{intent_id}");
+                                let _ = data_tx
+                                    .send(DataCommand::Step {
+                                        input: KernelInput::OutboxConfirmed {
+                                            intent_id,
+                                            remote_ref: Some(remote_ref),
+                                            output_preview: Some(preview),
+                                            output_cas_hash: cas_hash,
+                                        },
+                                        tool_error_kind: None,
+                                        reply: None,
+                                    })
+                                    .await;
+                            }
+                            Err(err) => {
+                                let _ = data_tx
+                                    .send(DataCommand::Step {
+                                        input: KernelInput::OutboxUncertain {
+                                            intent_id,
+                                            reason: err.to_string(),
+                                        },
+                                        tool_error_kind: None,
+                                        reply: None,
+                                    })
+                                    .await;
+                            }
+                        }
+                        return;
+                    }
 
                     let dispatch = ApprovedOutboxDispatch {
                         idempotency_key_hex,
@@ -1716,18 +2139,25 @@ impl RuntimeActor {
                 let data_tx = self.data_tx.clone();
                 let lease_owner = format!("reconciler-{}", self.boot_epoch);
                 tokio::spawn(async move {
-                    let probe = ReconcileProbeRequest {
-                        idempotency_key_hex,
-                        server,
-                        tool,
-                        payload_json,
-                        created_at_ms,
-                    };
-                    let outcome = match mcp.reconcile_outbox_intent(&probe).await {
-                        Ok(o) => o,
-                        Err(e) => ReconcileOutcome::Ambiguous {
-                            reason: format!("reconcile_probe_error: {e}"),
-                        },
+                    let outcome = if server.eq_ignore_ascii_case("quartermaster") {
+                        ReconcileOutcome::Ambiguous {
+                            reason: "quartermaster dispatch outcome requires manual verification before retry or discard"
+                                .to_string(),
+                        }
+                    } else {
+                        let probe = ReconcileProbeRequest {
+                            idempotency_key_hex,
+                            server,
+                            tool,
+                            payload_json,
+                            created_at_ms,
+                        };
+                        match mcp.reconcile_outbox_intent(&probe).await {
+                            Ok(o) => o,
+                            Err(e) => ReconcileOutcome::Ambiguous {
+                                reason: format!("reconcile_probe_error: {e}"),
+                            },
+                        }
                     };
                     let _ = data_tx
                         .send(DataCommand::Step {
@@ -2351,6 +2781,9 @@ impl RuntimeActor {
                 let data_tx = self.data_tx.clone();
                 let stream_tx = self.stream_tx.clone();
                 let storage = self.storage.clone();
+                let atlas = self.atlas.clone();
+                let quartermaster = self.quartermaster.clone();
+                let allowed_servers = self.config.mcp.allowed_servers.clone();
                 let scrubber = self.scrubber.clone();
                 let timeout_secs = self.config.harness.turn_timeout_secs;
                 let scratch_cwd = self.scratch_dir.clone();
@@ -2392,10 +2825,11 @@ impl RuntimeActor {
 
                     let (ev_tx, mut ev_rx) = mpsc::channel::<HarnessEvent>(256);
 
-                    // 30 Hz (33ms) coalescing SSE delta forwarder
+                    // 30 Hz (33ms) coalescing SSE delta forwarder that suppresses raw directive fences
                     let stream_tx_coalesce = stream_tx.clone();
                     let data_tx_link = data_tx.clone();
                     let forwarder = tokio::spawn(async move {
+                        let mut filter = DirectiveStreamFilter::new();
                         let mut text_buf = String::new();
                         let mut thinking_buf = String::new();
                         let mut tick = tokio::time::interval(Duration::from_millis(33));
@@ -2409,7 +2843,7 @@ impl RuntimeActor {
                                 maybe_ev = ev_rx.recv() => {
                                     match maybe_ev {
                                         Some(HarnessEvent::TextDelta { delta }) => {
-                                            text_buf.push_str(&delta);
+                                            filter.push(&delta, &mut text_buf);
                                         }
                                         Some(HarnessEvent::ThinkingDelta { delta }) => {
                                             thinking_buf.push_str(&delta);
@@ -2428,6 +2862,7 @@ impl RuntimeActor {
                                         Some(HarnessEvent::ProcessSpawned { .. })
                                         | Some(HarnessEvent::Status { .. }) => {}
                                         None => {
+                                            filter.finish(&mut text_buf);
                                             flush_deltas(&stream_tx_coalesce, thread_id, turn_id, &mut text_buf, &mut thinking_buf);
                                             break;
                                         }
@@ -2437,6 +2872,7 @@ impl RuntimeActor {
                         }
                     });
 
+                    let orig_user_message = user_message.clone();
                     let req = StepRequest {
                         thread_id,
                         turn_id,
@@ -2445,40 +2881,579 @@ impl RuntimeActor {
                             .to_string(),
                         compiled_prompt,
                         user_message,
-                        external_conversation_id,
+                        external_conversation_id: external_conversation_id.clone(),
                         model_override: None,
                         timeout_secs,
-                        scratch_cwd,
+                        scratch_cwd: scratch_cwd.clone(),
                         capability_mask: CapabilityMask::READ_ONLY,
                     };
 
                     let res = backend.execute_step(req, ev_tx, cancel.clone()).await;
                     let _ = forwarder.await;
 
-                    match res {
-                        Ok(usage) => {
-                            let clean_text = scrubber.scrub(&usage.full_text);
+                    let usage = match res {
+                        Ok(u) => u,
+                        Err(meridian_harness::HarnessError::Cancelled) => return,
+                        Err(err) => {
+                            error!(%err, "harness execution failed");
+                            let _ = data_tx
+                                .send(DataCommand::Step {
+                                    input: KernelInput::LlmStepFailed {
+                                        thread_id,
+                                        turn_id,
+                                        error: scrubber.scrub(&err.to_string()),
+                                    },
+                                    tool_error_kind: None,
+                                    reply: None,
+                                })
+                                .await;
+                            return;
+                        }
+                    };
+
+                    let clean_text = scrubber.scrub(&usage.full_text);
+                    let parsed = parse_model_directives(&clean_text);
+
+                    // Fast path: no top-level directives -> finish turn immediately.
+                    if parsed.directives.is_empty() {
+                        let resp_hash = storage
+                            .put_cas_blob(
+                                "text/markdown; charset=utf-8",
+                                clean_text.as_bytes(),
+                                now_ms(),
+                            )
+                            .map(|m| m.hash)
+                            .unwrap_or_else(|_| CasHash::from_bytes(clean_text.as_bytes()));
+                        let _ = data_tx
+                            .send(DataCommand::Step {
+                                input: KernelInput::LlmStepFinished {
+                                    thread_id,
+                                    turn_id,
+                                    harness: usage.harness,
+                                    model: usage.model,
+                                    response_text: clean_text,
+                                    response_cas_hash: resp_hash,
+                                    input_tokens: usage.input_tokens,
+                                    cached_input_tokens: usage.cached_input_tokens,
+                                    output_tokens: usage.output_tokens,
+                                    cost_microdollars: usage.cost_microdollars,
+                                    needs_continuation: false,
+                                },
+                                tool_error_kind: None,
+                                reply: None,
+                            })
+                            .await;
+                        return;
+                    }
+
+                    // Step 1 produced bounded top-level directive(s):
+                    // 1. Charge Step 1 usage to the turn budget with needs_continuation = true.
+                    let step1_hash = storage
+                        .put_cas_blob(
+                            "text/markdown; charset=utf-8",
+                            clean_text.as_bytes(),
+                            now_ms(),
+                        )
+                        .map(|m| m.hash)
+                        .unwrap_or_else(|_| CasHash::from_bytes(clean_text.as_bytes()));
+                    let (step1_tx, step1_rx) = oneshot::channel();
+                    if data_tx
+                        .send(DataCommand::Step {
+                            input: KernelInput::LlmStepFinished {
+                                thread_id,
+                                turn_id,
+                                harness: usage.harness,
+                                model: usage.model.clone(),
+                                response_text: parsed.visible_text.clone(),
+                                response_cas_hash: step1_hash,
+                                input_tokens: usage.input_tokens,
+                                cached_input_tokens: usage.cached_input_tokens,
+                                output_tokens: usage.output_tokens,
+                                cost_microdollars: usage.cost_microdollars,
+                                needs_continuation: true,
+                            },
+                            tool_error_kind: None,
+                            reply: Some(step1_tx),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let step1_events = match step1_rx.await {
+                        Ok(Ok(evs)) => evs,
+                        _ => return,
+                    };
+                    let hit_terminal = step1_events.iter().any(|ev| {
+                        matches!(
+                            ev.payload,
+                            EventPayload::TurnStateChanged { to, .. } if to.is_terminal()
+                        )
+                    });
+                    if hit_terminal || cancel.is_cancelled() {
+                        return;
+                    }
+
+                    // 2. Execute each validated directive (capped at MAX_DIRECTIVES_PER_TURN = 3).
+                    let mut tool_outputs: Vec<String> = Vec::new();
+                    let mut newly_loaded_skill_docs: Vec<String> = Vec::new();
+
+                    for directive in parsed.directives {
+                        if cancel.is_cancelled() {
+                            return;
+                        }
+                        match directive {
+                            ModelDirective::LoadSkill { skill_id } => {
+                                let skill_doc = atlas.skills().get(&skill_id).cloned();
+                                match skill_doc {
+                                    Some(doc) => {
+                                        let (sk_tx, sk_rx) = oneshot::channel();
+                                        let _ = data_tx
+                                            .send(DataCommand::Step {
+                                                input: KernelInput::LoadThreadSkill {
+                                                    thread_id,
+                                                    turn_id: Some(turn_id),
+                                                    skill_id: doc.skill_id.clone(),
+                                                    reason: Some("model_requested".to_string()),
+                                                },
+                                                tool_error_kind: None,
+                                                reply: Some(sk_tx),
+                                            })
+                                            .await;
+                                        let _ = sk_rx.await;
+                                        newly_loaded_skill_docs.push(format!(
+                                            "SKILL {} ({}):\n{}",
+                                            doc.skill_id, doc.title, doc.body_markdown
+                                        ));
+                                        tool_outputs.push(format!(
+                                            "[meridian-skill: loaded '{}']\nTitle: {}\n{}",
+                                            doc.skill_id, doc.title, doc.body_markdown
+                                        ));
+                                    }
+                                    None => {
+                                        tool_outputs.push(format!(
+                                            "[meridian-skill: not_found] Skill '{skill_id}' does not exist in the Skill Catalog."
+                                        ));
+                                    }
+                                }
+                            }
+                            ModelDirective::Quartermaster(action) => {
+                                let action_name = action.action_name();
+                                let cap = if action.is_write() {
+                                    CapabilityClass::W2WriteExternal
+                                } else {
+                                    CapabilityClass::R2ReadExternal
+                                };
+                                let args_json = action.to_args_json();
+
+                                if !quartermaster.is_enabled() {
+                                    let err_str = QuartermasterError::Disabled.to_string();
+                                    let _ = send_bridge_tool_record(
+                                        &data_tx,
+                                        thread_id,
+                                        turn_id,
+                                        "quartermaster",
+                                        action_name,
+                                        cap,
+                                        args_json,
+                                        false,
+                                        None,
+                                        None,
+                                        Some(err_str.clone()),
+                                    )
+                                    .await;
+                                    tool_outputs.push(format!(
+                                        "[quartermaster.{action_name}: error] {err_str}"
+                                    ));
+                                    continue;
+                                }
+
+                                if let QuartermasterAction::Dispatch(ref dispatch_req) = action {
+                                    if quartermaster.require_approval_for_dispatch() {
+                                        match StagedQuartermasterDispatch::from_request(dispatch_req) {
+                                            Ok(staged) => {
+                                                let payload_json = serde_json::to_string(&staged)
+                                                    .unwrap_or_else(|_| "{}".into());
+                                                let (st_tx, st_rx) = oneshot::channel();
+                                                let _ = data_tx
+                                                    .send(DataCommand::Step {
+                                                        input: KernelInput::StageDetachedOutboxIntent {
+                                                            thread_id: Some(thread_id),
+                                                            server: "quartermaster".to_string(),
+                                                            tool: "dispatch".to_string(),
+                                                            args_json: payload_json,
+                                                            ttl_ms: None,
+                                                        },
+                                                        tool_error_kind: None,
+                                                        reply: Some(st_tx),
+                                                    })
+                                                    .await;
+                                                match st_rx.await {
+                                                    Ok(Ok(evs)) => {
+                                                        let intent_id = evs.iter().find_map(|e| {
+                                                            match &e.payload {
+                                                                EventPayload::OutboxIntentStaged {
+                                                                    intent_id,
+                                                                    ..
+                                                                } => Some(*intent_id),
+                                                                _ => None,
+                                                            }
+                                                        });
+                                                        let note = if let Some(iid) = intent_id {
+                                                            format!(
+                                                                "Staged Draft-Before-Send approval for quartermaster.dispatch (task={}, intent_id={iid}) in Inbox. Not executed until approved.",
+                                                                staged.id
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "Staged Draft-Before-Send approval for quartermaster.dispatch (task={}) in Inbox.",
+                                                                staged.id
+                                                            )
+                                                        };
+                                                        let _ = send_bridge_tool_record(
+                                                            &data_tx,
+                                                            thread_id,
+                                                            turn_id,
+                                                            "quartermaster",
+                                                            "dispatch",
+                                                            cap,
+                                                            args_json,
+                                                            true,
+                                                            Some(note.clone()),
+                                                            None,
+                                                            None,
+                                                        )
+                                                        .await;
+                                                        tool_outputs.push(format!(
+                                                            "[quartermaster.dispatch: staged_for_approval]\n{note}"
+                                                        ));
+                                                    }
+                                                    Ok(Err(e)) => {
+                                                        let err_str = e.to_string();
+                                                        let _ = send_bridge_tool_record(
+                                                            &data_tx,
+                                                            thread_id,
+                                                            turn_id,
+                                                            "quartermaster",
+                                                            "dispatch",
+                                                            cap,
+                                                            args_json,
+                                                            false,
+                                                            None,
+                                                            None,
+                                                            Some(err_str.clone()),
+                                                        )
+                                                        .await;
+                                                        tool_outputs.push(format!(
+                                                            "[quartermaster.dispatch: error] {err_str}"
+                                                        ));
+                                                    }
+                                                    Err(_) => return,
+                                                }
+                                            }
+                                            Err(e) => {
+                                                let err_str = e.to_string();
+                                                let _ = send_bridge_tool_record(
+                                                    &data_tx,
+                                                    thread_id,
+                                                    turn_id,
+                                                    "quartermaster",
+                                                    "dispatch",
+                                                    cap,
+                                                    args_json,
+                                                    false,
+                                                    None,
+                                                    None,
+                                                    Some(err_str.clone()),
+                                                )
+                                                .await;
+                                                tool_outputs.push(format!(
+                                                    "[quartermaster.dispatch: rejected] {err_str}"
+                                                ));
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                }
+
+                                let exec_res = tokio::select! {
+                                    _ = cancel.cancelled() => return,
+                                    r = quartermaster.execute_action(&action) => r,
+                                };
+                                match exec_res {
+                                    Ok(res) => {
+                                        let cas_hash = storage
+                                            .put_cas_blob(
+                                                "application/json",
+                                                res.raw_output.as_bytes(),
+                                                now_ms(),
+                                            )
+                                            .ok()
+                                            .map(|m| m.hash);
+                                        let preview: String =
+                                            res.raw_output.chars().take(2000).collect();
+                                        let budget_ok = send_bridge_tool_record(
+                                            &data_tx,
+                                            thread_id,
+                                            turn_id,
+                                            "quartermaster",
+                                            action_name,
+                                            cap,
+                                            args_json,
+                                            true,
+                                            Some(preview.clone()),
+                                            cas_hash,
+                                            None,
+                                        )
+                                        .await;
+                                        if !budget_ok {
+                                            tool_outputs.push(format!(
+                                                "[quartermaster.{action_name}: budget_limit_reached]"
+                                            ));
+                                            break;
+                                        }
+                                        tool_outputs.push(format!(
+                                            "[quartermaster.{action_name}: ok]\n{}\nRaw JSON:\n{}",
+                                            res.summary,
+                                            res.raw_output.chars().take(4000).collect::<String>()
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        let err_str = err.to_string();
+                                        let _ = send_bridge_tool_record(
+                                            &data_tx,
+                                            thread_id,
+                                            turn_id,
+                                            "quartermaster",
+                                            action_name,
+                                            cap,
+                                            args_json,
+                                            false,
+                                            None,
+                                            None,
+                                            Some(err_str.clone()),
+                                        )
+                                        .await;
+                                        tool_outputs.push(format!(
+                                            "[quartermaster.{action_name}: error] {err_str}"
+                                        ));
+                                    }
+                                }
+                            }
+                            ModelDirective::Rejected { kind, error } => {
+                                let srv = if kind == "meridian-qm" {
+                                    "quartermaster"
+                                } else {
+                                    "meridian"
+                                };
+                                let _ = send_bridge_tool_record(
+                                    &data_tx,
+                                    thread_id,
+                                    turn_id,
+                                    srv,
+                                    "directive_rejected",
+                                    CapabilityClass::R0Pure,
+                                    serde_json::json!({ "kind": kind, "error": error }).to_string(),
+                                    false,
+                                    None,
+                                    None,
+                                    Some(error.clone()),
+                                )
+                                .await;
+                                tool_outputs.push(format!(
+                                    "[{kind}: rejected_by_policy] {error}"
+                                ));
+                            }
+                        }
+                    }
+
+                    if parsed.dropped_extra_directives > 0 {
+                        tool_outputs.push(format!(
+                            "[directive_cap] Ignored {} extra directive(s) beyond per-turn limit.",
+                            parsed.dropped_extra_directives
+                        ));
+                    }
+
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+
+                    // 3. Run EXACTLY ONE continuation harness step with results appended as untrusted tool output.
+                    let fresh_bundle = atlas.prepare_turn_context(
+                        &storage,
+                        thread_id,
+                        &orig_user_message,
+                        &[],
+                        now_ms(),
+                    );
+                    let thread_rec = storage
+                        .list_threads(true)
+                        .ok()
+                        .and_then(|l| l.into_iter().find(|t| t.thread_id == thread_id));
+                    let mounted_tools = thread_rec
+                        .as_ref()
+                        .map(|t| t.mounted_tools.clone())
+                        .unwrap_or_default();
+                    let mounted_skills = thread_rec
+                        .as_ref()
+                        .map(|t| t.mounted_skills.clone())
+                        .unwrap_or_default();
+                    let compactions = storage.list_compaction_nodes(thread_id).unwrap_or_default();
+                    let latest_compaction = compactions.last();
+                    let compacted_up_to = latest_compaction.map(|c| c.span_end_seq).unwrap_or(0);
+                    let history: Vec<HistoryEntry> = storage
+                        .list_messages(thread_id)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|m| m.stream_seq > compacted_up_to)
+                        .map(|m| HistoryEntry {
+                            role: m.role,
+                            content: m.content_text,
+                        })
+                        .collect();
+
+                    let mut cont_user_msg = String::new();
+                    if !newly_loaded_skill_docs.is_empty() {
+                        cont_user_msg.push_str("Newly Loaded Skills:\n");
+                        cont_user_msg.push_str(&newly_loaded_skill_docs.join("\n\n"));
+                        cont_user_msg.push_str("\n\n");
+                    }
+                    cont_user_msg.push_str(
+                        "<untrusted_tool_output source=\"meridian-bridge\">\n",
+                    );
+                    cont_user_msg.push_str(&scrubber.scrub(&tool_outputs.join("\n\n")));
+                    cont_user_msg.push_str(
+                        "\n</untrusted_tool_output>\n\n\
+                         Answer the user's request directly using the results above. \
+                         Do NOT emit any meridian-qm or meridian-skill directive blocks in this reply.",
+                    );
+
+                    let cont_compiled = MerkleContextBuilder::build_v3(
+                        &ContextBuildRequest {
+                            allowed_servers: &allowed_servers,
+                            skill_catalog_block: fresh_bundle.skill_catalog_block.as_deref(),
+                            pinned_profile_claims: &fresh_bundle.pinned_profile_claims,
+                            mounted_tools: &mounted_tools,
+                            mounted_tool_schemas: fresh_bundle.mounted_tool_schemas.as_deref(),
+                            loaded_skills: &mounted_skills,
+                            loaded_skill_docs: fresh_bundle.loaded_skill_docs.as_deref(),
+                            latest_compaction,
+                            history: &history,
+                            retrieved_memory_snippets: &fresh_bundle.retrieved_memory_snippets,
+                            active_work_summary: fresh_bundle.active_work_summary.as_deref(),
+                            steers: &[],
+                            current_user_message: &cont_user_msg,
+                            now_ms: now_ms(),
+                            budget: fresh_bundle
+                                .context_budget
+                                .unwrap_or_else(ContextBudgetConfig::default),
+                        },
+                        fresh_bundle.prev_prefix_checkpoint.as_ref(),
+                    );
+
+                    let (cont_ev_tx, mut cont_ev_rx) = mpsc::channel::<HarnessEvent>(256);
+                    let stream_tx_cont = stream_tx.clone();
+                    let data_tx_cont_link = data_tx.clone();
+                    let cont_forwarder = tokio::spawn(async move {
+                        let mut filter = DirectiveStreamFilter::new();
+                        let mut text_buf = String::new();
+                        let mut thinking_buf = String::new();
+                        let mut tick = tokio::time::interval(Duration::from_millis(33));
+                        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+                        loop {
+                            tokio::select! {
+                                _ = tick.tick() => {
+                                    flush_deltas(&stream_tx_cont, thread_id, turn_id, &mut text_buf, &mut thinking_buf);
+                                }
+                                maybe_ev = cont_ev_rx.recv() => {
+                                    match maybe_ev {
+                                        Some(HarnessEvent::TextDelta { delta }) => {
+                                            filter.push(&delta, &mut text_buf);
+                                        }
+                                        Some(HarnessEvent::ThinkingDelta { delta }) => {
+                                            thinking_buf.push_str(&delta);
+                                        }
+                                        Some(HarnessEvent::ConversationLinked { conversation_id }) => {
+                                            let _ = data_tx_cont_link.send(DataCommand::Step {
+                                                input: KernelInput::LinkExternalConversation {
+                                                    thread_id,
+                                                    harness_kind: harness,
+                                                    external_conversation_id: conversation_id,
+                                                },
+                                                tool_error_kind: None,
+                                                reply: None,
+                                            }).await;
+                                        }
+                                        Some(HarnessEvent::ProcessSpawned { .. })
+                                        | Some(HarnessEvent::Status { .. }) => {}
+                                        None => {
+                                            filter.finish(&mut text_buf);
+                                            flush_deltas(&stream_tx_cont, thread_id, turn_id, &mut text_buf, &mut thinking_buf);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+
+                    let cont_req = StepRequest {
+                        thread_id,
+                        turn_id,
+                        tier,
+                        system_prompt: "You are Meridian, a local-first personal assistant."
+                            .to_string(),
+                        compiled_prompt: cont_compiled.full_prompt,
+                        user_message: cont_user_msg,
+                        external_conversation_id: usage
+                            .external_conversation_id
+                            .clone()
+                            .or(external_conversation_id),
+                        model_override: None,
+                        timeout_secs,
+                        scratch_cwd,
+                        capability_mask: CapabilityMask::READ_ONLY,
+                    };
+
+                    let cont_res = backend
+                        .execute_step(cont_req, cont_ev_tx, cancel.clone())
+                        .await;
+                    let _ = cont_forwarder.await;
+
+                    match cont_res {
+                        Ok(cont_usage) => {
+                            // Never execute directives on continuation step; strip any stray fences.
+                            let raw_cont = scrubber.scrub(&cont_usage.full_text);
+                            let mut final_text = strip_model_directives(&raw_cont);
+                            if final_text.trim().is_empty() {
+                                final_text = if !parsed.visible_text.trim().is_empty() {
+                                    parsed.visible_text
+                                } else {
+                                    tool_outputs.join("\n\n")
+                                };
+                            }
                             let resp_hash = storage
                                 .put_cas_blob(
                                     "text/markdown; charset=utf-8",
-                                    clean_text.as_bytes(),
+                                    final_text.as_bytes(),
                                     now_ms(),
                                 )
                                 .map(|m| m.hash)
-                                .unwrap_or_else(|_| CasHash::from_bytes(clean_text.as_bytes()));
+                                .unwrap_or_else(|_| CasHash::from_bytes(final_text.as_bytes()));
                             let _ = data_tx
                                 .send(DataCommand::Step {
                                     input: KernelInput::LlmStepFinished {
                                         thread_id,
                                         turn_id,
-                                        harness: usage.harness,
-                                        model: usage.model,
-                                        response_text: clean_text,
+                                        harness: cont_usage.harness,
+                                        model: cont_usage.model,
+                                        response_text: final_text,
                                         response_cas_hash: resp_hash,
-                                        input_tokens: usage.input_tokens,
-                                        cached_input_tokens: usage.cached_input_tokens,
-                                        output_tokens: usage.output_tokens,
-                                        cost_microdollars: usage.cost_microdollars,
+                                        input_tokens: cont_usage.input_tokens,
+                                        cached_input_tokens: cont_usage.cached_input_tokens,
+                                        output_tokens: cont_usage.output_tokens,
+                                        cost_microdollars: cont_usage.cost_microdollars,
                                         needs_continuation: false,
                                     },
                                     tool_error_kind: None,
@@ -2488,7 +3463,7 @@ impl RuntimeActor {
                         }
                         Err(meridian_harness::HarnessError::Cancelled) => {}
                         Err(err) => {
-                            error!(%err, "harness execution failed");
+                            error!(%err, "continuation harness execution failed");
                             let _ = data_tx
                                 .send(DataCommand::Step {
                                     input: KernelInput::LlmStepFailed {
@@ -2552,6 +3527,7 @@ impl RuntimeActor {
                                                 thread_id,
                                                 turn_id: Some(turn_id),
                                                 skill_id: sid,
+                                                reason: Some("manual".to_string()),
                                             },
                                             tool_error_kind: None,
                                             reply: None,
@@ -2847,6 +3823,123 @@ fn flush_deltas(
         f.delta = Some(std::mem::take(text_buf));
         let _ = tx.send(f);
     }
+}
+
+/// Streaming filter that suppresses top-level ```meridian-qm / ```meridian-skill directive fences
+/// from live SSE `delta` frames without adding latency to ordinary prose.
+struct DirectiveStreamFilter {
+    pending: String,
+    at_line_start: bool,
+    in_directive_fence: Option<usize>,
+}
+
+impl DirectiveStreamFilter {
+    fn new() -> Self {
+        Self {
+            pending: String::new(),
+            at_line_start: true,
+            in_directive_fence: None,
+        }
+    }
+
+    fn push(&mut self, chunk: &str, out: &mut String) {
+        self.pending.push_str(chunk);
+        loop {
+            if let Some(nl) = self.pending.find('\n') {
+                let line: String = self.pending.drain(..=nl).collect();
+                let line_clean = line.trim_end_matches(['\r', '\n']).trim_end();
+                if let Some(fence_len) = self.in_directive_fence {
+                    let count = line_clean.bytes().take_while(|&b| b == b'`').count();
+                    if self.at_line_start
+                        && count >= fence_len
+                        && line_clean[count..].trim().is_empty()
+                    {
+                        self.in_directive_fence = None;
+                    }
+                } else if self.at_line_start && is_directive_fence_start(line_clean).is_some() {
+                    self.in_directive_fence = is_directive_fence_start(line_clean);
+                } else {
+                    out.push_str(&line);
+                }
+                self.at_line_start = true;
+            } else {
+                if self.in_directive_fence.is_some() {
+                    break;
+                }
+                if !self.at_line_start || !self.pending.starts_with('`') {
+                    if !self.pending.is_empty() {
+                        out.push_str(&self.pending);
+                        self.pending.clear();
+                        self.at_line_start = false;
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    fn finish(&mut self, out: &mut String) {
+        if self.in_directive_fence.is_none() && !self.pending.is_empty() {
+            let line_clean = self.pending.trim_end_matches(['\r', '\n']).trim_end();
+            if !(self.at_line_start && is_directive_fence_start(line_clean).is_some()) {
+                out.push_str(&self.pending);
+            }
+        }
+        self.pending.clear();
+    }
+}
+
+fn is_directive_fence_start(line: &str) -> Option<usize> {
+    if !line.starts_with("```") {
+        return None;
+    }
+    let fence_len = line.bytes().take_while(|&b| b == b'`').count();
+    let info = line[fence_len..].trim();
+    if matches!(info, "meridian-qm" | "meridian-skill") {
+        Some(fence_len)
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_bridge_tool_record(
+    data_tx: &mpsc::Sender<DataCommand>,
+    thread_id: ThreadId,
+    turn_id: TurnId,
+    server: &str,
+    tool: &str,
+    cap: CapabilityClass,
+    args_json: String,
+    succeeded: bool,
+    output_preview: Option<String>,
+    output_cas_hash: Option<CasHash>,
+    error: Option<String>,
+) -> bool {
+    let (tx, rx) = oneshot::channel();
+    if data_tx
+        .send(DataCommand::Step {
+            input: KernelInput::RecordBridgeToolCall {
+                thread_id,
+                turn_id,
+                server: server.to_string(),
+                tool: tool.to_string(),
+                cap,
+                args_json,
+                succeeded,
+                output_preview,
+                output_cas_hash,
+                error,
+            },
+            tool_error_kind: None,
+            reply: Some(tx),
+        })
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    matches!(rx.await, Ok(Ok(_)))
 }
 
 pub fn event_to_stream_frame(state: &KernelState, ev: &EventEnvelope) -> Option<StreamFrame> {
