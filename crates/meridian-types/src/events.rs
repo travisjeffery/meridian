@@ -295,6 +295,8 @@ pub enum EventPayload {
     SkillLoaded {
         turn_id: Option<TurnId>,
         skill_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     MemoryClaimRecorded {
         claim_id: ClaimId,

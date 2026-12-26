@@ -15,6 +15,14 @@ pub const TIER0_MAX_TOKENS: u64 = 2_500;
 pub const PRE_MOUNT_MAX_TOKENS: u32 = 3_000;
 /// Maximum tools auto-pre-mounted before Turn 1.
 pub const PRE_MOUNT_MAX_TOOLS: usize = 6;
+/// Maximum skills automatically loaded from user prompt keyword overlap before a chat turn.
+pub const AUTO_LOAD_MAX_SKILLS: usize = 3;
+/// Maximum description characters rendered per skill in the compact Tier-0 skill catalog.
+pub const TIER0_SKILL_CATALOG_MAX_DESC_CHARS: usize = 100;
+/// Defensive byte/char budget for the Tier-0 skill catalog so Tier-0 always stays < TIER0_MAX_TOKENS.
+const TIER0_SKILL_CATALOG_MAX_CHARS: usize = 4_800;
+/// Minimum deterministic relevance score required to auto-load a skill.
+const AUTO_LOAD_MIN_SCORE: u32 = 8;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ProgressiveLoadError {
@@ -833,6 +841,75 @@ impl SkillRegistry {
         parts.join("\n\n")
     }
 
+    /// Renders a compact, deterministic Tier-0 catalog of all available skills sorted by `skill_id`.
+    /// Contains no timestamps and no per-thread loaded state so KV-cache prefixes stay frozen.
+    pub fn render_tier0_catalog_block(&self) -> String {
+        let mut out = String::from(
+            "Available Skills Catalog (request any skill by id with ```meridian-skill {\"skill_id\":\"...\"}```):\n",
+        );
+        if self.skills.is_empty() {
+            out.push_str("- (none)\n");
+            return out;
+        }
+        for doc in self.skills.values() {
+            let desc = truncate_single_line(&doc.description, TIER0_SKILL_CATALOG_MAX_DESC_CHARS);
+            let tags_str = if doc.tags.is_empty() {
+                String::new()
+            } else {
+                let shown: Vec<&str> = doc.tags.iter().take(8).map(|s| s.as_str()).collect();
+                format!(" [tags: {}]", shown.join(", "))
+            };
+            let line = format!(
+                "- {} ({}){} — {}\n",
+                doc.skill_id, doc.title, tags_str, desc
+            );
+            if out.len() + line.len() > TIER0_SKILL_CATALOG_MAX_CHARS {
+                out.push_str("- (catalog truncated for Tier-0 budget)\n");
+                break;
+            }
+            out.push_str(&line);
+        }
+        out
+    }
+
+    /// Deterministically matches skills relevant to `prompt` via keyword overlap across
+    /// `skill_id`, `tags`, `title`, and `description` (case-insensitive, stop-word filtered,
+    /// with higher weight on `skill_id` and `tags`). Skips skills already in `already_loaded`
+    /// and returns at most `max_matches` skill IDs ordered by descending score, then `skill_id`.
+    pub fn match_skills_for_prompt(
+        &self,
+        prompt: &str,
+        already_loaded: &[String],
+        max_matches: usize,
+    ) -> Vec<String> {
+        if max_matches == 0 {
+            return Vec::new();
+        }
+        let query_tokens = extract_keywords(prompt);
+        if query_tokens.is_empty() {
+            return Vec::new();
+        }
+        let loaded_set: BTreeSet<&str> = already_loaded.iter().map(|s| s.as_str()).collect();
+
+        let mut scored: Vec<(u32, &str)> = Vec::new();
+        for doc in self.skills.values() {
+            if loaded_set.contains(doc.skill_id.as_str()) {
+                continue;
+            }
+            let score = score_skill_match(doc, &query_tokens);
+            if score >= AUTO_LOAD_MIN_SCORE {
+                scored.push((score, doc.skill_id.as_str()));
+            }
+        }
+
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        scored
+            .into_iter()
+            .take(max_matches)
+            .map(|(_, sid)| sid.to_string())
+            .collect()
+    }
+
     /// Returns a cloned registry with additional Markdown appended to `skill_id` in memory
     /// (used for sandboxed reflector evaluation without touching files on disk).
     pub fn with_appended_markdown(&self, skill_id: &str, added_markdown: &str) -> Self {
@@ -964,4 +1041,276 @@ pub fn default_allowed_server_set() -> BTreeSet<String> {
         .iter()
         .map(|s| (*s).to_string())
         .collect()
+}
+
+fn truncate_single_line(raw: &str, max_chars: usize) -> String {
+    let normalized: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = normalized.chars().count();
+    if count <= max_chars {
+        normalized
+    } else {
+        let mut out: String = normalized
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
+        out.push('…');
+        out
+    }
+}
+
+const STOP_WORDS: &[&str] = &[
+    "a", "about", "after", "all", "also", "an", "and", "any", "are", "as", "at", "be", "been",
+    "before", "being", "but", "by", "can", "check", "could", "did", "do", "does", "for", "from",
+    "get", "had", "has", "have", "help", "here", "how", "if", "in", "into", "is", "it", "its",
+    "just", "let", "make", "may", "me", "might", "more", "most", "my", "need", "no", "not", "now",
+    "of", "on", "or", "our", "out", "over", "please", "run", "should", "show", "so", "some",
+    "than", "that", "the", "their", "them", "then", "there", "these", "they", "this", "those",
+    "to", "too", "up", "us", "use", "very", "want", "was", "we", "were", "what", "when", "where",
+    "which", "who", "why", "will", "with", "would", "yes", "you", "your",
+];
+
+fn is_stop_word(tok: &str) -> bool {
+    STOP_WORDS.binary_search(&tok).is_ok()
+}
+
+fn singularize(tok: &str) -> Option<&str> {
+    if tok.len() >= 4 && tok.ends_with('s') && !tok.ends_with("ss") {
+        Some(&tok[..tok.len() - 1])
+    } else {
+        None
+    }
+}
+
+/// Extracts normalized lowercase keywords from text, keeping both compound tokens
+/// (`mcp-mux`, `travisjeffery.com`) and split segments (`mcp`, `mux`, `travisjeffery`),
+/// plus singularized forms, while filtering stop words.
+fn extract_keywords(text: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for raw_tok in
+        text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+    {
+        let cleaned = raw_tok
+            .trim_matches(|c: char| matches!(c, '-' | '_' | '.'))
+            .to_ascii_lowercase();
+        if cleaned.len() >= 2 && !is_stop_word(&cleaned) {
+            if let Some(s) = singularize(&cleaned) {
+                if !is_stop_word(s) {
+                    out.insert(s.to_string());
+                }
+            }
+            out.insert(cleaned.clone());
+        }
+        // Also split hyphen/underscore/dot-delimited parts
+        for part in cleaned.split(['-', '_', '.']) {
+            if part.len() >= 2 && !is_stop_word(part) {
+                out.insert(part.to_string());
+                if let Some(s) = singularize(part) {
+                    if !is_stop_word(s) {
+                        out.insert(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn score_skill_match(doc: &SkillDocument, query_tokens: &BTreeSet<String>) -> u32 {
+    let full_id = doc.skill_id.to_ascii_lowercase();
+    let id_parts = extract_keywords(&doc.skill_id);
+    let mut exact_tags = BTreeSet::new();
+    let mut tag_parts = BTreeSet::new();
+    for tag in &doc.tags {
+        let low = tag.trim().to_ascii_lowercase();
+        if low.len() >= 2 && !is_stop_word(&low) {
+            exact_tags.insert(low.clone());
+            if let Some(s) = singularize(&low) {
+                exact_tags.insert(s.to_string());
+            }
+        }
+        tag_parts.extend(extract_keywords(tag));
+    }
+    let title_tokens = extract_keywords(&doc.title);
+    let desc_tokens = extract_keywords(&doc.description);
+
+    let mut total: u32 = 0;
+    for q in query_tokens {
+        let mut tok_score: u32 = 0;
+        if q == &full_id {
+            tok_score = tok_score.max(16);
+        }
+        if exact_tags.contains(q) {
+            tok_score = tok_score.max(10);
+        }
+        if id_parts.contains(q) {
+            tok_score = tok_score.max(9);
+        }
+        if tag_parts.contains(q) {
+            tok_score = tok_score.max(7);
+        }
+        if title_tokens.contains(q) {
+            tok_score = tok_score.max(4);
+        }
+        if desc_tokens.contains(q) {
+            tok_score = tok_score.max(2);
+        }
+        total = total.saturating_add(tok_score);
+    }
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{ContextBudgetConfig, ContextBuildRequest, MerkleContextBuilder};
+    use tempfile::tempdir;
+
+    fn write_five_seeded_skills(dir: &Path) {
+        let fixtures = [
+            (
+                "quartermaster-workflow.md",
+                "---\nid: quartermaster-workflow\ntitle: Quartermaster & agy Workflow on desktop\ndescription: Check status, dispatch, and monitor Quartermaster and agy work on desktop; defer repo and long-running coding work to Quartermaster.\ntags: [quartermaster, agy, dispatch, tasks, catchup, herdr, neon, helium, desktop, defer]\n---\n# Quartermaster workflow\nAlways check catchup first.\n",
+            ),
+            (
+                "mcp-mux-and-approvals.md",
+                "---\nid: mcp-mux-and-approvals\ntitle: Direct mcp-mux Access & Draft-Before-Send Approvals\ndescription: Call shared desktop MCP servers directly over HTTP JSON-RPC via mcp-mux, keep admitter excluded, and stage external writes for approval.\ntags: [mcp, mcp-mux, slack, linear, grafana, kubernetes, notion, approvals, inbox, admitter, draft]\n---\n# Direct mcp-mux\nKeep admitter excluded.\n",
+            ),
+            (
+                "sprint-review-and-merge.md",
+                "---\nid: sprint-review-and-merge\ntitle: Independent Verification, Review & Merge Loop\ndescription: Verify sprint or PR work in a clean worktree with the full test stack, triage findings, send fixes back to Neon xhigh, and squash-merge only when clean.\ntags: [review, verify, merge, pr, sprint, worktree, tests, playwright, neon, ci]\n---\n# Sprint review\nTest in clean worktree.\n",
+            ),
+            (
+                "technical-writing-and-blog.md",
+                "---\nid: technical-writing-and-blog\ntitle: Blog Posts & Open-Source Technical Writing\ndescription: Draft blog posts for travisjeffery.com from broad source material in Travis's concrete, technical voice, and keep drafts unpublished for review.\ntags: [blog, writing, travisjeffery.com, hugo, draft, posts, neon, open-source]\n---\n# Technical writing\nWrite concretely.\n",
+            ),
+            (
+                "blood-and-nomak-dev.md",
+                "---\nid: blood-and-nomak-dev\ntitle: Blood Language, Nomak & blood-* Library Development\ndescription: Develop Blood code, the nomak Kafka-in-Blood project, and blood-* libraries using the Blood source as ground truth, clean worktrees, and Neon xhigh sprints.\ntags: [blood, nomak, kafka, blood-libraries, neon, compiler, jocko]\n---\n# Blood & nomak\nRun blood test.\n",
+            ),
+        ];
+        for (name, content) in fixtures {
+            std::fs::write(dir.join(name), content).unwrap();
+        }
+    }
+
+    #[test]
+    fn skill_catalog_is_deterministic_sorted_compact_and_discovers_five_seeded_skills() {
+        let dir = tempdir().unwrap();
+        write_five_seeded_skills(dir.path());
+        let reg = SkillRegistry::load(Some(dir.path()));
+
+        let block1 = reg.render_tier0_catalog_block();
+        let block2 = reg.render_tier0_catalog_block();
+        assert_eq!(
+            block1, block2,
+            "Tier-0 skill catalog must be byte-identical"
+        );
+        assert!(block1.contains("meridian-skill"));
+
+        for expected in [
+            "blood-and-nomak-dev",
+            "incident-triage",
+            "k8s-pod-debug",
+            "linear-status-sync",
+            "mcp-mux-and-approvals",
+            "memory-hygiene",
+            "quartermaster-workflow",
+            "sprint-review-and-merge",
+            "technical-writing-and-blog",
+        ] {
+            assert!(
+                block1.contains(expected),
+                "catalog missing expected skill '{expected}'"
+            );
+        }
+
+        // Verify deterministic alphabetical ordering by skill_id
+        let listed_ids: Vec<&str> = block1
+            .lines()
+            .filter_map(|line| line.strip_prefix("- "))
+            .filter_map(|rest| rest.split_whitespace().next())
+            .collect();
+        let mut sorted_ids = listed_ids.clone();
+        sorted_ids.sort();
+        assert_eq!(listed_ids, sorted_ids, "catalog must be sorted by skill_id");
+
+        // Verify compiled Tier-0 prompt stays strictly under TIER0_MAX_TOKENS even with all 9 skills
+        let allowed = default_allowed_server_set();
+        let compiled = MerkleContextBuilder::build_v3(
+            &ContextBuildRequest {
+                allowed_servers: &allowed,
+                skill_catalog_block: Some(&block1),
+                pinned_profile_claims: &[],
+                mounted_tools: &[],
+                mounted_tool_schemas: None,
+                loaded_skills: &[],
+                loaded_skill_docs: None,
+                latest_compaction: None,
+                history: &[],
+                retrieved_memory_snippets: &[],
+                active_work_summary: None,
+                steers: &[],
+                current_user_message: "status",
+                now_ms: 1_000,
+                budget: ContextBudgetConfig::default(),
+            },
+            None,
+        );
+        assert!(
+            compiled.telemetry.tier0_tokens < TIER0_MAX_TOKENS,
+            "Tier-0 tokens {} must stay < {TIER0_MAX_TOKENS}",
+            compiled.telemetry.tier0_tokens
+        );
+        assert!(compiled.tier0_system.contains("quartermaster-workflow"));
+        assert!(compiled.tier0_system.contains("blood-and-nomak-dev"));
+    }
+
+    #[test]
+    fn auto_match_skills_weights_tags_and_ids_respects_cap_and_skips_loaded() {
+        let dir = tempdir().unwrap();
+        write_five_seeded_skills(dir.path());
+        let reg = SkillRegistry::load(Some(dir.path()));
+
+        // Quartermaster prompt matches quartermaster-workflow first
+        let qm_hits = reg.match_skills_for_prompt("check quartermaster catchup", &[], 3);
+        assert_eq!(
+            qm_hits.first().map(String::as_str),
+            Some("quartermaster-workflow")
+        );
+
+        // Skipping already-loaded skills omits quartermaster-workflow
+        let qm_hits_loaded = reg.match_skills_for_prompt(
+            "check quartermaster catchup",
+            &["quartermaster-workflow".to_string()],
+            3,
+        );
+        assert!(!qm_hits_loaded.iter().any(|s| s == "quartermaster-workflow"));
+
+        // Blood/nomak prompt matches blood-and-nomak-dev
+        let blood_hits =
+            reg.match_skills_for_prompt("help me debug blood-flags and nomak kafka", &[], 3);
+        assert_eq!(
+            blood_hits.first().map(String::as_str),
+            Some("blood-and-nomak-dev")
+        );
+
+        // Cap strictly enforced even when many skills match
+        let broad_hits = reg.match_skills_for_prompt(
+            "quartermaster dispatch k8s pods linear slack blog hugo blood nomak review merge pr",
+            &[],
+            2,
+        );
+        assert_eq!(
+            broad_hits.len(),
+            2,
+            "must cap auto-loaded skills at max_matches"
+        );
+
+        // Generic conversational greeting matches nothing
+        let generic_hits = reg.match_skills_for_prompt("hello, how are you today?", &[], 3);
+        assert!(
+            generic_hits.is_empty(),
+            "generic prompt should not auto-load skills, got {generic_hits:?}"
+        );
+    }
 }

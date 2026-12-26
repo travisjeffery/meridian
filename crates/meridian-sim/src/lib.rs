@@ -3185,6 +3185,7 @@ fn run_sprint3_compaction_and_prefix_invariants(
             thread_id,
             turn_id: None,
             skill_id: "k8s-incident-triage".into(),
+            reason: Some("manual".into()),
         },
         clock.advance(5),
     )
@@ -3346,6 +3347,7 @@ fn run_sprint3_compaction_and_prefix_invariants(
     let c1 = MerkleContextBuilder::build_v3(
         &ContextBuildRequest {
             allowed_servers: allowed,
+            skill_catalog_block: None,
             pinned_profile_claims: &[],
             mounted_tools: &thread.mounted_tools,
             mounted_tool_schemas: Some(&schemas),
@@ -3373,6 +3375,7 @@ fn run_sprint3_compaction_and_prefix_invariants(
     let c2 = MerkleContextBuilder::build_v3(
         &ContextBuildRequest {
             allowed_servers: allowed,
+            skill_catalog_block: None,
             pinned_profile_claims: &[],
             mounted_tools: &thread.mounted_tools,
             mounted_tool_schemas: Some(&schemas),
