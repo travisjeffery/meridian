@@ -409,6 +409,7 @@ async function setupSprint4Mocks(page: Page): Promise<Sprint4MockState> {
         'X-Frame-Options': 'SAMEORIGIN',
         'X-Content-Type-Options': 'nosniff',
         'Referrer-Policy': 'no-referrer',
+        'Cache-Control': 'private, max-age=31536000, immutable',
       },
       body: `<!doctype html><html><head><meta charset="utf-8"></head><body>${ADVERSARIAL_SANDBOX_HTML}</body></html>`,
     });
@@ -866,6 +867,11 @@ test('Sprint 4 desktop split-pane (1440x900): 4 native cards, sandboxed Artifact
   const mockState = await setupSprint4Mocks(page);
   await page.goto('/');
 
+  // Desktop (>= 640px) keeps inline header actions visible and hides mobile overflow menu trigger
+  await expect(page.getByTestId('header-overflow-btn')).toBeHidden();
+  await expect(page.getByTestId('header-mcp-btn')).toBeVisible();
+  await expect(page.getByTestId('header-new-thread-btn')).toBeVisible();
+
   // 1. All 4 native structured cards render cleanly inline in Chat with zero overflow
   await expect(page.getByTestId('card-incident')).toBeVisible();
   await expect(page.getByTestId('incident-sparkline')).toBeVisible();
@@ -996,9 +1002,10 @@ test('Sprint 4 mobile (390x844): native cards, ArtifactFrame sandbox, mobile she
   await expect(page.getByTestId('artifact-sandbox-iframe').first()).toBeVisible();
   await assertZeroHorizontalOverflow(page);
 
-  // Verify Apple HIG >= 44x44 touch targets on FeedbackBar & Inspector button (MQA-10)
+  // Verify Apple HIG >= 44x44 touch targets on FeedbackBar, Inspector, and mobile overflow button (MQA-10)
   for (const tid of [
     'inspector-toggle-btn',
+    'header-overflow-btn',
     'feedback-thumbs-up',
     'feedback-thumbs-down',
     'message-provenance-btn',
@@ -1008,6 +1015,79 @@ test('Sprint 4 mobile (390x844): native cards, ArtifactFrame sandbox, mobile she
     expect(box!.width).toBeGreaterThanOrEqual(44);
     expect(box!.height).toBeGreaterThanOrEqual(44);
   }
+
+  // Secondary header actions collapse into overflow menu on narrow mobile (< 640px)
+  await expect(page.getByTestId('header-mcp-btn')).toBeHidden();
+  await expect(page.getByTestId('header-new-thread-btn')).toBeHidden();
+
+  // Verify .app-header title remains readable (>= 120px wide, primary prefix unclipped, zero overflow)
+  // across Chat, Inbox, Work, and Atlas at 390x844
+  for (const { tabId, expectedPrefix } of [
+    { tabId: 'tab-chat', expectedPrefix: 'Sprint 4' },
+    { tabId: 'tab-inbox', expectedPrefix: 'Inbox' },
+    { tabId: 'tab-work', expectedPrefix: 'Work' },
+    { tabId: 'tab-atlas', expectedPrefix: 'Atlas' },
+  ] as const) {
+    await page.getByTestId(tabId).click();
+    const titleEl = page.getByTestId('header-title');
+    await expect(titleEl).toBeVisible();
+    await expect(titleEl).toContainText(expectedPrefix);
+
+    const titleMetrics = await titleEl.evaluate((el, prefix) => {
+      const rect = el.getBoundingClientRect();
+      const style = getComputedStyle(el);
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext('2d');
+      let prefixWidth = 0;
+      if (ctx) {
+        ctx.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+        prefixWidth = ctx.measureText(prefix).width;
+      }
+      return {
+        width: rect.width,
+        clientWidth: el.clientWidth,
+        prefixWidth,
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+      };
+    }, expectedPrefix);
+
+    expect(
+      titleMetrics.width,
+      `${tabId} header title too narrow at 390px: ${titleMetrics.width}px`,
+    ).toBeGreaterThanOrEqual(120);
+    expect(titleMetrics.clientWidth).toBeGreaterThanOrEqual(120);
+    expect(
+      titleMetrics.clientWidth,
+      `${tabId} header title (${titleMetrics.clientWidth}px) clips prefix "${expectedPrefix}" (${titleMetrics.prefixWidth}px)`,
+    ).toBeGreaterThan(titleMetrics.prefixWidth + 16);
+    expect(titleMetrics.scrollWidth).toBe(titleMetrics.innerWidth);
+  }
+
+  // Verify mobile overflow menu exposes Refresh on non-Chat tabs and Harness/MCP/New thread on Chat with >=44px targets
+  await page.getByTestId('tab-inbox').click();
+  await page.getByTestId('header-overflow-btn').click();
+  await expect(page.getByTestId('header-overflow-menu')).toBeVisible();
+  await expect(page.getByTestId('mobile-header-refresh-btn')).toBeVisible();
+  await assertZeroHorizontalOverflow(page);
+  await page.getByTestId('header-overflow-backdrop').click();
+  await expect(page.getByTestId('header-overflow-menu')).toBeHidden();
+
+  await page.getByTestId('tab-chat').click();
+  await page.getByTestId('header-overflow-btn').click();
+  await expect(page.getByTestId('mobile-harness-select')).toBeVisible();
+  for (const tid of [
+    'mobile-harness-select',
+    'mobile-header-mcp-btn',
+    'mobile-header-new-thread-btn',
+  ] as const) {
+    const b = await page.getByTestId(tid).boundingBox();
+    expect(b).not.toBeNull();
+    expect(b!.height).toBeGreaterThanOrEqual(44);
+  }
+  await assertZeroHorizontalOverflow(page);
+  await page.getByTestId('header-overflow-backdrop').click();
+  await expect(page.getByTestId('header-overflow-menu')).toBeHidden();
 
   // Open mobile full-screen Inspector Drawer sheet and verify zero clipping/overflow
   await page.getByTestId('inspector-toggle-btn').click();

@@ -280,7 +280,7 @@ async fn get_artifact_content(State(state): State<AppState>, Path(id): Path<Stri
             );
             headers.insert(
                 header::CACHE_CONTROL,
-                HeaderValue::from_static("public, max-age=31536000, immutable"),
+                HeaderValue::from_static("private, max-age=31536000, immutable"),
             );
             (StatusCode::OK, headers, out_bytes).into_response()
         }
@@ -875,6 +875,13 @@ mod tests {
             .unwrap();
         assert!(csp.contains("sandbox allow-scripts"));
         assert!(!csp.contains("allow-same-origin"));
+        let cache_control = content_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_eq!(cache_control, "private, max-age=31536000, immutable");
 
         // 4. Causal provenance backward-slice for the published artifact
         let (st, prov_res) = json_resp(

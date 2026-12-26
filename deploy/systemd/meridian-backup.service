@@ -1,6 +1,7 @@
 # Meridian Daily Atomic Backup + Restore Verification Oneshot Service (Sprint 4)
 #
 # Manual Installation (user unit):
+#   mkdir -p ~/.local/share/meridian ~/.local/share/meridian-backups
 #   install -Dm644 deploy/systemd/meridian-backup.service ~/.config/systemd/user/meridian-backup.service
 #   install -Dm644 deploy/systemd/meridian-backup.timer ~/.config/systemd/user/meridian-backup.timer
 #   systemctl --user daemon-reload
@@ -38,8 +39,8 @@ LockPersonality=yes
 RestrictSUIDSGID=yes
 RestrictAddressFamilies=AF_UNIX
 UMask=0077
-ReadOnlyPaths=%h/.local/share/meridian
-ReadWritePaths=%h/.local/share/meridian-backups
+# SQLite WAL mode requires write access to -wal/-shm sidecar files during VACUUM INTO.
+ReadWritePaths=%h/.local/share/meridian %h/.local/share/meridian-backups
 Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=6

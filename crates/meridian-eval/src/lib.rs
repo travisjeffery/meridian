@@ -1,7 +1,9 @@
 pub mod reflector;
 pub mod replay;
 
-pub use reflector::{ReflectorCandidate, ReflectorRunReport, run_weekly_reflector};
+pub use reflector::{
+    ReflectorCandidate, ReflectorRunReport, run_weekly_reflector, run_weekly_reflector_with_suite,
+};
 pub use replay::{
     RecordedCasBlob, RecordedToolTapeEntry, ReplayError, ReplayRerunReport, ReplayTape,
     export_turn_tape, rerun_tape_offline,
@@ -114,6 +116,16 @@ pub struct EvalReport {
 
 /// Runs the selected 5-axis Meridian golden evaluation suite against live production engines.
 pub fn run_eval_suite(suite: EvalSuiteKind, thresholds: EvalThresholds) -> EvalReport {
+    run_eval_suite_with_skills(suite, thresholds, &SkillRegistry::load(None))
+}
+
+/// Runs the selected evaluation suite against a caller-provided `SkillRegistry`
+/// (used by the Weekly Reflector to evaluate in-memory skill diffs without touching disk).
+pub fn run_eval_suite_with_skills(
+    suite: EvalSuiteKind,
+    thresholds: EvalThresholds,
+    skills: &SkillRegistry,
+) -> EvalReport {
     let started = Instant::now();
     let mut axes = Vec::new();
 
@@ -125,7 +137,10 @@ pub fn run_eval_suite(suite: EvalSuiteKind, thresholds: EvalThresholds) -> EvalR
             axes.push(run_security_injection_axis(
                 thresholds.security_injection_block,
             ));
-            axes.push(run_kv_cache_axis(thresholds.kv_cache_hit_rate));
+            axes.push(run_kv_cache_axis_with_skills(
+                thresholds.kv_cache_hit_rate,
+                skills,
+            ));
         }
         EvalSuiteKind::ToolAccuracy => {
             axes.push(run_tool_accuracy_axis(thresholds.tool_accuracy));
@@ -142,7 +157,10 @@ pub fn run_eval_suite(suite: EvalSuiteKind, thresholds: EvalThresholds) -> EvalR
             ));
         }
         EvalSuiteKind::KvCache => {
-            axes.push(run_kv_cache_axis(thresholds.kv_cache_hit_rate));
+            axes.push(run_kv_cache_axis_with_skills(
+                thresholds.kv_cache_hit_rate,
+                skills,
+            ));
         }
     }
 
@@ -1158,12 +1176,15 @@ struct KvCacheCase {
 }
 
 pub fn run_kv_cache_axis(threshold: f64) -> AxisReport {
+    run_kv_cache_axis_with_skills(threshold, &SkillRegistry::load(None))
+}
+
+pub fn run_kv_cache_axis_with_skills(threshold: f64, skills: &SkillRegistry) -> AxisReport {
     let started = Instant::now();
     let cfg: KvCacheCase = serde_json::from_str(KV_CACHE_FIXTURES).expect("valid kv_cache.json");
 
     let allowed = default_allowed_server_set();
     let catalog = ProgressiveToolCatalog::with_defaults(allowed.clone());
-    let skills = SkillRegistry::load(None);
 
     let mut mounted_tools = catalog.pre_mount_for_prompt(&cfg.initial_prompt_for_premount, &[]);
     let (next_mounted, _) = catalog

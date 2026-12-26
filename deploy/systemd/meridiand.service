@@ -69,8 +69,8 @@ UMask=0077
 # Note: MemoryDenyWriteExecute=no is required when loading ONNX Runtime / Node-based CLI harnesses (agy/pi).
 MemoryDenyWriteExecute=no
 
-# Explicit writable directories only (meridian data/skills + agy/pi worker state)
-ReadWritePaths=%h/.local/share/meridian %h/.config/meridian/skills %h/.gemini %h/.pi %h/.cache
+# Explicit writable directories only (meridian data + optional skills & agy/pi worker state)
+ReadWritePaths=%h/.local/share/meridian -%h/.config/meridian/skills -%h/.gemini -%h/.pi -%h/.cache
 
 # Resource discipline (protects desktop responsiveness on 16C/32T + 61 GiB RAM)
 MemoryHigh=2G

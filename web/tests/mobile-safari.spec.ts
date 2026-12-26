@@ -1594,8 +1594,17 @@ for (const vp of [
     );
     await assertZeroHorizontalOverflow(page);
 
-    // Mobile MCP Mesh modal: verify Close button has comfortable right padding/margin inside modal panel
-    await page.getByRole('button', { name: 'MCP', exact: true }).click();
+    // Mobile MCP Mesh modal via mobile overflow menu: verify >=44x44 trigger, zero overflow, and Close button right padding
+    const overflowBtn = page.getByTestId('header-overflow-btn');
+    await expect(overflowBtn).toBeVisible();
+    const overflowBox = await overflowBtn.boundingBox();
+    expect(overflowBox).not.toBeNull();
+    expect(overflowBox!.width).toBeGreaterThanOrEqual(44);
+    expect(overflowBox!.height).toBeGreaterThanOrEqual(44);
+    await overflowBtn.click();
+    await expect(page.getByTestId('header-overflow-menu')).toBeVisible();
+    await assertZeroHorizontalOverflow(page);
+    await page.getByTestId('mobile-header-mcp-btn').click();
     const mcpPanel = page.getByTestId('mcp-drawer-panel');
     const mcpClose = page.getByTestId('mcp-drawer-close-btn');
     await expect(mcpPanel).toBeVisible();

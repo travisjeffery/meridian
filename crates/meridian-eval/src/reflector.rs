@@ -1,4 +1,4 @@
-use crate::{EvalSuiteKind, EvalThresholds, run_eval_suite};
+use crate::{EvalSuiteKind, EvalThresholds, run_eval_suite_with_skills};
 use meridian_kernel::SkillRegistry;
 use meridian_types::{
     CasHash, FeedbackRecord, ReflectorProposalKind, SecretScrubber, is_forbidden_server,
@@ -47,8 +47,23 @@ pub fn run_weekly_reflector(
     feedback: &[FeedbackRecord],
     skills: &SkillRegistry,
 ) -> ReflectorRunReport {
+    run_weekly_reflector_with_suite(
+        feedback,
+        skills,
+        EvalSuiteKind::All,
+        EvalThresholds::default(),
+    )
+}
+
+/// Runs the Weekly Reflector against an explicit eval suite and threshold profile.
+pub fn run_weekly_reflector_with_suite(
+    feedback: &[FeedbackRecord],
+    skills: &SkillRegistry,
+    suite: EvalSuiteKind,
+    thresholds: EvalThresholds,
+) -> ReflectorRunReport {
     let scrubber = SecretScrubber::new();
-    let baseline = run_eval_suite(EvalSuiteKind::All, EvalThresholds::default());
+    let baseline = run_eval_suite_with_skills(suite, thresholds, skills);
 
     let negative: Vec<&FeedbackRecord> =
         feedback.iter().filter(|f| f.signal.is_negative()).collect();
@@ -117,11 +132,13 @@ pub fn run_weekly_reflector(
         .unwrap_or_else(|_| "{}".to_string());
 
         // Automated sandbox verification:
-        // - Baseline 5-axis eval must pass completely
+        // - Baseline eval must pass completely
         // - Candidate diff & eval JSON must pass policy safety (no admitter, no unredacted secrets)
-        // - Candidate must stay compact (< 1,500 chars)
+        // - Candidate diff must stay compact (<= 2,048 bytes)
         let candidate_safe = !is_forbidden_server(&skill_diff)
             && !is_forbidden_server(&eval_case)
+            && scrubber.scrub(&skill_diff) == skill_diff
+            && scrubber.scrub(&eval_case) == eval_case
             && skill_diff.len() <= 2_048;
 
         if !candidate_safe {
@@ -129,12 +146,17 @@ pub fn run_weekly_reflector(
             continue;
         }
 
-        let sandbox_verified = baseline.all_passed && candidate_safe;
+        // Apply the candidate diff in memory only and run the actual eval suite against it.
+        let added_markdown = extract_added_diff_lines(&skill_diff);
+        let candidate_skills = skills.with_appended_markdown(&target_skill_id, &added_markdown);
+        let candidate_eval = run_eval_suite_with_skills(suite, thresholds, &candidate_skills);
+
+        let sandbox_verified = baseline.all_passed && candidate_eval.all_passed && candidate_safe;
         let diff_cas_hash = Some(CasHash::from_bytes(skill_diff.as_bytes()));
         let eval_case_cas_hash = Some(CasHash::from_bytes(eval_case.as_bytes()));
 
-        // Candidate maintains non-regression across all 5 axes + adds regression coverage
-        let candidate_pass_bps = baseline.aggregate_bps.max(9_500);
+        // Report the actual sandbox eval aggregate score with no artificial floor.
+        let candidate_pass_bps = candidate_eval.aggregate_bps;
 
         candidates_staged.push(ReflectorCandidate {
             kind: ReflectorProposalKind::Combined,
@@ -164,6 +186,15 @@ pub fn run_weekly_reflector(
         candidates_staged,
         rejected_unsafe_candidates: rejected_unsafe,
     }
+}
+
+fn extract_added_diff_lines(diff_text: &str) -> String {
+    diff_text
+        .lines()
+        .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
+        .map(|l| l.trim_start_matches('+'))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn classify_feedback_domain(rec: &FeedbackRecord) -> String {
@@ -265,5 +296,52 @@ mod tests {
         assert!(diff.contains("Filter by namespace=prod first"));
         assert!(!diff.contains("sk-ant-api03-"));
         assert!(diff.contains("[REDACTED:"));
+    }
+
+    #[test]
+    fn candidate_pass_bps_reports_actual_eval_score_without_artificial_floor() {
+        let skills = SkillRegistry::load(None);
+        let feedback = vec![FeedbackRecord {
+            feedback_id: FeedbackId::from_parts(3_000, 3),
+            event_id: EventId::from_parts(3_000, 3),
+            target_event_id: None,
+            target_id: "msg-3".into(),
+            thread_id: None,
+            turn_id: None,
+            signal: FeedbackSignalKind::ThumbsDown,
+            tag: Some("victorialogs".into()),
+            note: Some("Include pod label filters in VictoriaLogs queries".into()),
+            created_at_ms: 3_000,
+        }];
+
+        // KvCache golden axis scores ~92.85% (~9285 bps), below the old 9500 artificial floor.
+        let report = run_weekly_reflector_with_suite(
+            &feedback,
+            &skills,
+            EvalSuiteKind::KvCache,
+            EvalThresholds::default(),
+        );
+        assert!(report.baseline_eval_passed);
+        assert!(report.baseline_pass_bps < 9_500);
+        assert_eq!(report.candidates_staged.len(), 1);
+
+        let cand = &report.candidates_staged[0];
+        assert!(cand.sandbox_verified);
+        assert!(
+            cand.candidate_pass_bps < 9_500,
+            "expected honest score below 9500 bps without artificial floor, got {}",
+            cand.candidate_pass_bps
+        );
+
+        let expected_skills = skills.with_appended_markdown(
+            cand.target_skill_id.as_deref().unwrap(),
+            &extract_added_diff_lines(cand.skill_diff_text.as_deref().unwrap()),
+        );
+        let direct_eval = run_eval_suite_with_skills(
+            EvalSuiteKind::KvCache,
+            EvalThresholds::default(),
+            &expected_skills,
+        );
+        assert_eq!(cand.candidate_pass_bps, direct_eval.aggregate_bps);
     }
 }
