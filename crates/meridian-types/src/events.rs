@@ -2,8 +2,8 @@ use crate::budget::{BudgetEnvelope, BudgetUsage};
 use crate::dag::{CriticVerdict, EdgeCondition, ModelFamily, NodeKind};
 use crate::fsm::{ApprovalState, OutboxState, ToolState, TurnState, WorkerState};
 use crate::ids::{
-    CallId, CasHash, EventId, LeaseId, MessageId, NodeId, NotificationId, OutboxIntentId,
-    ThreadId, TimestampMs, TraceId, TurnId,
+    CallId, CasHash, EventId, LeaseId, MessageId, NodeId, NotificationId, OutboxIntentId, ThreadId,
+    TimestampMs, TraceId, TurnId,
 };
 use crate::notify::NotificationUrgency;
 use crate::{CapabilityClass, HarnessKind, ModelTier};
@@ -26,11 +26,22 @@ pub struct EventEnvelope {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventActor {
-    User { device_id: String },
-    Orchestrator { turn_id: TurnId },
-    Worker { node_id: NodeId, harness: HarnessKind },
-    Verifier { node_id: NodeId },
-    Proactive { source_id: String },
+    User {
+        device_id: String,
+    },
+    Orchestrator {
+        turn_id: TurnId,
+    },
+    Worker {
+        node_id: NodeId,
+        harness: HarnessKind,
+    },
+    Verifier {
+        node_id: NodeId,
+    },
+    Proactive {
+        source_id: String,
+    },
     System,
 }
 

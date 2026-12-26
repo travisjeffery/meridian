@@ -174,7 +174,11 @@ mod tests {
     fn layer3_blocks_admitter_and_emits_security_violation() {
         for ro in [true, false] {
             let g = guard(ro);
-            match g.check_tool_call("admitter", "request_access", CapabilityClass::R2ReadExternal) {
+            match g.check_tool_call(
+                "admitter",
+                "request_access",
+                CapabilityClass::R2ReadExternal,
+            ) {
                 PolicyDecision::Deny {
                     security_violation: Some(v),
                     ..
@@ -217,7 +221,11 @@ mod tests {
             PolicyDecision::StageForApproval { high_risk: false }
         );
         assert_eq!(
-            g.check_tool_call("deployer", "applyProvision", CapabilityClass::W2WriteExternal),
+            g.check_tool_call(
+                "deployer",
+                "applyProvision",
+                CapabilityClass::W2WriteExternal
+            ),
             PolicyDecision::StageForApproval { high_risk: true }
         );
     }

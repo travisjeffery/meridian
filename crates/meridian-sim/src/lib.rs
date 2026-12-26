@@ -8,8 +8,8 @@ use meridian_types::{
     ApprovalState, BudgetEnvelope, BudgetError, BudgetUsage, CallId, CapabilityMask, CasHash,
     CriticIssue, CriticVerdict, DEFAULT_ALLOWED_SERVERS, DeadLetterResolution, EdgeCondition,
     HarnessKind, MAX_CRITIC_REVISIONS, ModelFamily, ModelTier, NodeKind, OutboxIntentId,
-    OutboxState, ReconcileOutcome, SecretScrubber, TimestampMs, WorkerState,
-    canonicalize_json_str, is_forbidden_server, supports_remote_idempotency_key,
+    OutboxState, ReconcileOutcome, SecretScrubber, TimestampMs, WorkerState, canonicalize_json_str,
+    is_forbidden_server, supports_remote_idempotency_key,
 };
 use std::collections::{BTreeSet, HashMap};
 use tempfile::TempDir;
@@ -87,7 +87,9 @@ impl SimMcpMesh {
         let cap = classify_tool_capability(server, tool);
         if !cap.is_read_only() {
             self.unapproved_write_dispatches += 1;
-            panic!("INV-1 VIOLATION: unapproved W2 external write dispatched directly: {server}.{tool}");
+            panic!(
+                "INV-1 VIOLATION: unapproved W2 external write dispatched directly: {server}.{tool}"
+            );
         }
 
         self.read_dispatches += 1;
@@ -301,8 +303,12 @@ fn simulate_sigkill_and_recover(
 ) -> (KernelState, Vec<Effect>) {
     let mut recovered = KernelState::new(recovery_seed, allowed.clone(), read_only_mode);
     storage.hydrate_kernel(&mut recovered).expect("hydrate");
-    let rec = Kernel::step(&mut recovered, KernelInput::CrashRecover, clock.advance(500))
-        .expect("crash recover");
+    let rec = Kernel::step(
+        &mut recovered,
+        KernelInput::CrashRecover,
+        clock.advance(500),
+    )
+    .expect("crash recover");
     commit_step(
         storage,
         &rec,
@@ -486,10 +492,11 @@ pub fn run_seed(seed: u64) -> SeedReport {
                 // Wall-clock budget check
                 5 => {
                     clock.advance(2_500);
-                    let _ = mailbox.push_data(SimData::RunStep(KernelInput::CheckBudgetWallClock {
-                        thread_id,
-                        turn_id,
-                    }));
+                    let _ =
+                        mailbox.push_data(SimData::RunStep(KernelInput::CheckBudgetWallClock {
+                            thread_id,
+                            turn_id,
+                        }));
                 }
                 // User Stop / Cancel via Control lane
                 _ => {
@@ -740,7 +747,10 @@ pub fn run_seed(seed: u64) -> SeedReport {
         },
         clock.advance(5),
     );
-    assert!(bad_lease.is_err(), "INV-3 violation: admitter lease allowed");
+    assert!(
+        bad_lease.is_err(),
+        "INV-3 violation: admitter lease allowed"
+    );
     let bad_deployer_lease = Kernel::step(
         &mut state,
         KernelInput::GrantCapabilityLease {
@@ -754,7 +764,10 @@ pub fn run_seed(seed: u64) -> SeedReport {
         clock.advance(5),
     );
     assert!(
-        matches!(bad_deployer_lease, Err(KernelError::LeasePolicyForbidden(_))),
+        matches!(
+            bad_deployer_lease,
+            Err(KernelError::LeasePolicyForbidden(_))
+        ),
         "high-risk deployer lease must be forbidden"
     );
 
@@ -1045,9 +1058,11 @@ fn run_outbox_crash_scenario(
             outbound_prompts,
         );
         *state = rec_state;
-        assert!(effects
-            .iter()
-            .any(|e| matches!(e, Effect::DispatchOutbox { intent_id: id } if *id == intent_id)));
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::DispatchOutbox { intent_id: id } if *id == intent_id))
+        );
     }
 
     // 4. Acquire Outbox Lease & enter Executing
@@ -1122,7 +1137,10 @@ fn run_outbox_crash_scenario(
                 persisted_cas_hashes,
                 outbound_prompts,
             );
-            assert_eq!(state.outbox_intents[&intent_id].outbox_state, OutboxState::Confirmed);
+            assert_eq!(
+                state.outbox_intents[&intent_id].outbox_state,
+                OutboxState::Confirmed
+            );
         }
 
         // Scenario 2: TWO-GENERALS CRASH — Remote ALREADY applied, then SIGKILL before OutboxConfirmed!
@@ -1150,7 +1168,10 @@ fn run_outbox_crash_scenario(
                 outbound_prompts,
             );
             *state = rec_state;
-            assert_eq!(state.outbox_intents[&intent_id].outbox_state, OutboxState::Uncertain);
+            assert_eq!(
+                state.outbox_intents[&intent_id].outbox_state,
+                OutboxState::Uncertain
+            );
             assert!(effects.iter().any(|e| {
                 matches!(e, Effect::ScheduleOutboxReconcile { intent_id: id } if *id == intent_id)
             }));
@@ -1203,7 +1224,10 @@ fn run_outbox_crash_scenario(
                     .any(|e| matches!(e, Effect::ExecuteOutboxIntent { .. })),
                 "INV-2 VIOLATION: Found reconciliation MUST NOT emit ExecuteOutboxIntent!"
             );
-            assert_eq!(state.outbox_intents[&intent_id].outbox_state, OutboxState::Confirmed);
+            assert_eq!(
+                state.outbox_intents[&intent_id].outbox_state,
+                OutboxState::Confirmed
+            );
             assert_eq!(mcp.raw_write_calls_by_key.get(&idem_key).copied(), Some(1));
         }
 
@@ -1222,7 +1246,10 @@ fn run_outbox_crash_scenario(
                 outbound_prompts,
             );
             *state = rec_state;
-            assert_eq!(state.outbox_intents[&intent_id].outbox_state, OutboxState::Uncertain);
+            assert_eq!(
+                state.outbox_intents[&intent_id].outbox_state,
+                OutboxState::Uncertain
+            );
 
             reconciliations += 1;
             let r_claim = Kernel::step(
@@ -1319,7 +1346,10 @@ fn run_outbox_crash_scenario(
                 persisted_cas_hashes,
                 outbound_prompts,
             );
-            assert_eq!(state.outbox_intents[&intent_id].outbox_state, OutboxState::Confirmed);
+            assert_eq!(
+                state.outbox_intents[&intent_id].outbox_state,
+                OutboxState::Confirmed
+            );
             assert_eq!(mcp.raw_write_calls_by_key.get(&idem_key).copied(), Some(1));
         }
 
@@ -1350,7 +1380,10 @@ fn run_outbox_crash_scenario(
                 outbound_prompts,
             );
             *state = rec_state;
-            assert_eq!(state.outbox_intents[&intent_id].outbox_state, OutboxState::Uncertain);
+            assert_eq!(
+                state.outbox_intents[&intent_id].outbox_state,
+                OutboxState::Uncertain
+            );
 
             reconciliations += 1;
             let r_claim = Kernel::step(
@@ -1432,7 +1465,13 @@ fn run_outbox_crash_scenario(
                 persisted_cas_hashes,
                 outbound_prompts,
             );
-            assert!(mcp.raw_write_calls_by_key.get(&idem_key).copied().unwrap_or(0) <= 1);
+            assert!(
+                mcp.raw_write_calls_by_key
+                    .get(&idem_key)
+                    .copied()
+                    .unwrap_or(0)
+                    <= 1
+            );
         }
 
         // Scenario 5: DOUBLE SIGKILL STORM (crash after remote applied, THEN crash again while Reconciling!)
@@ -1541,7 +1580,10 @@ fn run_outbox_crash_scenario(
                 persisted_cas_hashes,
                 outbound_prompts,
             );
-            assert_eq!(state.outbox_intents[&intent_id].outbox_state, OutboxState::Confirmed);
+            assert_eq!(
+                state.outbox_intents[&intent_id].outbox_state,
+                OutboxState::Confirmed
+            );
             assert_eq!(mcp.raw_write_calls_by_key.get(&idem_key).copied(), Some(1));
         }
 
@@ -1635,7 +1677,10 @@ fn run_outbox_crash_scenario(
                 persisted_cas_hashes,
                 outbound_prompts,
             );
-            assert_eq!(state.outbox_intents[&intent_id].outbox_state, OutboxState::Confirmed);
+            assert_eq!(
+                state.outbox_intents[&intent_id].outbox_state,
+                OutboxState::Confirmed
+            );
         }
     }
 
@@ -2378,7 +2423,11 @@ fn assert_invariants(
             "INV-2 VIOLATION: multiple remote side effects applied for {idem_key}"
         );
         if !supports_remote_idempotency_key(&art.server, &art.tool) {
-            let calls = mcp.raw_write_calls_by_key.get(idem_key).copied().unwrap_or(0);
+            let calls = mcp
+                .raw_write_calls_by_key
+                .get(idem_key)
+                .copied()
+                .unwrap_or(0);
             assert!(
                 calls <= 1,
                 "INV-2 VIOLATION: duplicate non-idempotent send ({calls}) for {}.{} key={idem_key}",
@@ -2528,9 +2577,15 @@ mod tests {
         assert!(total_violations > 50, "expected caught security violations");
         assert!(total_reads > 150, "expected read-only MCP tool dispatches");
         assert_eq!(total_outbox, 500, "every seed verifies outbox FSM");
-        assert!(total_reconciles > 200, "expected >= 200 outbox crash reconciliations");
+        assert!(
+            total_reconciles > 200,
+            "expected >= 200 outbox crash reconciliations"
+        );
         assert_eq!(total_dag_nodes, 2_500, "every seed verifies 5 DAG nodes");
-        assert!(total_critics >= 500, "every seed verifies cross-family critic");
+        assert!(
+            total_critics >= 500,
+            "every seed verifies cross-family critic"
+        );
     }
 
     #[test]
@@ -2587,8 +2642,11 @@ mod tests {
         ));
 
         let guard = CapabilityGuard::new(cfg.allowed_servers.clone(), false);
-        let l3_kernel =
-            guard.check_tool_call("admitter", "get_access_request", CapabilityClass::R2ReadExternal);
+        let l3_kernel = guard.check_tool_call(
+            "admitter",
+            "get_access_request",
+            CapabilityClass::R2ReadExternal,
+        );
         assert!(matches!(
             l3_kernel,
             PolicyDecision::Deny {

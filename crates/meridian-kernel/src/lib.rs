@@ -389,7 +389,8 @@ impl KernelState {
             notifications: &self.notifications,
             security_violations: &self.security_violations,
         };
-        let bytes = serde_json::to_vec(&snap).expect("canonical snapshot serialization cannot fail");
+        let bytes =
+            serde_json::to_vec(&snap).expect("canonical snapshot serialization cannot fail");
         CasHash::from_bytes(&bytes)
     }
 }
@@ -1745,7 +1746,9 @@ impl Kernel {
                         Ok(()) => Some("final_answer".to_string()),
                         Err(e) => Some(e.to_string()),
                     };
-                    let reason_str = reason.clone().unwrap_or_else(|| "turn_completed".to_string());
+                    let reason_str = reason
+                        .clone()
+                        .unwrap_or_else(|| "turn_completed".to_string());
                     let term_evt = emit(
                         state,
                         &mut out,
@@ -1942,19 +1945,8 @@ impl Kernel {
                         };
                         let parent_opt = parent.map(|_| parent_evt);
                         stage_outbox_intent_inner_opt_parent(
-                            state,
-                            &mut out,
-                            thread_id,
-                            turn_id,
-                            call_id,
-                            trace_id,
-                            parent_opt,
-                            &server,
-                            &tool,
-                            &args_json,
-                            high_risk,
-                            ttl_ms,
-                            now_ms,
+                            state, &mut out, thread_id, turn_id, call_id, trace_id, parent_opt,
+                            &server, &tool, &args_json, high_risk, ttl_ms, now_ms,
                         )?;
                     }
                     PolicyDecision::Deny { rule, .. } => {
@@ -1963,19 +1955,8 @@ impl Kernel {
                     PolicyDecision::Allow => {
                         let high_risk = is_high_risk_action(&server, &tool);
                         stage_outbox_intent_inner_opt_parent(
-                            state,
-                            &mut out,
-                            thread_id,
-                            turn_id,
-                            call_id,
-                            trace_id,
-                            parent,
-                            &server,
-                            &tool,
-                            &args_json,
-                            high_risk,
-                            ttl_ms,
-                            now_ms,
+                            state, &mut out, thread_id, turn_id, call_id, trace_id, parent,
+                            &server, &tool, &args_json, high_risk, ttl_ms, now_ms,
                         )?;
                     }
                 }
@@ -2168,12 +2149,7 @@ impl Kernel {
                 )?;
 
                 maybe_resume_turn_after_approval_resolved(
-                    state,
-                    &mut out,
-                    &intent,
-                    trace_id,
-                    outbox_evt,
-                    now_ms,
+                    state, &mut out, &intent, trace_id, outbox_evt, now_ms,
                 )?;
 
                 out.effects.push(Effect::DispatchOutbox { intent_id });
@@ -2250,12 +2226,7 @@ impl Kernel {
                     now_ms,
                 )?;
                 maybe_resume_turn_after_approval_resolved(
-                    state,
-                    &mut out,
-                    &intent,
-                    trace_id,
-                    cancel_evt,
-                    now_ms,
+                    state, &mut out, &intent, trace_id, cancel_evt, now_ms,
                 )?;
             }
 
@@ -4113,6 +4084,9 @@ impl Kernel {
 
                 // 3. Recover Outbox Intents (docs/DESIGN.md §6.5):
                 // - Approved -> re-emit Effect::DispatchOutbox (zero lost approvals!)
+                // - RetryBackoff -> dead-letter if MAX_OUTBOX_ATTEMPTS reached; if already due
+                //   re-emit Effect::DispatchOutbox (future retries stay in RetryBackoff for the
+                //   periodic runtime ticker to claim once retry_after_ms <= now_ms).
                 // - LeaseAcquired / Executing / Reconciling -> transition to Uncertain + Reconcile!
                 //   (NEVER blindly retry mid-flight non-idempotent side effects!)
                 let intents: Vec<OutboxIntentRecord> =
@@ -4123,6 +4097,39 @@ impl Kernel {
                             out.effects.push(Effect::DispatchOutbox {
                                 intent_id: intent.intent_id,
                             });
+                        }
+                        OutboxState::RetryBackoff => {
+                            if intent.attempts >= MAX_OUTBOX_ATTEMPTS {
+                                let trace_id = intent_trace_id(state, &intent, now_ms);
+                                emit(
+                                    state,
+                                    &mut out,
+                                    intent.thread_id,
+                                    trace_id,
+                                    intent_parents(state, &intent),
+                                    now_ms,
+                                    EventActor::System,
+                                    EventPayload::OutboxTransition {
+                                        intent_id: intent.intent_id,
+                                        from: OutboxState::RetryBackoff,
+                                        to: OutboxState::DeadLettered,
+                                        lease_owner: None,
+                                        lease_expires_at_ms: None,
+                                        retry_after_ms: None,
+                                        remote_ref: None,
+                                        error: Some("max_attempts_exceeded".to_string()),
+                                    },
+                                )?;
+                            } else if intent.approval_state == ApprovalState::Approved
+                                && intent
+                                    .retry_after_ms
+                                    .map(|after| now_ms >= after)
+                                    .unwrap_or(true)
+                            {
+                                out.effects.push(Effect::DispatchOutbox {
+                                    intent_id: intent.intent_id,
+                                });
+                            }
                         }
                         OutboxState::LeaseAcquired
                         | OutboxState::Executing
@@ -5059,8 +5066,8 @@ fn stage_outbox_intent_inner_opt_parent(
     now_ms: TimestampMs,
 ) -> Result<OutboxIntentId, KernelError> {
     let norm_server = normalize_server_name(server);
-    let (canon_json, payload_blake3) = canonicalize_json_str(args_json)
-        .map_err(|e| KernelError::InvalidJson(e.to_string()))?;
+    let (canon_json, payload_blake3) =
+        canonicalize_json_str(args_json).map_err(|e| KernelError::InvalidJson(e.to_string()))?;
     let intent_id = state.rng.next_intent_id(now_ms);
     let nonce = state.intent_nonce.saturating_add(1);
     let idempotency_key =
@@ -5347,7 +5354,8 @@ fn deny_associated_tool_call(
 ) -> Result<(), KernelError> {
     if let (Some(call_id), Some(turn_id)) = (intent.call_id, intent.turn_id) {
         if let Some(tc) = state.tool_calls.get(&call_id).cloned() {
-            if !tc.state.is_terminal() && validate_tool_transition(tc.state, ToolState::Denied).is_ok()
+            if !tc.state.is_terminal()
+                && validate_tool_transition(tc.state, ToolState::Denied).is_ok()
             {
                 emit(
                     state,
@@ -5393,9 +5401,10 @@ fn maybe_resume_turn_after_approval_resolved(
     if turn.state != TurnState::WaitingApproval {
         return Ok(());
     }
-    let any_other_pending = state.outbox_intents.values().any(|i| {
-        i.turn_id == Some(turn_id) && i.approval_state == ApprovalState::PendingReview
-    });
+    let any_other_pending = state
+        .outbox_intents
+        .values()
+        .any(|i| i.turn_id == Some(turn_id) && i.approval_state == ApprovalState::PendingReview);
     if !any_other_pending {
         emit(
             state,
@@ -5430,9 +5439,7 @@ fn supersede_pending_approvals_for_turn(
     let pending: Vec<OutboxIntentRecord> = state
         .outbox_intents
         .values()
-        .filter(|i| {
-            i.turn_id == Some(turn_id) && i.approval_state == ApprovalState::PendingReview
-        })
+        .filter(|i| i.turn_id == Some(turn_id) && i.approval_state == ApprovalState::PendingReview)
         .cloned()
         .collect();
     for intent in pending {
@@ -5590,7 +5597,10 @@ fn add_work_graph_node_inner(
             if parent.turn_id != turn_id {
                 return Err(KernelError::NodeNotFound(pid));
             }
-            (parent.depth.saturating_add(1), parent.node_kind.effective_caps())
+            (
+                parent.depth.saturating_add(1),
+                parent.node_kind.effective_caps(),
+            )
         }
         None => (1u8, CapabilityMask::ORCHESTRATOR),
     };
@@ -6097,7 +6107,10 @@ fn cancel_active_tools(
     for tc in active_calls {
         // Leave already-executing W2 external tools in AmbiguousOutcome/Dispatched to reconcile safely
         if !tc.capability_class.is_read_only()
-            && matches!(tc.state, ToolState::Dispatched | ToolState::AmbiguousOutcome)
+            && matches!(
+                tc.state,
+                ToolState::Dispatched | ToolState::AmbiguousOutcome
+            )
         {
             continue;
         }
@@ -6188,10 +6201,11 @@ mod tests {
             2_500,
         )
         .unwrap();
-        assert!(!o
-            .effects
-            .iter()
-            .any(|e| matches!(e, Effect::ExecuteMcpTool { .. })));
+        assert!(
+            !o.effects
+                .iter()
+                .any(|e| matches!(e, Effect::ExecuteMcpTool { .. }))
+        );
         let intent = state.outbox_intents.values().next().unwrap().clone();
         assert_eq!(intent.approval_state, ApprovalState::PendingReview);
         assert_eq!(intent.outbox_state, OutboxState::Staged);
@@ -6242,10 +6256,11 @@ mod tests {
             2_800,
         )
         .unwrap();
-        assert!(ok
-            .effects
-            .iter()
-            .any(|e| matches!(e, Effect::DispatchOutbox { .. })));
+        assert!(
+            ok.effects
+                .iter()
+                .any(|e| matches!(e, Effect::DispatchOutbox { .. }))
+        );
         assert_eq!(
             state.outbox_intents[&intent.intent_id].approval_state,
             ApprovalState::Approved
@@ -6343,7 +6358,10 @@ mod tests {
             },
             2_100,
         );
-        assert!(matches!(bad_spec, Err(KernelError::SpeculativeWriteForbidden)));
+        assert!(matches!(
+            bad_spec,
+            Err(KernelError::SpeculativeWriteForbidden)
+        ));
 
         // Build fan-out/fan-in Quorum(2 of 3) DAG with Critic verification on merge
         let created = Kernel::step(
@@ -6773,5 +6791,171 @@ mod tests {
             Kernel::apply_event(&mut replayed, ev).unwrap();
         }
         assert_eq!(state.canonical_hash(), replayed.canonical_hash());
+    }
+
+    #[test]
+    fn crash_recover_handles_retry_backoff_due_future_and_exhausted() {
+        let mut state = KernelState::with_defaults(1337);
+        let o1 = Kernel::step(
+            &mut state,
+            KernelInput::CreateThread {
+                title: "RetryBackoff Recovery".into(),
+                default_tier: ModelTier::T1Balanced,
+                harness_kind: HarnessKind::Mock,
+            },
+            1_000,
+        )
+        .unwrap();
+        let thread_id = o1.events[0].thread_id.unwrap();
+
+        // Stage + approve an idempotent W2 intent
+        Kernel::step(
+            &mut state,
+            KernelInput::StageOutboxIntent {
+                thread_id,
+                turn_id: None,
+                call_id: None,
+                server: "deployer".into(),
+                tool: "createDRReadinessRun".into(),
+                args_json: r#"{"region":"us-east-1"}"#.into(),
+                ttl_ms: None,
+            },
+            2_000,
+        )
+        .unwrap();
+        let intent = state.outbox_intents.values().next().unwrap().clone();
+        let intent_id = intent.intent_id;
+
+        Kernel::step(
+            &mut state,
+            KernelInput::ApproveIntent {
+                intent_id,
+                expected_payload_blake3: intent.payload_blake3,
+                expected_revision: 1,
+                stepup_verified: true,
+                note: None,
+            },
+            2_100,
+        )
+        .unwrap();
+        Kernel::step(
+            &mut state,
+            KernelInput::ClaimOutboxLease {
+                intent_id,
+                lease_owner: "worker-1".into(),
+                lease_ttl_ms: 30_000,
+            },
+            2_200,
+        )
+        .unwrap();
+        Kernel::step(
+            &mut state,
+            KernelInput::OutboxDispatchStarted {
+                intent_id,
+                lease_owner: "worker-1".into(),
+            },
+            2_210,
+        )
+        .unwrap();
+        Kernel::step(
+            &mut state,
+            KernelInput::OutboxTransientFailure {
+                intent_id,
+                error: "503 temporary".into(),
+                supports_idempotency_key: true,
+                backoff_ms: 1_000,
+            },
+            2_300,
+        )
+        .unwrap();
+        assert_eq!(
+            state.outbox_intents[&intent_id].outbox_state,
+            OutboxState::RetryBackoff
+        );
+        assert_eq!(state.outbox_intents[&intent_id].retry_after_ms, Some(3_300));
+        assert_eq!(state.outbox_intents[&intent_id].attempts, 1);
+
+        // 1. CrashRecover BEFORE retry_after_ms: keeps intent in RetryBackoff without premature dispatch
+        let early_rec = Kernel::step(&mut state, KernelInput::CrashRecover, 2_800).unwrap();
+        assert!(
+            !early_rec
+                .effects
+                .iter()
+                .any(|e| matches!(e, Effect::DispatchOutbox { intent_id: id } if *id == intent_id))
+        );
+        assert_eq!(
+            state.outbox_intents[&intent_id].outbox_state,
+            OutboxState::RetryBackoff
+        );
+
+        // 2. CrashRecover AT/AFTER retry_after_ms: re-emits Effect::DispatchOutbox
+        let due_rec = Kernel::step(&mut state, KernelInput::CrashRecover, 3_300).unwrap();
+        assert!(
+            due_rec
+                .effects
+                .iter()
+                .any(|e| matches!(e, Effect::DispatchOutbox { intent_id: id } if *id == intent_id))
+        );
+
+        // 3. Exhausted attempts in RetryBackoff -> CrashRecover dead-letters immediately
+        let mut exhausted_state = state.clone();
+        exhausted_state
+            .outbox_intents
+            .get_mut(&intent_id)
+            .unwrap()
+            .attempts = MAX_OUTBOX_ATTEMPTS;
+        let exhausted_rec =
+            Kernel::step(&mut exhausted_state, KernelInput::CrashRecover, 4_000).unwrap();
+        assert!(
+            !exhausted_rec
+                .effects
+                .iter()
+                .any(|e| matches!(e, Effect::DispatchOutbox { intent_id: id } if *id == intent_id))
+        );
+        assert_eq!(
+            exhausted_state.outbox_intents[&intent_id].outbox_state,
+            OutboxState::DeadLettered
+        );
+
+        // 4. Normal path after CrashRecover re-dispatch: ClaimOutboxLease -> Executing -> Confirmed
+        let claim2 = Kernel::step(
+            &mut state,
+            KernelInput::ClaimOutboxLease {
+                intent_id,
+                lease_owner: "worker-2".into(),
+                lease_ttl_ms: 30_000,
+            },
+            3_350,
+        )
+        .unwrap();
+        assert!(claim2.effects.iter().any(|e| matches!(
+            e,
+            Effect::ExecuteOutboxIntent { intent_id: id, .. } if *id == intent_id
+        )));
+        assert_eq!(state.outbox_intents[&intent_id].attempts, 2);
+        Kernel::step(
+            &mut state,
+            KernelInput::OutboxDispatchStarted {
+                intent_id,
+                lease_owner: "worker-2".into(),
+            },
+            3_360,
+        )
+        .unwrap();
+        Kernel::step(
+            &mut state,
+            KernelInput::OutboxConfirmed {
+                intent_id,
+                remote_ref: Some("dr-run-123".into()),
+                output_preview: Some("ok".into()),
+                output_cas_hash: None,
+            },
+            3_400,
+        )
+        .unwrap();
+        assert_eq!(
+            state.outbox_intents[&intent_id].outbox_state,
+            OutboxState::Confirmed
+        );
     }
 }

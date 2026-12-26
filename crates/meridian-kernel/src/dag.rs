@@ -185,10 +185,8 @@ pub fn evaluate_node_readiness(
     nodes: &BTreeMap<NodeId, TaskNodeRecord>,
     edges: &BTreeMap<(NodeId, NodeId), TaskEdgeRecord>,
 ) -> ReadinessStatus {
-    let incoming: Vec<&TaskEdgeRecord> = edges
-        .values()
-        .filter(|e| e.to_node_id == node_id)
-        .collect();
+    let incoming: Vec<&TaskEdgeRecord> =
+        edges.values().filter(|e| e.to_node_id == node_id).collect();
 
     if incoming.is_empty() {
         return ReadinessStatus::Ready;
@@ -209,9 +207,10 @@ pub fn evaluate_node_readiness(
                 group_id,
                 min_succeeded,
             } => {
-                let entry = quorum_groups
-                    .entry(group_id.as_str())
-                    .or_insert((*min_succeeded, 0, 0));
+                let entry =
+                    quorum_groups
+                        .entry(group_id.as_str())
+                        .or_insert((*min_succeeded, 0, 0));
                 entry.0 = entry.0.max(*min_succeeded);
                 if outcome == WorkerState::Succeeded {
                     entry.1 += 1;

@@ -1,5 +1,7 @@
 use crate::process::{apply_isolated_env, kill_process_group_and_reap};
-use crate::{AgentHarness, HarnessCapabilities, HarnessError, HarnessEvent, StepRequest, StepUsage};
+use crate::{
+    AgentHarness, HarnessCapabilities, HarnessError, HarnessEvent, StepRequest, StepUsage,
+};
 use async_trait::async_trait;
 use meridian_types::{HarnessKind, SecretScrubber};
 use serde_json::{Value, json};
@@ -68,7 +70,11 @@ impl AgyStreamJsonHarness {
             args.push("--model".to_string());
             args.push(m.clone());
         }
-        if let Some(e) = self.default_effort.as_ref().filter(|s| !s.trim().is_empty()) {
+        if let Some(e) = self
+            .default_effort
+            .as_ref()
+            .filter(|s| !s.trim().is_empty())
+        {
             args.push("--effort".to_string());
             args.push(e.clone());
         }
@@ -91,7 +97,9 @@ impl AgyStreamJsonHarness {
         args.push(prompt);
 
         debug_assert!(
-            !args.iter().any(|a| a.contains("dangerously-skip-permissions")),
+            !args
+                .iter()
+                .any(|a| a.contains("dangerously-skip-permissions")),
             "SECURITY INVARIANT: --dangerously-skip-permissions is forbidden"
         );
         args
@@ -120,7 +128,10 @@ impl AgentHarness for AgyStreamJsonHarness {
         cancel: CancellationToken,
     ) -> Result<StepUsage, HarnessError> {
         let args = self.build_args(&req);
-        if args.iter().any(|a| a.contains("dangerously-skip-permissions")) {
+        if args
+            .iter()
+            .any(|a| a.contains("dangerously-skip-permissions"))
+        {
             return Err(HarnessError::Protocol(
                 "forbidden flag --dangerously-skip-permissions blocked".to_string(),
             ));
@@ -331,7 +342,9 @@ impl AgyAcpHarness {
             "--disable-telemetry".to_string(),
         ];
         debug_assert!(
-            !args.iter().any(|a| a.contains("dangerously-skip-permissions")),
+            !args
+                .iter()
+                .any(|a| a.contains("dangerously-skip-permissions")),
             "SECURITY INVARIANT: --dangerously-skip-permissions is forbidden"
         );
         args
@@ -409,9 +422,7 @@ impl AgentHarness for AgyAcpHarness {
                 "clientInfo": { "name": "meridian", "version": env!("CARGO_PKG_VERSION") }
             }
         });
-        stdin
-            .write_all(format!("{init_msg}\n").as_bytes())
-            .await?;
+        stdin.write_all(format!("{init_msg}\n").as_bytes()).await?;
         stdin.flush().await?;
 
         let mut session_id: Option<String> = None;
@@ -549,7 +560,11 @@ mod tests {
             capability_mask: meridian_types::CapabilityMask::READ_ONLY,
         };
         let args = h.build_args(&req);
-        assert!(!args.iter().any(|a| a.contains("dangerously-skip-permissions")));
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.contains("dangerously-skip-permissions"))
+        );
         assert!(args.contains(&"--sandbox".to_string()));
         assert!(args.contains(&"--output-format".to_string()));
         assert!(args.contains(&"stream-json".to_string()));
@@ -558,7 +573,11 @@ mod tests {
 
         let acp = AgyAcpHarness::new("agy".into(), scrubber);
         let acp_args = acp.build_args();
-        assert!(!acp_args.iter().any(|a| a.contains("dangerously-skip-permissions")));
+        assert!(
+            !acp_args
+                .iter()
+                .any(|a| a.contains("dangerously-skip-permissions"))
+        );
         assert!(acp_args.contains(&"--sandbox".to_string()));
     }
 

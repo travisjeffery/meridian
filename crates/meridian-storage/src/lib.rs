@@ -823,8 +823,7 @@ impl Storage {
                 stmt.query_map(params![tid.to_string()], map_fn)?
                     .collect::<Result<Vec<_>, _>>()?
             } else {
-                stmt.query_map([], map_fn)?
-                    .collect::<Result<Vec<_>, _>>()?
+                stmt.query_map([], map_fn)?.collect::<Result<Vec<_>, _>>()?
             };
             let mut out = Vec::with_capacity(rows.len());
             for (
@@ -861,13 +860,13 @@ impl Storage {
                 };
                 let steering_directives: Vec<String> =
                     serde_json::from_str(&steer_json).unwrap_or_default();
-                let parent_node_id = match pid_s {
-                    Some(s) => Some(
-                        NodeId::from_str(&s)
-                            .map_err(|e| StorageError::CorruptRow(format!("parent_node_id: {e}")))?,
-                    ),
-                    None => None,
-                };
+                let parent_node_id =
+                    match pid_s {
+                        Some(s) => Some(NodeId::from_str(&s).map_err(|e| {
+                            StorageError::CorruptRow(format!("parent_node_id: {e}"))
+                        })?),
+                        None => None,
+                    };
                 out.push(TaskNodeRecord {
                     node_id: NodeId::from_str(&nid_s)
                         .map_err(|e| StorageError::CorruptRow(format!("node_id: {e}")))?,
@@ -931,8 +930,7 @@ impl Storage {
                 stmt.query_map(params![tid.to_string()], map_fn)?
                     .collect::<Result<Vec<_>, _>>()?
             } else {
-                stmt.query_map([], map_fn)?
-                    .collect::<Result<Vec<_>, _>>()?
+                stmt.query_map([], map_fn)?.collect::<Result<Vec<_>, _>>()?
             };
             let mut out = Vec::with_capacity(rows.len());
             for (from_s, to_s, cond_json, sat, tid_s) in rows {
@@ -952,7 +950,10 @@ impl Storage {
         })
     }
 
-    pub fn list_notifications(&self, limit: usize) -> Result<Vec<NotificationRecord>, StorageError> {
+    pub fn list_notifications(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<NotificationRecord>, StorageError> {
         self.with_reader(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT notification_id, urgency, channel, title, body, route, dedup_key, status, created_at_ms
@@ -1209,8 +1210,7 @@ impl Storage {
 
     pub fn verify_integrity(&self) -> Result<String, StorageError> {
         self.with_reader(|conn| {
-            let status: String =
-                conn.query_row("PRAGMA integrity_check;", [], |row| row.get(0))?;
+            let status: String = conn.query_row("PRAGMA integrity_check;", [], |row| row.get(0))?;
             Ok(status)
         })
     }
@@ -1433,10 +1433,9 @@ fn configure_reader_connection(conn: &Connection) -> Result<(), StorageError> {
 
 fn parse_opt_hash(s: Option<String>) -> Result<Option<CasHash>, StorageError> {
     match s {
-        Some(hex_str) => Ok(Some(
-            CasHash::from_hex(&hex_str)
-                .map_err(|e| StorageError::CorruptRow(format!("cas hash '{hex_str}': {e}")))?,
-        )),
+        Some(hex_str) => Ok(Some(CasHash::from_hex(&hex_str).map_err(|e| {
+            StorageError::CorruptRow(format!("cas hash '{hex_str}': {e}"))
+        })?)),
         None => Ok(None),
     }
 }
@@ -2570,9 +2569,6 @@ mod tests {
         let rec = Kernel::step(&mut recovered_state, KernelInput::CrashRecover, 5_000).unwrap();
         recovered_storage.commit_events(&rec.events).unwrap();
         assert!(recovered_state.threads[&thread_id].active_turn_id.is_none());
-        assert_eq!(
-            recovered_storage.list_messages(thread_id).unwrap().len(),
-            1
-        );
+        assert_eq!(recovered_storage.list_messages(thread_id).unwrap().len(), 1);
     }
 }

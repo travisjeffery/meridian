@@ -13,8 +13,7 @@ impl CapabilityMask {
     pub const W1_WRITE_LOCAL: u8 = 1 << 3;
     pub const W2_PROPOSE_DRAFT: u8 = 1 << 4;
 
-    pub const READ_ONLY: Self =
-        Self(Self::R0_PURE | Self::R1_READ_LOCAL | Self::R2_READ_EXTERNAL);
+    pub const READ_ONLY: Self = Self(Self::R0_PURE | Self::R1_READ_LOCAL | Self::R2_READ_EXTERNAL);
     pub const WORKER_DEFAULT: Self =
         Self(Self::R0_PURE | Self::R1_READ_LOCAL | Self::R2_READ_EXTERNAL | Self::W1_WRITE_LOCAL);
     pub const ORCHESTRATOR: Self = Self(
@@ -81,13 +80,21 @@ impl ModelFamily {
     pub fn infer_from_model_and_harness(model: Option<&str>, harness: HarnessKind) -> Self {
         if let Some(m) = model {
             let lower = m.to_ascii_lowercase();
-            if lower.contains("claude") || lower.contains("sonnet") || lower.contains("opus") || lower.contains("haiku") {
+            if lower.contains("claude")
+                || lower.contains("sonnet")
+                || lower.contains("opus")
+                || lower.contains("haiku")
+            {
                 return Self::Claude;
             }
             if lower.contains("gemini") || lower.contains("neon") || lower.contains("carbon") {
                 return Self::Gemini;
             }
-            if lower.contains("gpt") || lower.contains("o3") || lower.contains("o4") || lower.contains("codex") {
+            if lower.contains("gpt")
+                || lower.contains("o3")
+                || lower.contains("o4")
+                || lower.contains("codex")
+            {
                 return Self::OpenAi;
             }
             if lower.contains("muse") || lower.contains("llama") || lower.contains("meta") {
@@ -161,7 +168,10 @@ pub enum EdgeCondition {
     OnSuccess,
     OnFailure,
     OnAny,
-    Quorum { group_id: String, min_succeeded: u16 },
+    Quorum {
+        group_id: String,
+        min_succeeded: u16,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

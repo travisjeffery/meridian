@@ -3,7 +3,10 @@ use meridian_sim::{SeedReport, run_seed};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Parser)]
-#[command(name = "meridian-sim", about = "Meridian Deterministic Simulation Testing runner")]
+#[command(
+    name = "meridian-sim",
+    about = "Meridian Deterministic Simulation Testing runner"
+)]
 struct Cli {
     /// Number of sequential seeds to simulate
     #[arg(long, default_value_t = 5000)]
@@ -52,7 +55,10 @@ fn main() {
             .collect();
         handles
             .into_iter()
-            .map(|h| h.join().expect("simulation worker panicked on invariant violation"))
+            .map(|h| {
+                h.join()
+                    .expect("simulation worker panicked on invariant violation")
+            })
             .collect()
     });
 

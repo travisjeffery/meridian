@@ -1,8 +1,8 @@
 use meridian_harness::{HarnessEvent, HarnessRouter, LlmPriority, StepRequest};
 use meridian_kernel::{
     CriticVerdictRecord, DEFAULT_OUTBOX_LEASE_TTL_MS, Effect, Kernel, KernelError, KernelInput,
-    KernelState, OutboxIntentRecord, StepOutcome, TaskEdgeRecord, TaskNodeRecord,
-    WorkGraphEdgeSpec, WorkGraphNodeSpec,
+    KernelState, MAX_OUTBOX_ATTEMPTS, OutboxIntentRecord, StepOutcome, TaskEdgeRecord,
+    TaskNodeRecord, WorkGraphEdgeSpec, WorkGraphNodeSpec,
 };
 use meridian_mcp::{
     ApprovedOutboxDispatch, McpMuxClient, McpPolicyError, ReconcileProbeRequest,
@@ -11,10 +11,11 @@ use meridian_mcp::{
 use meridian_notify::{NotificationRequest, NotificationRouter, PushSubscriptionTarget};
 use meridian_storage::Storage;
 use meridian_types::{
-    BudgetEnvelope, BudgetUsage, CallId, CapabilityMask, CasHash, CriticVerdict,
+    ApprovalState, BudgetEnvelope, BudgetUsage, CallId, CapabilityMask, CasHash, CriticVerdict,
     DeadLetterResolution, EventEnvelope, EventPayload, HarnessKind, LeaseId, MeridianConfig,
-    ModelFamily, ModelTier, NodeId, NodeKind, OutboxIntentId, ReconcileOutcome, SecretScrubber,
-    SecurityLayer, ThreadId, TimestampMs, TurnId, TurnState, supports_remote_idempotency_key,
+    ModelFamily, ModelTier, NodeId, NodeKind, OutboxIntentId, OutboxState, ReconcileOutcome,
+    SecretScrubber, SecurityLayer, ThreadId, TimestampMs, TurnId, TurnState,
+    supports_remote_idempotency_key,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -154,9 +155,7 @@ enum DataCommand {
         reply: oneshot::Sender<WorkSnapshot>,
     },
     #[cfg(test)]
-    SnapshotKernelState {
-        reply: oneshot::Sender<KernelState>,
-    },
+    SnapshotKernelState { reply: oneshot::Sender<KernelState> },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -779,19 +778,36 @@ struct RuntimeActor {
     boot_effects: Vec<Effect>,
 }
 
+const MAINTENANCE_TICK_INTERVAL: Duration = Duration::from_secs(1);
+
 impl RuntimeActor {
     async fn run(mut self) {
-        // Dispatch any CrashRecover effects (e.g. pending Approved / Uncertain outbox intents)
+        // Dispatch any CrashRecover effects (e.g. pending Approved / due RetryBackoff / Uncertain outbox intents)
         let initial_effects = std::mem::take(&mut self.boot_effects);
         for eff in initial_effects {
             self.dispatch_effect(eff, false).await;
         }
 
+        let mut maintenance_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + MAINTENANCE_TICK_INTERVAL,
+            MAINTENANCE_TICK_INTERVAL,
+        );
+        maintenance_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
         loop {
-            // Dual-Lane Mailbox: `biased;` guarantees control signals ALWAYS preempt data streams.
+            // Dual-Lane Mailbox: `biased;` guarantees control signals ALWAYS preempt periodic
+            // maintenance ticks and data streams.
             tokio::select! {
                 biased;
-                Some(ctrl) = self.control_rx.recv() => {
+                ctrl = self.control_rx.recv() => {
+                    let Some(ctrl) = ctrl else {
+                        self.root_cancel.cancel();
+                        let scopes: Vec<_> = self.scopes.drain().collect();
+                        for (_, scope) in scopes {
+                            scope.cancel_and_reap().await;
+                        }
+                        break;
+                    };
                     match ctrl {
                         ControlCommand::CancelTurn { thread_id, reason, reply } => {
                             let res = self.handle_cancel(thread_id, reason).await;
@@ -831,6 +847,9 @@ impl RuntimeActor {
                         }
                     }
                 }
+                _ = maintenance_tick.tick() => {
+                    self.handle_periodic_tick().await;
+                }
                 Some(data) = self.data_rx.recv() => {
                     match data {
                         DataCommand::Step { input, tool_error_kind, reply } => {
@@ -858,7 +877,52 @@ impl RuntimeActor {
                         }
                     }
                 }
-                else => break,
+            }
+        }
+    }
+
+    async fn handle_periodic_tick(&mut self) {
+        let now = now_ms();
+
+        let has_expired_approvals =
+            self.kernel_state.outbox_intents.values().any(|i| {
+                i.approval_state == ApprovalState::PendingReview && now >= i.expires_at_ms
+            });
+        if has_expired_approvals {
+            if let Err(err) = self.apply_step(KernelInput::ExpireApprovals, None).await {
+                warn!(%err, "periodic ExpireApprovals step failed");
+            }
+        }
+
+        let due_retries: Vec<OutboxIntentId> = self
+            .kernel_state
+            .outbox_intents
+            .values()
+            .filter(|i| {
+                i.outbox_state == OutboxState::RetryBackoff
+                    && i.approval_state == ApprovalState::Approved
+                    && (i.attempts >= MAX_OUTBOX_ATTEMPTS
+                        || i.retry_after_ms.map(|after| now >= after).unwrap_or(true))
+            })
+            .map(|i| i.intent_id)
+            .collect();
+
+        if !due_retries.is_empty() {
+            let lease_owner = format!("meridiand-{}", self.boot_epoch);
+            for intent_id in due_retries {
+                if let Err(err) = self
+                    .apply_step(
+                        KernelInput::ClaimOutboxLease {
+                            intent_id,
+                            lease_owner: lease_owner.clone(),
+                            lease_ttl_ms: DEFAULT_OUTBOX_LEASE_TTL_MS,
+                        },
+                        None,
+                    )
+                    .await
+                {
+                    warn!(%err, %intent_id, "periodic RetryBackoff lease claim failed");
+                }
             }
         }
     }
@@ -1030,7 +1094,11 @@ impl RuntimeActor {
             }
             let intent = self.kernel_state.outbox_intents.get(&intent_id).cloned();
             let (hash_hex, rev, high_risk) = match intent {
-                Some(ref i) => (Some(i.payload_blake3.to_hex()), Some(i.revision), Some(i.high_risk)),
+                Some(ref i) => (
+                    Some(i.payload_blake3.to_hex()),
+                    Some(i.revision),
+                    Some(i.high_risk),
+                ),
                 None => (None, None, None),
             };
             let summary = format!(
@@ -1799,9 +1867,7 @@ impl RuntimeActor {
                         return;
                     };
                     let preferred = critic_family.preferred_critic_harness();
-                    let backend = router
-                        .get(preferred)
-                        .or_else(|| router.resolve(None).ok());
+                    let backend = router.get(preferred).or_else(|| router.resolve(None).ok());
                     let verdict = if let Some(b) = backend {
                         if b.kind() == HarnessKind::Mock {
                             CriticVerdict::Pass {
@@ -1817,7 +1883,8 @@ impl RuntimeActor {
                                  Original objective:\n{}\n\n\
                                  Proposed output:\n{}\n\n\
                                  Return JSON matching {{\"verdict\":\"pass\",\"confidence_bps\":9000,\"notes\":\"...\"}} \
-                                 or {{\"verdict\":\"revise\",\"issues\":[...],\"retry_budget_ok\":true}}.",
+                                 or {{\"verdict\":\"revise\",\"issues\":[...],\"retry_budget_ok\":true}} \
+                                 or {{\"verdict\":\"escalate_to_user\",\"reason\":\"...\",\"risk_summary\":\"...\"}}.",
                                 critic_family, generator_family, objective, output_preview
                             );
                             let (ev_tx, _ev_rx) = mpsc::channel(16);
@@ -1835,22 +1902,13 @@ impl RuntimeActor {
                                 capability_mask: CapabilityMask::READ_ONLY,
                             };
                             match b.execute_step(req, ev_tx, cancel.clone()).await {
-                                Ok(usage) => serde_json::from_str::<CriticVerdict>(&usage.full_text)
-                                    .unwrap_or(CriticVerdict::Pass {
-                                        confidence_bps: 8500,
-                                        notes: usage.full_text.chars().take(300).collect(),
-                                    }),
-                                Err(_) => CriticVerdict::Pass {
-                                    confidence_bps: 8000,
-                                    notes: "critic backend unavailable; fallback pass".to_string(),
-                                },
+                                Ok(usage) => resolve_critic_verdict(Ok(&usage.full_text)),
+                                Err(meridian_harness::HarnessError::Cancelled) => return,
+                                Err(err) => resolve_critic_verdict(Err(&err.to_string())),
                             }
                         }
                     } else {
-                        CriticVerdict::Pass {
-                            confidence_bps: 8500,
-                            notes: "verified".to_string(),
-                        }
+                        resolve_critic_verdict(Err("no critic harness backend available"))
                     };
 
                     let _ = data_tx
@@ -2466,10 +2524,16 @@ pub fn event_to_stream_frame(state: &KernelState, ev: &EventEnvelope) -> Option<
                 .and_then(|rec| serde_json::to_value(rec).ok());
             Some(f)
         }
-        EventPayload::WorkGraphNodeAdded { turn_id, node_id, .. }
-        | EventPayload::WorkGraphNodeTransition { turn_id, node_id, .. }
+        EventPayload::WorkGraphNodeAdded {
+            turn_id, node_id, ..
+        }
+        | EventPayload::WorkGraphNodeTransition {
+            turn_id, node_id, ..
+        }
         | EventPayload::WorkGraphNodePromoted { turn_id, node_id }
-        | EventPayload::WorkGraphNodeSteered { turn_id, node_id, .. } => {
+        | EventPayload::WorkGraphNodeSteered {
+            turn_id, node_id, ..
+        } => {
             let mut f = StreamFrame::empty("work_node_updated");
             f.global_seq = Some(ev.global_seq);
             f.thread_id = ev.thread_id;
@@ -2591,8 +2655,12 @@ pub fn event_to_replay_frame(ev: &EventEnvelope) -> Option<StreamFrame> {
             f.approval = Some(serde_json::json!({ "intent_id": intent_id }));
             Some(f)
         }
-        EventPayload::WorkGraphNodeAdded { turn_id, node_id, .. }
-        | EventPayload::WorkGraphNodeTransition { turn_id, node_id, .. } => {
+        EventPayload::WorkGraphNodeAdded {
+            turn_id, node_id, ..
+        }
+        | EventPayload::WorkGraphNodeTransition {
+            turn_id, node_id, ..
+        } => {
             let mut f = StreamFrame::empty("work_node_updated");
             f.global_seq = Some(ev.global_seq);
             f.thread_id = ev.thread_id;
@@ -2618,6 +2686,74 @@ pub fn event_to_replay_frame(ev: &EventEnvelope) -> Option<StreamFrame> {
     }
 }
 
+/// Extracts and parses a `CriticVerdict` JSON object from raw critic model output,
+/// supporting plain JSON, markdown code fences (e.g. ```json ... ```), and prose-wrapped JSON.
+pub(crate) fn extract_critic_verdict(raw: &str) -> Result<CriticVerdict, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("critic returned empty output".to_string());
+    }
+    if let Ok(verdict) = serde_json::from_str::<CriticVerdict>(trimmed) {
+        return Ok(verdict);
+    }
+
+    // 1. Inspect markdown fenced code blocks first (```json ... ``` or ``` ... ```)
+    let mut rest = trimmed;
+    while let Some(start) = rest.find("```") {
+        let after_ticks = &rest[start + 3..];
+        let Some(newline_pos) = after_ticks.find('\n') else {
+            break;
+        };
+        let body_start = &after_ticks[newline_pos + 1..];
+        let Some(end) = body_start.find("```") else {
+            break;
+        };
+        let block = body_start[..end].trim();
+        if let Ok(verdict) = serde_json::from_str::<CriticVerdict>(block) {
+            return Ok(verdict);
+        }
+        rest = &body_start[end + 3..];
+    }
+
+    // 2. Scan for a JSON object embedded in surrounding prose
+    for (idx, _) in trimmed.match_indices('{') {
+        let mut stream =
+            serde_json::Deserializer::from_str(&trimmed[idx..]).into_iter::<CriticVerdict>();
+        if let Some(Ok(verdict)) = stream.next() {
+            return Ok(verdict);
+        }
+    }
+
+    Err(format!(
+        "failed to parse CriticVerdict JSON from output: {}",
+        trimmed.chars().take(240).collect::<String>()
+    ))
+}
+
+/// Resolves the final `CriticVerdict` from a cross-family critic execution result.
+/// Always fails closed (`CriticVerdict::EscalateToUser`) on parse failure or backend error
+/// instead of stamping `Pass`.
+pub(crate) fn resolve_critic_verdict(result: Result<&str, &str>) -> CriticVerdict {
+    match result {
+        Ok(raw) => match extract_critic_verdict(raw) {
+            Ok(verdict) => verdict,
+            Err(parse_err) => CriticVerdict::EscalateToUser {
+                reason: "critic_output_unparseable".to_string(),
+                risk_summary: format!(
+                    "Cross-family critic returned non-JSON or malformed output; failing closed for user review ({parse_err})"
+                ),
+            },
+        },
+        Err(backend_err) => CriticVerdict::EscalateToUser {
+            reason: "critic_backend_error".to_string(),
+            risk_summary: format!(
+                "Cross-family critic backend failed; failing closed for user review ({})",
+                backend_err.chars().take(240).collect::<String>()
+            ),
+        },
+    }
+}
+
 pub fn now_ms() -> TimestampMs {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2632,11 +2768,8 @@ mod tests {
     use tempfile::tempdir;
 
     fn rehydrate_from_storage(storage: &Storage, cfg: &MeridianConfig) -> KernelState {
-        let mut state = KernelState::new(
-            0,
-            cfg.mcp.allowed_servers.clone(),
-            cfg.mcp.read_only_mode,
-        );
+        let mut state =
+            KernelState::new(0, cfg.mcp.allowed_servers.clone(), cfg.mcp.read_only_mode);
         storage.hydrate_kernel(&mut state).unwrap();
         state
     }
@@ -2759,5 +2892,422 @@ mod tests {
         assert_eq!(final_live.canonical_hash(), final_hydrated.canonical_hash());
 
         runtime.shutdown().await;
+    }
+
+    #[test]
+    fn critic_verdict_parses_plain_fenced_and_prose_wrapped_json() {
+        let plain = r#"{"verdict":"pass","confidence_bps":9300,"notes":"verified cleanly"}"#;
+        assert_eq!(
+            resolve_critic_verdict(Ok(plain)),
+            CriticVerdict::Pass {
+                confidence_bps: 9300,
+                notes: "verified cleanly".to_string(),
+            }
+        );
+
+        let fenced = concat!(
+            "Here is my independent review:\n\n",
+            "```json\n",
+            "{\n",
+            "  \"verdict\": \"revise\",\n",
+            "  \"issues\": [{\"severity\": \"high\", \"summary\": \"Missing rollback check\"}],\n",
+            "  \"retry_budget_ok\": true\n",
+            "}\n",
+            "```\n\n",
+            "Please fix before shipping."
+        );
+        match resolve_critic_verdict(Ok(fenced)) {
+            CriticVerdict::Revise {
+                issues,
+                retry_budget_ok,
+            } => {
+                assert!(retry_budget_ok);
+                assert_eq!(issues.len(), 1);
+                assert_eq!(issues[0].severity, "high");
+                assert_eq!(issues[0].summary, "Missing rollback check");
+            }
+            other => panic!("expected Revise verdict from fenced JSON, got {other:?}"),
+        }
+
+        let prose_wrapped = "Note {context}: after auditing I conclude {\"verdict\":\"pass\",\"confidence_bps\":8900,\"notes\":\"handles {braces} safely\"} — end of review.";
+        assert_eq!(
+            resolve_critic_verdict(Ok(prose_wrapped)),
+            CriticVerdict::Pass {
+                confidence_bps: 8900,
+                notes: "handles {braces} safely".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn critic_verdict_fails_closed_on_malformed_output_and_backend_error() {
+        for bad in [
+            "",
+            "Looks great to me, ship it!",
+            "```json\n{\"verdict\":\"pass\",\"confidence_bps\":\"bad-type\"}\n```",
+            "{\"verdict\":\"unknown_variant\"}",
+        ] {
+            match resolve_critic_verdict(Ok(bad)) {
+                CriticVerdict::EscalateToUser {
+                    reason,
+                    risk_summary,
+                } => {
+                    assert_eq!(reason, "critic_output_unparseable");
+                    assert!(
+                        risk_summary.contains("failing closed"),
+                        "missing fail-closed note: {risk_summary}"
+                    );
+                }
+                other => panic!("malformed output {bad:?} must fail closed, got {other:?}"),
+            }
+        }
+
+        match resolve_critic_verdict(Err("upstream 503 service unavailable")) {
+            CriticVerdict::EscalateToUser {
+                reason,
+                risk_summary,
+            } => {
+                assert_eq!(reason, "critic_backend_error");
+                assert!(risk_summary.contains("failing closed"));
+                assert!(risk_summary.contains("503"));
+            }
+            other => panic!("backend error must fail closed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn periodic_ticker_expires_pending_approval_without_manual_input() {
+        let dir = tempdir().unwrap();
+        let mut cfg = MeridianConfig::default();
+        cfg.data_dir = dir.path().to_path_buf();
+        cfg.harness.primary = HarnessKind::Mock;
+        cfg.mcp.token_path = dir.path().join("no-token");
+        cfg.mcp.read_only_mode = false;
+
+        let storage = Storage::open(&cfg.data_dir).unwrap();
+        let mcp = McpMuxClient::from_config(&cfg.mcp).unwrap();
+        let runtime =
+            RuntimeHandle::spawn(cfg, storage.clone(), mcp, Arc::new(SecretScrubber::new()))
+                .unwrap();
+
+        let thread_id = runtime
+            .create_thread(
+                "Expiry Ticker".into(),
+                ModelTier::T1Balanced,
+                HarnessKind::Mock,
+            )
+            .await
+            .unwrap();
+        let staged = runtime
+            .stage_outbox_intent(
+                thread_id,
+                None,
+                "slack".into(),
+                "conversations_add_message".into(),
+                r##"{"channel":"#ops","text":"auto-expire test"}"##.into(),
+                Some(1_000),
+            )
+            .await
+            .unwrap();
+        assert_eq!(staged.approval_state, ApprovalState::PendingReview);
+        assert_eq!(staged.outbox_state, OutboxState::Staged);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let expired = loop {
+            let cur = storage
+                .get_outbox_intent(staged.intent_id)
+                .unwrap()
+                .unwrap();
+            if cur.approval_state == ApprovalState::Expired {
+                break cur;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for periodic ExpireApprovals; state={:?}/{:?}",
+                cur.approval_state,
+                cur.outbox_state
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert_eq!(expired.approval_state, ApprovalState::Expired);
+        assert_eq!(expired.outbox_state, OutboxState::Cancelled);
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn periodic_ticker_reclaims_retry_backoff_and_recovers_across_restart() {
+        use axum::{Router, routing::post};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dr_calls = Arc::new(AtomicUsize::new(0));
+        let slack_calls = Arc::new(AtomicUsize::new(0));
+        let dr_calls_srv = dr_calls.clone();
+        let slack_calls_srv = slack_calls.clone();
+
+        let mux = Router::new().route(
+            "/{server}/mcp",
+            post(move |axum::Json(req): axum::Json<Value>| {
+                let dr_calls = dr_calls_srv.clone();
+                let slack_calls = slack_calls_srv.clone();
+                async move {
+                    if req["method"] == "initialize" {
+                        return axum::Json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": { "protocolVersion": "2025-03-26" }
+                        }));
+                    }
+                    let tool_name = req["params"]["name"].as_str().unwrap_or("");
+                    if tool_name == "createDRReadinessRun" {
+                        // Fail attempt 1 & attempt 3 (first attempt of each intent) with isError,
+                        // succeed on attempts 2 & 4 (the retries)!
+                        let n = dr_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        if n % 2 == 1 {
+                            return axum::Json(serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "result": {
+                                    "isError": true,
+                                    "content": [{ "type": "text", "text": "503 temporary backend error" }]
+                                }
+                            }));
+                        }
+                        return axum::Json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": {
+                                "isError": false,
+                                "content": [{ "type": "text", "text": format!("dr-run-confirmed-{n}") }]
+                            }
+                        }));
+                    }
+                    if tool_name == "conversations_add_message" {
+                        slack_calls.fetch_add(1, Ordering::SeqCst);
+                        return axum::Json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": {
+                                "isError": true,
+                                "content": [{ "type": "text", "text": "500 non-idempotent error" }]
+                            }
+                        }));
+                    }
+                    axum::Json(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": { "isError": true, "content": [{ "type": "text", "text": "unknown tool" }] }
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mux_addr = listener.local_addr().unwrap();
+        let mux_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, mux).await;
+        });
+
+        let dir = tempdir().unwrap();
+        let mut cfg = MeridianConfig::default();
+        cfg.data_dir = dir.path().to_path_buf();
+        cfg.harness.primary = HarnessKind::Mock;
+        cfg.mcp.token_path = dir.path().join("no-token");
+        cfg.mcp.base_url = format!("http://{mux_addr}");
+        cfg.mcp.read_only_mode = false;
+
+        let storage = Storage::open(&cfg.data_dir).unwrap();
+        let mcp = McpMuxClient::from_config(&cfg.mcp).unwrap();
+        let runtime = RuntimeHandle::spawn(
+            cfg.clone(),
+            storage.clone(),
+            mcp.clone(),
+            Arc::new(SecretScrubber::new()),
+        )
+        .unwrap();
+
+        let thread_id = runtime
+            .create_thread(
+                "RetryBackoff Runtime".into(),
+                ModelTier::T1Balanced,
+                HarnessKind::Mock,
+            )
+            .await
+            .unwrap();
+
+        // 1. In-process periodic ticker sweeps due RetryBackoff intent and confirms on attempt 2
+        let intent1 = runtime
+            .stage_outbox_intent(
+                thread_id,
+                None,
+                "deployer".into(),
+                "createDRReadinessRun".into(),
+                r#"{"env":"staging","run":1}"#.into(),
+                None,
+            )
+            .await
+            .unwrap();
+        runtime
+            .approve_intent(
+                intent1.intent_id,
+                intent1.payload_blake3,
+                intent1.revision,
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Wait for attempt 1 to fail into RetryBackoff
+        let deadline_backoff = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let cur = storage
+                .get_outbox_intent(intent1.intent_id)
+                .unwrap()
+                .unwrap();
+            if cur.outbox_state == OutboxState::RetryBackoff {
+                assert_eq!(cur.attempts, 1);
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline_backoff,
+                "expected RetryBackoff after first transient failure; got {:?}",
+                cur.outbox_state
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // Wait for periodic ticker to re-claim after 2s backoff and confirm on attempt 2
+        let deadline_confirm = tokio::time::Instant::now() + Duration::from_secs(6);
+        let final1 = loop {
+            let cur = storage
+                .get_outbox_intent(intent1.intent_id)
+                .unwrap()
+                .unwrap();
+            if cur.outbox_state == OutboxState::Confirmed {
+                break cur;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline_confirm,
+                "timed out waiting for ticker to retry RetryBackoff intent; got {:?}",
+                cur.outbox_state
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert_eq!(final1.attempts, 2);
+
+        // 2. Non-idempotent tool (`slack.conversations_add_message`) must NEVER be blind-retried
+        let non_idem = runtime
+            .stage_outbox_intent(
+                thread_id,
+                None,
+                "slack".into(),
+                "conversations_add_message".into(),
+                r##"{"channel":"#ops","text":"no blind retry"}"##.into(),
+                None,
+            )
+            .await
+            .unwrap();
+        runtime
+            .approve_intent(
+                non_idem.intent_id,
+                non_idem.payload_blake3,
+                non_idem.revision,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        let deadline_non_idem = tokio::time::Instant::now() + Duration::from_secs(3);
+        let final_non_idem = loop {
+            let cur = storage
+                .get_outbox_intent(non_idem.intent_id)
+                .unwrap()
+                .unwrap();
+            if cur.outbox_state == OutboxState::DeadLettered {
+                break cur;
+            }
+            assert_ne!(cur.outbox_state, OutboxState::RetryBackoff);
+            assert!(
+                tokio::time::Instant::now() < deadline_non_idem,
+                "expected non-idempotent failure to reconcile -> DeadLettered; got {:?}",
+                cur.outbox_state
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(final_non_idem.attempts, 1);
+        assert_eq!(slack_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Simulated daemon restart while intent2 is in RetryBackoff -> CrashRecover + ticker confirm it!
+        let intent2 = runtime
+            .stage_outbox_intent(
+                thread_id,
+                None,
+                "deployer".into(),
+                "createDRReadinessRun".into(),
+                r#"{"env":"staging","run":2}"#.into(),
+                None,
+            )
+            .await
+            .unwrap();
+        runtime
+            .approve_intent(
+                intent2.intent_id,
+                intent2.payload_blake3,
+                intent2.revision,
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let deadline_backoff2 = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let cur = storage
+                .get_outbox_intent(intent2.intent_id)
+                .unwrap()
+                .unwrap();
+            if cur.outbox_state == OutboxState::RetryBackoff {
+                assert_eq!(cur.attempts, 1);
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline_backoff2,
+                "expected intent2 RetryBackoff before restart; got {:?}",
+                cur.outbox_state
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // Simulate daemon restart while intent2 sits in RetryBackoff
+        runtime.shutdown().await;
+        let storage2 = Storage::open(&cfg.data_dir).unwrap();
+        let runtime2 = RuntimeHandle::spawn(
+            cfg.clone(),
+            storage2.clone(),
+            mcp,
+            Arc::new(SecretScrubber::new()),
+        )
+        .unwrap();
+
+        let deadline_confirm2 = tokio::time::Instant::now() + Duration::from_secs(6);
+        let final2 = loop {
+            let cur = storage2
+                .get_outbox_intent(intent2.intent_id)
+                .unwrap()
+                .unwrap();
+            if cur.outbox_state == OutboxState::Confirmed {
+                break cur;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline_confirm2,
+                "timed out waiting for restarted runtime to recover & confirm RetryBackoff intent; got {:?}",
+                cur.outbox_state
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert_eq!(final2.attempts, 2);
+
+        runtime2.shutdown().await;
+        mux_task.abort();
     }
 }

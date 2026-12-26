@@ -258,7 +258,10 @@ pub fn validate_turn_transition(from: TurnState, to: TurnState) -> Result<(), Fs
                     | BudgetExhausted
                     | Failed
             )
-            | (Steering, Running | WaitingWorkers | Interrupted | BudgetExhausted | Failed)
+            | (
+                Steering,
+                Running | WaitingWorkers | Interrupted | BudgetExhausted | Failed
+            )
             | (
                 WaitingWorkers,
                 Running | Steering | WaitingApproval | Interrupted | BudgetExhausted | Failed
@@ -553,12 +556,18 @@ impl ApprovalFsm<approval_states::Edited> {
 }
 
 /// Runtime algebraic transition guard mirroring docs/DESIGN.md §6.4.
-pub fn validate_approval_transition(from: ApprovalState, to: ApprovalState) -> Result<(), FsmError> {
+pub fn validate_approval_transition(
+    from: ApprovalState,
+    to: ApprovalState,
+) -> Result<(), FsmError> {
     use ApprovalState::*;
     let allowed = matches!(
         (from, to),
         (Drafted, PendingReview)
-            | (PendingReview, Edited | Approved | Rejected | Expired | Superseded)
+            | (
+                PendingReview,
+                Edited | Approved | Rejected | Expired | Superseded
+            )
             | (Edited, PendingReview)
     );
     if allowed {
@@ -851,8 +860,14 @@ pub fn validate_worker_transition(from: WorkerState, to: WorkerState) -> Result<
         (Pending, Ready | Skipped | Cancelled)
             | (Ready, Provisioning | Skipped | Cancelled)
             | (Provisioning, Running | Failed | Cancelled | TimedOut)
-            | (Running, Verifying | Succeeded | TimedOut | Cancelled | Failed)
-            | (Verifying, Succeeded | Running | Failed | Cancelled | TimedOut)
+            | (
+                Running,
+                Verifying | Succeeded | TimedOut | Cancelled | Failed
+            )
+            | (
+                Verifying,
+                Succeeded | Running | Failed | Cancelled | TimedOut
+            )
             | (Succeeded | TimedOut | Cancelled | Failed | Skipped, Reaped)
     );
     if allowed {
@@ -903,8 +918,12 @@ mod tests {
             .rehash_and_publish();
         let _approved = a.approve();
 
-        assert!(validate_approval_transition(ApprovalState::Approved, ApprovalState::Edited).is_err());
-        assert!(validate_approval_transition(ApprovalState::Expired, ApprovalState::Approved).is_err());
+        assert!(
+            validate_approval_transition(ApprovalState::Approved, ApprovalState::Edited).is_err()
+        );
+        assert!(
+            validate_approval_transition(ApprovalState::Expired, ApprovalState::Approved).is_err()
+        );
 
         let o = OutboxFsm::new(intent_id)
             .approve()
@@ -916,8 +935,12 @@ mod tests {
 
         // CRITICAL: Never allow blind retry Executing -> Approved or LeaseAcquired -> Approved!
         assert!(validate_outbox_transition(OutboxState::Executing, OutboxState::Approved).is_err());
-        assert!(validate_outbox_transition(OutboxState::LeaseAcquired, OutboxState::Approved).is_err());
-        assert!(validate_outbox_transition(OutboxState::Confirmed, OutboxState::Executing).is_err());
+        assert!(
+            validate_outbox_transition(OutboxState::LeaseAcquired, OutboxState::Approved).is_err()
+        );
+        assert!(
+            validate_outbox_transition(OutboxState::Confirmed, OutboxState::Executing).is_err()
+        );
     }
 
     #[test]

@@ -25,8 +25,8 @@ pub use dag::{
 pub use events::{EventActor, EventEnvelope, EventPayload, SecurityLayer};
 pub use fsm::{ApprovalState, OutboxState, ToolState, TurnState, WorkerState};
 pub use ids::{
-    CallId, CasHash, EventId, LeaseId, MessageId, NodeId, NotificationId, OutboxIntentId,
-    ThreadId, TimestampMs, TraceId, TurnId,
+    CallId, CasHash, EventId, LeaseId, MessageId, NodeId, NotificationId, OutboxIntentId, ThreadId,
+    TimestampMs, TraceId, TurnId,
 };
 pub use notify::{NotificationPolicyConfig, NotificationUrgency};
 pub use scrub::SecretScrubber;

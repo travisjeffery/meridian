@@ -104,7 +104,10 @@ impl WebPushClient {
         Self::from_secret_bytes(&secret_bytes, subject)
     }
 
-    pub fn from_secret_bytes(secret_bytes: &[u8; 32], subject: String) -> Result<Self, WebPushError> {
+    pub fn from_secret_bytes(
+        secret_bytes: &[u8; 32],
+        subject: String,
+    ) -> Result<Self, WebPushError> {
         let signing_key = SigningKey::from_bytes(secret_bytes.into())
             .map_err(|e| WebPushError::VapidKey(e.to_string()))?;
         let public_key_uncompressed = signing_key
@@ -359,7 +362,8 @@ mod tests {
         let ua_pub_uncompressed = ua_public.to_sec1_point(false);
         let ua_pub_raw = ua_pub_uncompressed.as_bytes();
 
-        let shared = p256::ecdh::diffie_hellman(ua_secret.to_nonzero_scalar(), as_public.as_affine());
+        let shared =
+            p256::ecdh::diffie_hellman(ua_secret.to_nonzero_scalar(), as_public.as_affine());
         let mut key_info = Vec::new();
         key_info.extend_from_slice(b"WebPush: info\0");
         key_info.extend_from_slice(ua_pub_raw);
@@ -396,11 +400,13 @@ mod tests {
         let tmp = tempdir().unwrap();
         let key_path = tmp.path().join("vapid.key");
         let client =
-            WebPushClient::load_or_generate(&key_path, "mailto:test@meridian.local".into()).unwrap();
+            WebPushClient::load_or_generate(&key_path, "mailto:test@meridian.local".into())
+                .unwrap();
 
         // Reloading returns identical public key
         let reloaded =
-            WebPushClient::load_or_generate(&key_path, "mailto:test@meridian.local".into()).unwrap();
+            WebPushClient::load_or_generate(&key_path, "mailto:test@meridian.local".into())
+                .unwrap();
         assert_eq!(
             client.vapid_public_key_b64url(),
             reloaded.vapid_public_key_b64url()
@@ -408,7 +414,8 @@ mod tests {
 
         // Create simulated iPhone Safari subscriber keypair + auth secret
         let ua_secret = SecretKey::generate();
-        let ua_pub_b64 = URL_SAFE_NO_PAD.encode(ua_secret.public_key().to_sec1_point(false).as_bytes());
+        let ua_pub_b64 =
+            URL_SAFE_NO_PAD.encode(ua_secret.public_key().to_sec1_point(false).as_bytes());
         let auth_secret = [0x42u8; 16];
         let auth_b64 = URL_SAFE_NO_PAD.encode(auth_secret);
 

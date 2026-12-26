@@ -360,8 +360,10 @@ impl McpMuxClient {
         }
 
         // Verify cryptographic BLAKE3 digest of canonical JSON payload before hitting the wire!
-        let (canon_json, actual_hash) = canonicalize_json_str(&dispatch.payload_json)
-            .map_err(|e| McpPolicyError::Protocol(format!("invalid canonical payload JSON: {e}")))?;
+        let (canon_json, actual_hash) =
+            canonicalize_json_str(&dispatch.payload_json).map_err(|e| {
+                McpPolicyError::Protocol(format!("invalid canonical payload JSON: {e}"))
+            })?;
         if actual_hash != dispatch.expected_payload_blake3 {
             return Err(McpPolicyError::PayloadHashMismatch {
                 expected: dispatch.expected_payload_blake3,
@@ -420,8 +422,8 @@ impl McpMuxClient {
 
         if let Some(err) = resp.get("error") {
             let msg = self.scrubber.scrub(&err.to_string());
-            let scrubbed_err = serde_json::from_str::<Value>(&msg)
-                .unwrap_or_else(|_| Value::String(msg.clone()));
+            let scrubbed_err =
+                serde_json::from_str::<Value>(&msg).unwrap_or_else(|_| Value::String(msg.clone()));
             return Ok(McpToolResult {
                 server: norm.to_string(),
                 tool: tool.to_string(),

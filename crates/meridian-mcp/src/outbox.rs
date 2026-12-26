@@ -87,7 +87,11 @@ pub async fn run_read_after_write_probe(
                 });
             }
             match mcp
-                .call_tool("linear", "ListIssues", json!({ "query": title, "limit": 10 }))
+                .call_tool(
+                    "linear",
+                    "ListIssues",
+                    json!({ "query": title, "limit": 10 }),
+                )
                 .await
             {
                 Ok(res) if !res.is_error => {

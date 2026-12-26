@@ -303,14 +303,17 @@
 
         <!-- Turn-level live Steer & Preempt bar when active -->
         {#if graph.threadId && graph.turn && !['completed', 'interrupted', 'budget_exhausted', 'failed'].includes(graph.turn.state)}
-          <div class="flex flex-wrap items-center gap-2 rounded-xl border border-slate-800 bg-[#0a0e14] p-2.5">
+          <div
+            data-testid="work-turn-steer-bar"
+            class="flex flex-wrap items-center gap-2 rounded-xl border border-slate-800 bg-[#0a0e14] p-2.5"
+          >
             <input
               type="text"
               data-testid="work-turn-steer-input"
               bind:value={turnSteerText}
               placeholder="Live steer active DAG..."
               aria-label="Live steer active work graph"
-              class="mobile-safe-input min-w-0 flex-1 rounded-xl border border-slate-700 bg-[#111620] px-3 py-2 text-slate-100 placeholder-slate-400 focus:border-teal-400 focus:outline-none"
+              class="mobile-safe-input w-full sm:w-auto sm:min-w-0 sm:flex-1 rounded-xl border border-slate-700 bg-[#111620] px-3 py-2 text-slate-100 placeholder-slate-400 focus:border-teal-400 focus:outline-none"
             />
             <button
               type="button"

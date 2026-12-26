@@ -133,7 +133,12 @@ pub fn classify_tool_capability(server: &str, tool: &str) -> CapabilityClass {
         ),
         "victoriatraces" => matches!(
             t.as_str(),
-            "dependencies" | "documentation" | "service_operations" | "services" | "trace" | "traces"
+            "dependencies"
+                | "documentation"
+                | "service_operations"
+                | "services"
+                | "trace"
+                | "traces"
         ),
         "grafana" => matches!(
             t.as_str(),

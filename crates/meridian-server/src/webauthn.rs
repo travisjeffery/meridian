@@ -234,7 +234,9 @@ impl WebAuthnManager {
             )));
         }
         if !ct_str_eq(&cd.challenge, &pending.challenge_b64url) {
-            return Err(WebAuthnError::InvalidClientData("challenge mismatch".into()));
+            return Err(WebAuthnError::InvalidClientData(
+                "challenge mismatch".into(),
+            ));
         }
         self.verify_origin(&cd.origin, &pending.rp_id)?;
 
@@ -372,11 +374,13 @@ impl WebAuthnManager {
             )));
         }
         if !ct_str_eq(&cd.challenge, &pending.challenge_b64url) {
-            return Err(WebAuthnError::InvalidClientData("challenge mismatch".into()));
+            return Err(WebAuthnError::InvalidClientData(
+                "challenge mismatch".into(),
+            ));
         }
         self.verify_origin(&cd.origin, &pending.rp_id)?;
 
-        // 2. Validate authenticatorData (rpIdHash, UP flag, signCount)
+        // 2. Validate authenticatorData (rpIdHash, UP/UV flags, signCount)
         let auth_data = decode_b64(&req.authenticator_data_b64)
             .map_err(|e| WebAuthnError::InvalidAuthenticatorData(e.to_string()))?;
         if auth_data.len() < 37 {
@@ -385,7 +389,11 @@ impl WebAuthnManager {
             ));
         }
         let expected_rp_hash = Sha256::digest(pending.rp_id.as_bytes());
-        if auth_data[0..32].ct_eq(expected_rp_hash.as_slice()).unwrap_u8() != 1 {
+        if auth_data[0..32]
+            .ct_eq(expected_rp_hash.as_slice())
+            .unwrap_u8()
+            != 1
+        {
             return Err(WebAuthnError::InvalidAuthenticatorData(
                 "rpIdHash mismatch".into(),
             ));
@@ -396,12 +404,13 @@ impl WebAuthnManager {
                 "User Present (UP) flag not set".into(),
             ));
         }
-        let sign_count = u32::from_be_bytes([
-            auth_data[33],
-            auth_data[34],
-            auth_data[35],
-            auth_data[36],
-        ]);
+        if (flags & 0x04) == 0 {
+            return Err(WebAuthnError::InvalidAuthenticatorData(
+                "User Verified (UV) flag not set".into(),
+            ));
+        }
+        let sign_count =
+            u32::from_be_bytes([auth_data[33], auth_data[34], auth_data[35], auth_data[36]]);
         if (sign_count > 0 || cred.sign_count > 0) && sign_count <= cred.sign_count {
             return Err(WebAuthnError::InvalidAuthenticatorData(format!(
                 "signCount rollback detected ({sign_count} <= {})",
@@ -415,8 +424,8 @@ impl WebAuthnManager {
         let vk = VerifyingKey::from_sec1_bytes(&sec1)
             .map_err(|e| WebAuthnError::InvalidPublicKey(e.to_string()))?;
 
-        let sig_bytes = decode_b64(&req.signature_b64)
-            .map_err(|_| WebAuthnError::InvalidSignature)?;
+        let sig_bytes =
+            decode_b64(&req.signature_b64).map_err(|_| WebAuthnError::InvalidSignature)?;
         let sig = Signature::from_der(&sig_bytes)
             .or_else(|_| Signature::from_slice(&sig_bytes))
             .map_err(|_| WebAuthnError::InvalidSignature)?;
@@ -515,9 +524,9 @@ fn extract_p256_sec1_from_attestation_object(
 ) -> Result<Vec<u8>, WebAuthnError> {
     let val: CborValue = ciborium::from_reader(att_bytes)
         .map_err(|e| WebAuthnError::InvalidPublicKey(format!("attestation CBOR: {e}")))?;
-    let map = val
-        .as_map()
-        .ok_or_else(|| WebAuthnError::InvalidPublicKey("attestationObject not a CBOR map".into()))?;
+    let map = val.as_map().ok_or_else(|| {
+        WebAuthnError::InvalidPublicKey("attestationObject not a CBOR map".into())
+    })?;
 
     let auth_data = map
         .iter()
@@ -536,7 +545,11 @@ fn extract_p256_sec1_from_attestation_object(
         ));
     }
     let expected_rp_hash = Sha256::digest(rp_id.as_bytes());
-    if auth_data[0..32].ct_eq(expected_rp_hash.as_slice()).unwrap_u8() != 1 {
+    if auth_data[0..32]
+        .ct_eq(expected_rp_hash.as_slice())
+        .unwrap_u8()
+        != 1
+    {
         return Err(WebAuthnError::InvalidAuthenticatorData(
             "attestation rpIdHash mismatch".into(),
         ));
@@ -737,5 +750,90 @@ mod tests {
             mgr.consume_stepup_token(&fin2.stepup_token, intent_id, payload_hash, 1, now + 4_100),
             Err(WebAuthnError::ChallengeNotFound)
         ));
+    }
+
+    #[test]
+    fn finish_stepup_rejects_presence_only_assertion_without_uv_flag() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        let mgr = WebAuthnManager::new("localhost".into(), None);
+        let now = 1_766_700_000_000;
+
+        let sk = SigningKey::generate();
+        let pub_sec1 = sk.verifying_key().to_sec1_point(false).as_bytes().to_vec();
+
+        let start_reg = mgr.start_registration(now);
+        let reg_cd = serde_json::json!({
+            "type": "webauthn.create",
+            "challenge": start_reg.challenge,
+            "origin": "http://localhost:8787"
+        })
+        .to_string();
+        mgr.finish_registration(
+            &storage,
+            RegistrationFinishRequest {
+                challenge_id: start_reg.challenge_id,
+                credential_id: "cred-up-only".into(),
+                device_label: "Touch Key".into(),
+                client_data_json_b64: URL_SAFE_NO_PAD.encode(reg_cd.as_bytes()),
+                attestation_object_b64: None,
+                public_key_spki_b64: None,
+                public_key_sec1_b64: Some(URL_SAFE_NO_PAD.encode(&pub_sec1)),
+            },
+            now + 500,
+        )
+        .unwrap();
+
+        let intent_id = OutboxIntentId::from_parts(now as u64, 42);
+        let payload_hash = CasHash::from_bytes(br#"{"action":"deploy"}"#);
+        let stepup = mgr
+            .start_stepup(&storage, intent_id, payload_hash, 1, now + 1_000)
+            .unwrap();
+
+        // Presence-only assertion: UP (0x01) set, UV (0x04) NOT set, valid signature
+        let mut auth_data = Vec::new();
+        auth_data.extend_from_slice(&Sha256::digest(b"localhost"));
+        auth_data.push(0x01); // UP only, missing UV
+        auth_data.extend_from_slice(&1u32.to_be_bytes());
+
+        let get_cd = serde_json::json!({
+            "type": "webauthn.get",
+            "challenge": stepup.challenge,
+            "origin": "http://localhost:8787"
+        })
+        .to_string();
+        let mut to_sign = auth_data.clone();
+        to_sign.extend_from_slice(&Sha256::digest(get_cd.as_bytes()));
+        let sig: Signature = sk.sign(&to_sign);
+
+        let err = mgr
+            .finish_stepup(
+                &storage,
+                StepUpFinishRequest {
+                    challenge_id: stepup.challenge_id,
+                    credential_id: "cred-up-only".into(),
+                    client_data_json_b64: URL_SAFE_NO_PAD.encode(get_cd.as_bytes()),
+                    authenticator_data_b64: URL_SAFE_NO_PAD.encode(&auth_data),
+                    signature_b64: URL_SAFE_NO_PAD.encode(sig.to_der().as_bytes()),
+                },
+                now + 2_000,
+            )
+            .expect_err("presence-only assertion without UV flag must be rejected");
+        match err {
+            WebAuthnError::InvalidAuthenticatorData(msg) => {
+                assert!(
+                    msg.contains("User Verified") || msg.contains("UV"),
+                    "unexpected error message: {msg}"
+                );
+            }
+            other => panic!("expected InvalidAuthenticatorData, got {other:?}"),
+        }
+
+        // Credential sign_count must not advance on rejected assertion
+        let stored = storage
+            .get_webauthn_credential("cred-up-only")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.sign_count, 0);
     }
 }

@@ -155,7 +155,9 @@ impl BudgetUsage {
         next.reserved_cost_microdollars = next
             .reserved_cost_microdollars
             .saturating_add(lease.max_cost_microdollars);
-        next.reserved_tool_calls = next.reserved_tool_calls.saturating_add(lease.max_tool_calls);
+        next.reserved_tool_calls = next
+            .reserved_tool_calls
+            .saturating_add(lease.max_tool_calls);
         next.check_within(parent_limit)?;
         *self = next;
         Ok(())
@@ -198,12 +200,14 @@ impl BudgetUsage {
 
     /// True if any budget dimension has reached or exceeded 80% utilization.
     pub fn is_warning_threshold(&self, limit: &BudgetEnvelope) -> bool {
-        let over_80 = |used: u64, cap: u64| cap > 0 && used.saturating_mul(100) >= cap.saturating_mul(80);
+        let over_80 =
+            |used: u64, cap: u64| cap > 0 && used.saturating_mul(100) >= cap.saturating_mul(80);
         over_80(
             self.input_tokens.saturating_add(self.reserved_input_tokens),
             limit.max_input_tokens,
         ) || over_80(
-            self.output_tokens.saturating_add(self.reserved_output_tokens),
+            self.output_tokens
+                .saturating_add(self.reserved_output_tokens),
             limit.max_output_tokens,
         ) || over_80(
             self.cost_microdollars

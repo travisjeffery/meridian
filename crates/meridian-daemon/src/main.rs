@@ -122,7 +122,10 @@ async fn main() -> ExitCode {
     let storage = match Storage::open(&config.data_dir) {
         Ok(s) => s,
         Err(e) => {
-            error!("failed to open SQLite WAL storage at {:?}: {e}", config.data_dir);
+            error!(
+                "failed to open SQLite WAL storage at {:?}: {e}",
+                config.data_dir
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -206,8 +209,8 @@ fn load_config(explicit: Option<&std::path::Path>) -> Result<MeridianConfig, Str
 
     match path {
         Some(p) => {
-            let content = std::fs::read_to_string(&p)
-                .map_err(|e| format!("reading {}: {e}", p.display()))?;
+            let content =
+                std::fs::read_to_string(&p).map_err(|e| format!("reading {}: {e}", p.display()))?;
             let mut cfg = toml::from_str::<MeridianConfig>(&content)
                 .map_err(|e| format!("parsing {}: {e}", p.display()))?;
             cfg.data_dir = expand_tilde(&cfg.data_dir);

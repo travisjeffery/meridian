@@ -150,7 +150,10 @@ mod tests {
             limits.acquire_llm(LlmPriority::Background, &cancel),
         )
         .await;
-        assert!(bg7.is_err(), "background work must not consume reserved interactive slots");
+        assert!(
+            bg7.is_err(),
+            "background work must not consume reserved interactive slots"
+        );
 
         // Yet 2 interactive chat turns acquire immediately!
         let ic1 = limits
@@ -171,7 +174,10 @@ mod tests {
             limits.acquire_llm(LlmPriority::Interactive, &cancel),
         )
         .await;
-        assert!(ic3.is_err(), "total concurrent LLM calls must never exceed 8");
+        assert!(
+            ic3.is_err(),
+            "total concurrent LLM calls must never exceed 8"
+        );
 
         drop(ic1);
         drop(ic2);

@@ -33,10 +33,7 @@ pub struct NotificationRouter {
 }
 
 impl NotificationRouter {
-    pub fn open(
-        data_dir: &Path,
-        config: NotificationPolicyConfig,
-    ) -> Result<Self, WebPushError> {
+    pub fn open(data_dir: &Path, config: NotificationPolicyConfig) -> Result<Self, WebPushError> {
         let vapid_path = data_dir.join("vapid.key");
         let webpush = WebPushClient::load_or_generate(&vapid_path, config.vapid_subject.clone())?;
         Ok(Self {
@@ -59,12 +56,7 @@ impl NotificationRouter {
         self.policy.lock().expect("policy lock").update_config(cfg);
     }
 
-    pub fn record_desktop_presence(
-        &self,
-        now_ms: TimestampMs,
-        visible: bool,
-        recent_input: bool,
-    ) {
+    pub fn record_desktop_presence(&self, now_ms: TimestampMs, visible: bool, recent_input: bool) {
         self.presence
             .lock()
             .expect("presence lock")

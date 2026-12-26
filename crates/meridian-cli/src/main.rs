@@ -155,17 +155,19 @@ async fn main() -> ExitCode {
         },
 
         Commands::Mcp { action } => match action {
-            McpCommands::Servers => match http.get(format!("{base}/api/v1/mcp/servers")).send().await {
-                Ok(resp) => {
-                    let v: Value = resp.json().await.unwrap_or(Value::Null);
-                    println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
-                    ExitCode::SUCCESS
+            McpCommands::Servers => {
+                match http.get(format!("{base}/api/v1/mcp/servers")).send().await {
+                    Ok(resp) => {
+                        let v: Value = resp.json().await.unwrap_or(Value::Null);
+                        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("request failed: {e}");
+                        ExitCode::FAILURE
+                    }
                 }
-                Err(e) => {
-                    eprintln!("request failed: {e}");
-                    ExitCode::FAILURE
-                }
-            },
+            }
             McpCommands::Tools { server } => {
                 match http
                     .get(format!("{base}/api/v1/mcp/servers/{server}/tools"))
@@ -275,10 +277,7 @@ async fn run_chat(
         return Err(format!("message submit failed: {err_txt}"));
     }
     let post_val: Value = post_resp.json().await.map_err(|e| e.to_string())?;
-    let target_turn_id = post_val["turn_id"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
+    let target_turn_id = post_val["turn_id"].as_str().unwrap_or_default().to_string();
 
     let mut byte_stream = sse_resp.bytes_stream();
     let mut buf = String::new();
@@ -328,8 +327,10 @@ async fn run_chat(
                     }
                     "turn_state" => {
                         let st = frame.get("state").and_then(|v| v.as_str()).unwrap_or("");
-                        if matches!(st, "completed" | "interrupted" | "budget_exhausted" | "failed")
-                        {
+                        if matches!(
+                            st,
+                            "completed" | "interrupted" | "budget_exhausted" | "failed"
+                        ) {
                             if printed_any {
                                 println!();
                             }

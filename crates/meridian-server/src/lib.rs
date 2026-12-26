@@ -153,10 +153,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/work/nodes/{id}/steer", post(post_steer_work_node))
         .route("/work/nodes/{id}/promote", post(post_promote_work_node))
         .route("/notifications", get(list_notifications))
-        .route(
-            "/notifications/vapid-public-key",
-            get(get_vapid_public_key),
-        )
+        .route("/notifications/vapid-public-key", get(get_vapid_public_key))
         .route(
             "/notifications/subscriptions",
             get(list_push_subscriptions).post(post_push_subscribe),
@@ -201,6 +198,27 @@ fn extract_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     None
 }
 
+fn is_https_request(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(|s| s.trim().eq_ignore_ascii_case("https"))
+        .unwrap_or(false)
+}
+
+fn format_session_cookie(value: &str, is_https: bool, clear: bool) -> String {
+    let mut cookie = format!("meridian_session={value}; HttpOnly");
+    if is_https {
+        cookie.push_str("; Secure");
+    }
+    cookie.push_str("; SameSite=Strict; Path=/");
+    if clear {
+        cookie.push_str("; Max-Age=0");
+    }
+    cookie
+}
+
 async fn auth_and_security_headers(
     State(state): State<AppState>,
     req: Request,
@@ -227,18 +245,26 @@ async fn auth_and_security_headers(
     }
 
     // 2. Validate `meridian_session` cookie (docs/DESIGN.md §9.5):
-    // - Whenever a `meridian_session` cookie is sent, it MUST match an active session token!
-    // - On `/api/v1/*` (except `/api/v1/health` which issues the cookie), browser-originated
-    //   requests (`Origin` / `Sec-Fetch-Site`), Tailscale-proxied requests, or configs with
-    //   `require_session_cookie = true` MUST present a valid `meridian_session` cookie.
-    let is_api = path.starts_with("/api/v1/");
-    let is_health = path == "/api/v1/health";
-    let is_browser_req = req.headers().contains_key(header::ORIGIN)
-        || req.headers().contains_key("sec-fetch-site");
+    // - Whenever a `meridian_session` cookie is sent on an authenticated route, it MUST match
+    //   an active session token!
+    // - Exempt `GET`/`HEAD /api/v1/health` and static PWA `GET`/`HEAD` routes (non-`/api/v1/*`)
+    //   from the stale-cookie 401 so clients holding an HttpOnly cookie from a previous daemon
+    //   epoch or revoked session can load the shell and rotate via `GET /api/v1/health`.
+    // - On `/api/v1/*` (except `GET`/`HEAD /api/v1/health` which issues/rotates the cookie),
+    //   browser-originated requests (`Origin` / `Sec-Fetch-Site`), Tailscale-proxied requests,
+    //   or configs with `require_session_cookie = true` MUST present a valid `meridian_session`
+    //   cookie.
+    let is_api = path == "/api/v1" || path.starts_with("/api/v1/");
+    let is_safe_method = matches!(method, Method::GET | Method::HEAD);
+    let is_health_get = path == "/api/v1/health" && is_safe_method;
+    let is_static_pwa_get = !is_api && is_safe_method;
+    let exempt_from_stale_cookie = is_health_get || is_static_pwa_get;
+    let is_browser_req =
+        req.headers().contains_key(header::ORIGIN) || req.headers().contains_key("sec-fetch-site");
     let cookie_val = extract_cookie(req.headers(), "meridian_session");
 
     if let Some(tok) = cookie_val {
-        if !state.is_valid_session_token(tok) {
+        if !exempt_from_stale_cookie && !state.is_valid_session_token(tok) {
             return (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({ "error": "invalid or revoked meridian_session cookie" })),
@@ -246,7 +272,7 @@ async fn auth_and_security_headers(
                 .into_response();
         }
     } else if is_api
-        && !is_health
+        && !is_health_get
         && (is_browser_req
             || auth_cfg.require_session_cookie
             || auth_cfg.allowed_tailscale_login.is_some())
@@ -329,13 +355,9 @@ struct HealthResponse {
 
 async fn get_health(State(state): State<AppState>, req_headers: HeaderMap) -> impl IntoResponse {
     let mut headers = HeaderMap::new();
-    let is_https = req_headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.eq_ignore_ascii_case("https"))
-        .unwrap_or(false);
+    let is_https = is_https_request(&req_headers);
 
-    // Reuse existing valid session cookie or issue the current active session token
+    // Reuse existing valid session cookie or rotate/issue a currently valid session token
     let active_tok = match extract_cookie(&req_headers, "meridian_session") {
         Some(tok) if state.is_valid_session_token(tok) => tok.to_string(),
         _ => {
@@ -346,11 +368,7 @@ async fn get_health(State(state): State<AppState>, req_headers: HeaderMap) -> im
             }
         }
     };
-    let cookie = if is_https {
-        format!("meridian_session={active_tok}; HttpOnly; Secure; SameSite=Strict; Path=/")
-    } else {
-        format!("meridian_session={active_tok}; HttpOnly; SameSite=Strict; Path=/")
-    };
+    let cookie = format_session_cookie(&active_tok, is_https, false);
     if let Ok(hv) = HeaderValue::from_str(&cookie) {
         headers.insert(header::SET_COOKIE, hv);
     }
@@ -389,7 +407,12 @@ async fn post_revoke_session(State(state): State<AppState>, req_headers: HeaderM
     } else {
         state.revoke_session_token(&state.session_token);
     }
-    (StatusCode::OK, Json(json!({ "revoked": true }))).into_response()
+    let mut headers = HeaderMap::new();
+    let clear_cookie = format_session_cookie("", is_https_request(&req_headers), true);
+    if let Ok(hv) = HeaderValue::from_str(&clear_cookie) {
+        headers.insert(header::SET_COOKIE, hv);
+    }
+    (StatusCode::OK, headers, Json(json!({ "revoked": true }))).into_response()
 }
 
 // =============================================================================
@@ -459,7 +482,10 @@ async fn post_webauthn_stepup_start(
         Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     if intent.approval_state != ApprovalState::PendingReview {
-        return api_error(StatusCode::CONFLICT, "approval intent is not pending review");
+        return api_error(
+            StatusCode::CONFLICT,
+            "approval intent is not pending review",
+        );
     }
     if intent.payload_blake3 != expected_hash || intent.revision != req.revision {
         return (
@@ -535,7 +561,10 @@ async fn create_thread(
                 if let Some(t) = all.into_iter().find(|x| x.thread_id == tid) {
                     (StatusCode::CREATED, Json(json!({ "thread": t }))).into_response()
                 } else {
-                    api_error(StatusCode::INTERNAL_SERVER_ERROR, "created thread not found")
+                    api_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "created thread not found",
+                    )
                 }
             }
             Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -741,7 +770,9 @@ async fn post_stage_approval(
     let args_json = serde_json::to_string(&req.arguments).unwrap_or_else(|_| "{}".to_string());
     match state
         .runtime
-        .stage_outbox_intent(thread_id, turn_id, req.server, req.tool, args_json, req.ttl_ms)
+        .stage_outbox_intent(
+            thread_id, turn_id, req.server, req.tool, args_json, req.ttl_ms,
+        )
         .await
     {
         Ok(intent) => (StatusCode::CREATED, Json(json!({ "approval": intent }))).into_response(),
@@ -865,7 +896,13 @@ async fn post_approve_intent(
 
     match state
         .runtime
-        .approve_intent(intent_id, expected_hash, req.revision, stepup_verified, req.note)
+        .approve_intent(
+            intent_id,
+            expected_hash,
+            req.revision,
+            stepup_verified,
+            req.note,
+        )
         .await
     {
         Ok(intent) => (StatusCode::OK, Json(json!({ "approval": intent }))).into_response(),
@@ -1004,7 +1041,9 @@ async fn post_grant_lease(
         )
         .await
     {
-        Ok(lease_id) => (StatusCode::CREATED, Json(json!({ "lease_id": lease_id }))).into_response(),
+        Ok(lease_id) => {
+            (StatusCode::CREATED, Json(json!({ "lease_id": lease_id }))).into_response()
+        }
         Err(RuntimeError::Kernel(KernelError::LeasePolicyForbidden(msg))) => {
             api_error(StatusCode::FORBIDDEN, msg)
         }
@@ -1039,7 +1078,11 @@ async fn get_work(State(state): State<AppState>) -> Response {
         Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     let limits = state.runtime.harness_router().limits();
-    let threads = state.runtime.storage().list_threads(false).unwrap_or_default();
+    let threads = state
+        .runtime
+        .storage()
+        .list_threads(false)
+        .unwrap_or_default();
     let mut turns = Vec::new();
     for th in &threads {
         if let Ok(ts) = state.runtime.storage().list_turns(th.thread_id) {
@@ -1269,10 +1312,11 @@ struct PresenceReq {
 }
 
 async fn post_presence(State(state): State<AppState>, Json(req): Json<PresenceReq>) -> Response {
-    state
-        .runtime
-        .notifier()
-        .record_desktop_presence(runtime::now_ms(), req.visible, req.recent_input);
+    state.runtime.notifier().record_desktop_presence(
+        runtime::now_ms(),
+        req.visible,
+        req.recent_input,
+    );
     (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
 }
 
@@ -1422,7 +1466,10 @@ async fn get_mcp_tools(State(state): State<AppState>, Path(server): Path<String>
                 .runtime
                 .record_security_violation(None, None, server, tool, rule.clone(), layer)
                 .await;
-            api_error(StatusCode::FORBIDDEN, format!("SecurityPolicyViolation: {rule}"))
+            api_error(
+                StatusCode::FORBIDDEN,
+                format!("SecurityPolicyViolation: {rule}"),
+            )
         }
         Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
     }
@@ -1651,7 +1698,7 @@ mod tests {
             .unwrap();
         assert_eq!(ok_post.status(), StatusCode::CREATED);
 
-        // 6. Revoking the session invalidates the cookie immediately -> 401
+        // 6. Revoking the session invalidates the cookie immediately -> 401 and emits Max-Age=0
         let rev = app
             .clone()
             .oneshot(
@@ -1665,6 +1712,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rev.status(), StatusCode::OK);
+        let clear_cookie = rev
+            .headers()
+            .get(header::SET_COOKIE)
+            .expect("revoke must emit Set-Cookie to clear HttpOnly cookie")
+            .to_str()
+            .unwrap();
+        assert!(clear_cookie.starts_with("meridian_session=;"));
+        assert!(clear_cookie.contains("HttpOnly"));
+        assert!(clear_cookie.contains("SameSite=Strict"));
+        assert!(clear_cookie.contains("Path=/"));
+        assert!(clear_cookie.contains("Max-Age=0"));
+        assert!(!clear_cookie.contains("Secure"));
 
         let after_rev = app
             .clone()
@@ -1678,6 +1737,233 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(after_rev.status(), StatusCode::UNAUTHORIZED);
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stale_or_revoked_cookie_rotates_via_health_without_locking_out_pwa() {
+        let dir = tempdir().unwrap();
+        let mut cfg = MeridianConfig::default();
+        cfg.data_dir = dir.path().to_path_buf();
+        cfg.harness.primary = HarnessKind::Mock;
+        cfg.mcp.token_path = dir.path().join("no-token");
+        cfg.auth.require_session_cookie = true;
+        cfg.auth.allowed_tailscale_login = Some("owner@example.com".to_string());
+
+        let storage = Storage::open(&cfg.data_dir).unwrap();
+        let mcp = McpMuxClient::from_config(&cfg.mcp).unwrap();
+        let runtime =
+            RuntimeHandle::spawn(cfg, storage, mcp, Arc::new(SecretScrubber::new())).unwrap();
+        let app = build_router(AppState::new(runtime.clone()));
+
+        let stale_cookie = "meridian_session=stale-cookie-from-before-daemon-restart";
+
+        // 0. Tailscale-User-Login enforcement still protects GET / and GET /api/v1/health
+        let bad_ts_root = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(header::COOKIE, stale_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_ts_root.status(), StatusCode::UNAUTHORIZED);
+
+        let bad_ts_health = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/health")
+                    .header(header::COOKIE, stale_cookie)
+                    .header("Tailscale-User-Login", "attacker@example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_ts_health.status(), StatusCode::UNAUTHORIZED);
+
+        // 1. Stale cookie on static PWA GET / (and /index.html) succeeds instead of locking out PWA
+        for static_path in ["/", "/index.html", "/manifest.webmanifest"] {
+            let static_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(static_path)
+                        .header("Tailscale-User-Login", "owner@example.com")
+                        .header(header::COOKIE, stale_cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                static_resp.status(),
+                StatusCode::OK,
+                "static PWA path {static_path} should allow stale HttpOnly cookie"
+            );
+        }
+
+        // 2. Stale cookie on authenticated GET /api/v1/threads MUST still be rejected with 401
+        let stale_threads = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/threads")
+                    .header("Tailscale-User-Login", "owner@example.com")
+                    .header(header::COOKIE, stale_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale_threads.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. Stale cookie on GET /api/v1/health succeeds and rotates to a fresh valid HttpOnly cookie
+        let health_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/health")
+                    .header("Tailscale-User-Login", "owner@example.com")
+                    .header("X-Forwarded-Proto", "https")
+                    .header(header::COOKIE, stale_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health_resp.status(), StatusCode::OK);
+        let set_cookie = health_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .expect("health must issue fresh Set-Cookie on stale cookie")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("Secure"));
+        assert!(set_cookie.contains("SameSite=Strict"));
+        assert!(set_cookie.contains("Path=/"));
+        let rotated_cookie = set_cookie.split(';').next().unwrap().to_string();
+        assert_ne!(rotated_cookie, stale_cookie);
+
+        // 4. Authenticated GET /api/v1/threads succeeds with the rotated cookie
+        let ok_threads = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/threads")
+                    .header("Tailscale-User-Login", "owner@example.com")
+                    .header(header::COOKIE, &rotated_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_threads.status(), StatusCode::OK);
+
+        // 5. Revoking the session behind HTTPS emits Secure + Max-Age=0, blocks /api/v1/threads,
+        //    and still allows GET / and GET /api/v1/health to rotate to a new valid session token
+        let rev_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/auth/sessions/revoke")
+                    .header("Tailscale-User-Login", "owner@example.com")
+                    .header("X-Forwarded-Proto", "https")
+                    .header(header::COOKIE, &rotated_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rev_resp.status(), StatusCode::OK);
+        let rev_set_cookie = rev_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .expect("revoke must emit clear cookie")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(rev_set_cookie.starts_with("meridian_session=;"));
+        assert!(rev_set_cookie.contains("HttpOnly"));
+        assert!(rev_set_cookie.contains("Secure"));
+        assert!(rev_set_cookie.contains("SameSite=Strict"));
+        assert!(rev_set_cookie.contains("Path=/"));
+        assert!(rev_set_cookie.contains("Max-Age=0"));
+
+        let revoked_threads = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/threads")
+                    .header("Tailscale-User-Login", "owner@example.com")
+                    .header(header::COOKIE, &rotated_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoked_threads.status(), StatusCode::UNAUTHORIZED);
+
+        let revoked_root = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header("Tailscale-User-Login", "owner@example.com")
+                    .header(header::COOKIE, &rotated_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoked_root.status(), StatusCode::OK);
+
+        let health_after_revoke = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/health")
+                    .header("Tailscale-User-Login", "owner@example.com")
+                    .header(header::COOKIE, &rotated_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health_after_revoke.status(), StatusCode::OK);
+        let minted_cookie = health_after_revoke
+            .headers()
+            .get(header::SET_COOKIE)
+            .expect("health must rotate revoked cookie")
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        assert_ne!(minted_cookie, rotated_cookie);
+
+        let ok_after_mint = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/threads")
+                    .header("Tailscale-User-Login", "owner@example.com")
+                    .header(header::COOKIE, &minted_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_after_mint.status(), StatusCode::OK);
 
         runtime.shutdown().await;
     }
@@ -1724,7 +2010,11 @@ mod tests {
         let app = build_router(AppState::new(runtime.clone()));
 
         let thread_id = runtime
-            .create_thread("Sprint 2 Flow".into(), ModelTier::T1Balanced, HarnessKind::Mock)
+            .create_thread(
+                "Sprint 2 Flow".into(),
+                ModelTier::T1Balanced,
+                HarnessKind::Mock,
+            )
             .await
             .unwrap();
 
@@ -1959,7 +2249,11 @@ mod tests {
 
         // 6. Work Graph API: create DAG with 2 nodes + edge -> executes & converges!
         let thread2 = runtime
-            .create_thread("DAG Thread".into(), ModelTier::T1Balanced, HarnessKind::Mock)
+            .create_thread(
+                "DAG Thread".into(),
+                ModelTier::T1Balanced,
+                HarnessKind::Mock,
+            )
             .await
             .unwrap();
         let turn_id = runtime
@@ -2091,7 +2385,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(root_resp.status(), StatusCode::OK);
-        assert!(root_resp.headers().contains_key(header::CONTENT_SECURITY_POLICY));
+        assert!(
+            root_resp
+                .headers()
+                .contains_key(header::CONTENT_SECURITY_POLICY)
+        );
         let html = String::from_utf8_lossy(
             &axum::body::to_bytes(root_resp.into_body(), 65536)
                 .await
@@ -2500,7 +2798,11 @@ mod tests {
         let app = build_router(AppState::new(runtime.clone()));
 
         let thread_id = runtime
-            .create_thread("MCP Status Test".into(), ModelTier::T1Balanced, HarnessKind::Mock)
+            .create_thread(
+                "MCP Status Test".into(),
+                ModelTier::T1Balanced,
+                HarnessKind::Mock,
+            )
             .await
             .unwrap();
 
@@ -2578,7 +2880,11 @@ mod tests {
         let app2 = build_router(AppState::new(runtime2.clone()));
 
         let thread_id2 = runtime2
-            .create_thread("MCP 500 Test".into(), ModelTier::T1Balanced, HarnessKind::Mock)
+            .create_thread(
+                "MCP 500 Test".into(),
+                ModelTier::T1Balanced,
+                HarnessKind::Mock,
+            )
             .await
             .unwrap();
 

@@ -618,6 +618,18 @@ async function assertZeroHorizontalOverflow(page: Page) {
   expect(overflow.bodyScrollWidth).toBeLessThanOrEqual(overflow.innerWidth);
 }
 
+function assertRectsDoNotOverlap(
+  a: { x: number; y: number; width: number; height: number },
+  b: { x: number; y: number; width: number; height: number },
+) {
+  const separated =
+    a.x + a.width <= b.x ||
+    b.x + b.width <= a.x ||
+    a.y + a.height <= b.y ||
+    b.y + b.height <= a.y;
+  expect(separated).toBe(true);
+}
+
 for (const vp of [
   { name: 'iPhone SE (375x667)', width: 375, height: 667, kbShrink: 260 },
   { name: 'iPhone 14/15 (390x844)', width: 390, height: 844, kbShrink: 310 },
@@ -695,6 +707,28 @@ for (const vp of [
     await expect(page.getByTestId('digest-revision-badge').first()).toContainText('rev 1');
     await assertZeroHorizontalOverflow(page);
 
+    // Long tool pill (slack.conversations_add_message) must stay inside card and never overlap status badges
+    const slackCard = page.getByTestId('approval-card').first();
+    const toolPill = slackCard.getByTestId('approval-tool-pill');
+    const statusBadge = slackCard.getByTestId('approval-status-badge');
+    const outboxBadge = slackCard.getByTestId('approval-outbox-badge');
+    await expect(toolPill).toContainText('slack.conversations_add_message');
+    await expect(statusBadge).toContainText('pending_review');
+    const cardBox = await slackCard.boundingBox();
+    const toolPillBox = await toolPill.boundingBox();
+    const statusBadgeBox = await statusBadge.boundingBox();
+    const outboxBadgeBox = await outboxBadge.boundingBox();
+    expect(cardBox).not.toBeNull();
+    expect(toolPillBox).not.toBeNull();
+    expect(statusBadgeBox).not.toBeNull();
+    expect(outboxBadgeBox).not.toBeNull();
+    expect(toolPillBox!.x).toBeGreaterThanOrEqual(cardBox!.x);
+    expect(toolPillBox!.x + toolPillBox!.width).toBeLessThanOrEqual(
+      cardBox!.x + cardBox!.width + 0.5,
+    );
+    assertRectsDoNotOverlap(toolPillBox!, statusBadgeBox!);
+    assertRectsDoNotOverlap(toolPillBox!, outboxBadgeBox!);
+
     // Edit standard draft & verify >=16px textarea + keyboard-open hides bottom tabs + zero overflow
     await page.getByTestId('edit-draft-button').first().click();
     const editArea = page.getByTestId('approval-edit-textarea');
@@ -741,6 +775,23 @@ for (const vp of [
     await expect(page.getByTestId('concurrency-limits-bar')).toBeVisible();
     await expect(page.getByTestId('work-dag-node')).toHaveCount(2);
     await assertZeroHorizontalOverflow(page);
+
+    // Turn-level steer input spans full inner bar width on mobile with buttons wrapped cleanly below
+    const turnSteerBarBox = await page.getByTestId('work-turn-steer-bar').boundingBox();
+    const turnSteerInputBox = await page.getByTestId('work-turn-steer-input').boundingBox();
+    const turnSoftBtnBox = await page.getByTestId('work-turn-steer-button').boundingBox();
+    const turnPreemptBtnBox = await page.getByTestId('work-turn-preempt-button').boundingBox();
+    expect(turnSteerBarBox).not.toBeNull();
+    expect(turnSteerInputBox).not.toBeNull();
+    expect(turnSoftBtnBox).not.toBeNull();
+    expect(turnPreemptBtnBox).not.toBeNull();
+    expect(turnSteerInputBox!.width).toBeGreaterThanOrEqual(turnSteerBarBox!.width - 28);
+    expect(turnSoftBtnBox!.y).toBeGreaterThanOrEqual(
+      turnSteerInputBox!.y + turnSteerInputBox!.height,
+    );
+    expect(turnPreemptBtnBox!.y).toBeGreaterThanOrEqual(
+      turnSteerInputBox!.y + turnSteerInputBox!.height,
+    );
 
     const steerInput = page.getByTestId('worker-steer-input').first();
     const steerFontSize = await steerInput.evaluate((el) =>

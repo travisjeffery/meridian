@@ -1,5 +1,7 @@
 use crate::process::{apply_isolated_env, kill_process_group_and_reap};
-use crate::{AgentHarness, HarnessCapabilities, HarnessError, HarnessEvent, StepRequest, StepUsage};
+use crate::{
+    AgentHarness, HarnessCapabilities, HarnessError, HarnessEvent, StepRequest, StepUsage,
+};
 use async_trait::async_trait;
 use meridian_types::{HarnessKind, SecretScrubber};
 use serde_json::{Value, json};
@@ -495,7 +497,9 @@ async fn handle_pi_event(
                         *provider_error = Some(em.to_string());
                     }
                 }
-                if accumulated.is_empty() && msg.get("role").and_then(|v| v.as_str()) == Some("assistant") {
+                if accumulated.is_empty()
+                    && msg.get("role").and_then(|v| v.as_str()) == Some("assistant")
+                {
                     if let Some(content) = msg.get("content").and_then(|c| c.as_array()) {
                         for block in content {
                             if block.get("type").and_then(|t| t.as_str()) == Some("text") {

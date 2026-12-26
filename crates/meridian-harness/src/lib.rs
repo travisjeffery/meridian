@@ -377,12 +377,7 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&fake_pi, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let pi = PiRpcHarness::new(
-            fake_pi.to_string_lossy().into_owned(),
-            None,
-            None,
-            scrubber,
-        );
+        let pi = PiRpcHarness::new(fake_pi.to_string_lossy().into_owned(), None, None, scrubber);
         let (tx2, mut rx2) = mpsc::channel(16);
         let (steer_tx, steer_rx) = mpsc::channel(4);
         let cancel = CancellationToken::new();
@@ -409,7 +404,10 @@ mod tests {
                 }
             }
         }
-        assert!(got_steered_delta, "PiRpcHarness must deliver live steer over stdin");
+        assert!(
+            got_steered_delta,
+            "PiRpcHarness must deliver live steer over stdin"
+        );
 
         // Cancel -> process group (including grandchild sleep) MUST terminate within 2.5s!
         cancel.cancel();
@@ -424,7 +422,10 @@ mod tests {
             if let Ok(gpid) = pid_str.trim().parse::<libc::pid_t>() {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 let alive = unsafe { libc::kill(gpid, 0) == 0 };
-                assert!(!alive, "grandchild process {gpid} must be reaped with process group");
+                assert!(
+                    !alive,
+                    "grandchild process {gpid} must be reaped with process group"
+                );
             }
         }
     }
