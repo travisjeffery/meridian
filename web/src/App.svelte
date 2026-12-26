@@ -3,11 +3,14 @@
   import {
     archiveThread,
     callMcpTool,
+    compactThread,
     createThread,
     getHealth,
+    getThreadContext,
     getThreadDetail,
     getWork,
     listApprovals,
+    listMemoryProposals,
     listThreads,
     reportDesktopPresence,
     sendMessage,
@@ -24,15 +27,18 @@
     CriticVerdictRecord,
     HarnessKind,
     HealthResponse,
+    KvCacheTelemetry,
     OutboxIntentRecord,
     StreamFrame,
     TaskEdgeRecord,
     TaskNodeRecord,
+    ThreadContextResponse,
     ThreadSummary,
     ToolCallTrace,
     TurnSummary,
   } from './lib/types';
   import { mountIosViewportEngine } from './lib/viewport';
+  import AtlasView from './components/AtlasView.svelte';
   import InboxView from './components/InboxView.svelte';
   import McpDrawer from './components/McpDrawer.svelte';
   import ToolTraceAccordion from './components/ToolTraceAccordion.svelte';
@@ -58,6 +64,12 @@
   let criticVerdicts = $state<CriticVerdictRecord[]>([]);
   let workTurns = $state<TurnSummary[]>([]);
   let workLimits = $state<ConcurrencyLimits | null>(null);
+
+  // Atlas & KV-Cache state
+  let pendingMemoryProposals = $state(0);
+  let threadContext = $state<ThreadContextResponse | null>(null);
+  let latestKvTelemetry = $state<KvCacheTelemetry | null>(null);
+  let atlasViewRef: { refreshActiveSubTab: () => Promise<void> } | undefined = $state();
 
   let streamingTurnId = $state<string | null>(null);
   let streamingText = $state('');
@@ -152,6 +164,10 @@
       activeTab = 'work';
       highlightedIntentId = null;
       void refreshWork();
+    } else if (clean.startsWith('/atlas')) {
+      activeTab = 'atlas';
+      highlightedIntentId = null;
+      void refreshPendingProposals();
     } else {
       activeTab = 'chat';
       highlightedIntentId = null;
@@ -167,8 +183,47 @@
       navigateToRoute('/');
     } else if (tab === 'inbox') {
       navigateToRoute('/inbox');
-    } else {
+    } else if (tab === 'work') {
       navigateToRoute('/work');
+    } else {
+      navigateToRoute('/atlas');
+    }
+  }
+
+  async function refreshPendingProposals() {
+    try {
+      const res = await listMemoryProposals();
+      pendingMemoryProposals = res.pending_count;
+    } catch {
+      // keep previous snapshot
+    }
+  }
+
+  async function refreshThreadContext(threadId: string) {
+    try {
+      const ctx = await getThreadContext(threadId);
+      if (activeThreadId === threadId) {
+        threadContext = ctx;
+        latestKvTelemetry = ctx.telemetry;
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+
+  async function handleCompactChatThread() {
+    if (!activeThreadId) return;
+    try {
+      const res = await compactThread(activeThreadId, true);
+      await refreshThreadContext(activeThreadId);
+      notificationToast = {
+        title: res.compacted ? 'Context compacted losslessly' : 'Compaction skipped',
+        body: res.compacted
+          ? `${res.compaction_nodes.length} CAS pointer node(s) stored; recallable via meridian.recall_cas.`
+          : 'Thread is already within budget.',
+      };
+    } catch (e) {
+      bannerError = e instanceof Error ? e.message : String(e);
     }
   }
 
@@ -212,6 +267,8 @@
       messages = [];
       turns = [];
       toolCalls = [];
+      threadContext = null;
+      latestKvTelemetry = null;
     }
   }
 
@@ -232,6 +289,7 @@
       selectedHarness = detail.thread.harness_kind;
       autoScroll = true;
       scrollToBottom(true);
+      void refreshThreadContext(threadId);
     } catch (e) {
       bannerError = e instanceof Error ? e.message : String(e);
     }
@@ -474,12 +532,24 @@
         });
         break;
       }
+      case 'kv_telemetry': {
+        if (frame.thread_id === activeThreadId) {
+          const t =
+            frame.telemetry ??
+            (frame.message as unknown as KvCacheTelemetry | undefined);
+          if (t && typeof t.cache_hit_ratio_bps === 'number') {
+            latestKvTelemetry = t;
+          }
+        }
+        break;
+      }
       case 'resync': {
         if (lastGlobalSeq === 0) {
           void refreshThreadsAndSelect();
         }
         void refreshInbox();
         void refreshWork();
+        void refreshPendingProposals();
         break;
       }
       case 'ping':
@@ -545,7 +615,12 @@
       }
 
       try {
-        await Promise.all([refreshThreadsAndSelect(), refreshInbox(), refreshWork()]);
+        await Promise.all([
+          refreshThreadsAndSelect(),
+          refreshInbox(),
+          refreshWork(),
+          refreshPendingProposals(),
+        ]);
       } catch {
         // handled by bannerError
       }
@@ -607,12 +682,12 @@
       </button>
     </div>
 
-    <!-- Desktop & Drawer Primary Workspace Tabs (Chat | Inbox | Work) -->
-    <nav class="grid grid-cols-3 gap-1 px-2 pb-3" aria-label="Workspace sections">
+    <!-- Desktop & Drawer Primary Workspace Tabs (Chat | Inbox | Work | Atlas) -->
+    <nav class="grid grid-cols-4 gap-1 px-2 pb-3" aria-label="Workspace sections">
       <button
         type="button"
         data-testid="sidebar-tab-chat"
-        class="touch-target flex flex-col items-center justify-center rounded-xl border text-xs font-medium transition {activeTab === 'chat'
+        class="touch-target flex flex-col items-center justify-center rounded-xl border px-1 text-[11px] font-medium transition {activeTab === 'chat'
           ? 'border-teal-400/60 bg-teal-500/15 text-teal-100'
           : 'border-slate-800 bg-slate-900/50 text-slate-300 hover:border-slate-700'}"
         onclick={() => switchTab('chat')}
@@ -622,7 +697,7 @@
       <button
         type="button"
         data-testid="sidebar-tab-inbox"
-        class="touch-target relative flex flex-col items-center justify-center rounded-xl border text-xs font-medium transition {activeTab === 'inbox'
+        class="touch-target relative flex flex-col items-center justify-center rounded-xl border px-1 text-[11px] font-medium transition {activeTab === 'inbox'
           ? 'border-teal-400/60 bg-teal-500/15 text-teal-100'
           : 'border-slate-800 bg-slate-900/50 text-slate-300 hover:border-slate-700'}"
         onclick={() => switchTab('inbox')}
@@ -640,7 +715,7 @@
       <button
         type="button"
         data-testid="sidebar-tab-work"
-        class="touch-target relative flex flex-col items-center justify-center rounded-xl border text-xs font-medium transition {activeTab === 'work'
+        class="touch-target relative flex flex-col items-center justify-center rounded-xl border px-1 text-[11px] font-medium transition {activeTab === 'work'
           ? 'border-teal-400/60 bg-teal-500/15 text-teal-100'
           : 'border-slate-800 bg-slate-900/50 text-slate-300 hover:border-slate-700'}"
         onclick={() => switchTab('work')}
@@ -652,6 +727,24 @@
             class="mt-0.5 rounded-full bg-sky-400 px-1.5 text-[10px] font-bold text-slate-950"
           >
             {activeWorkCount}
+          </span>
+        {/if}
+      </button>
+      <button
+        type="button"
+        data-testid="sidebar-tab-atlas"
+        class="touch-target relative flex flex-col items-center justify-center rounded-xl border px-1 text-[11px] font-medium transition {activeTab === 'atlas'
+          ? 'border-teal-400/60 bg-teal-500/15 text-teal-100'
+          : 'border-slate-800 bg-slate-900/50 text-slate-300 hover:border-slate-700'}"
+        onclick={() => switchTab('atlas')}
+      >
+        <span>Atlas</span>
+        {#if pendingMemoryProposals > 0}
+          <span
+            data-testid="atlas-badge-count"
+            class="mt-0.5 rounded-full bg-amber-400 px-1.5 text-[10px] font-bold text-slate-950"
+          >
+            {pendingMemoryProposals}
           </span>
         {/if}
       </button>
@@ -692,8 +785,8 @@
     </div>
 
     <div class="border-t border-slate-800/80 px-3 pt-2.5 text-[11px] text-slate-400">
-      <div>Sprint 2 · Draft-Before-Send</div>
-      <div class="text-slate-500">DAG Workers · admitter excluded</div>
+      <div>Sprint 3 · Memory, Compaction &amp; Atlas</div>
+      <div class="text-slate-500">100ms Wheel · admitter excluded</div>
     </div>
   </aside>
 
@@ -729,12 +822,19 @@
           <div class="truncate text-[11px] text-slate-400">
             BLAKE3 payload-bound · {pendingApprovalCount} pending
           </div>
-        {:else}
+        {:else if activeTab === 'work'}
           <div class="truncate text-sm font-semibold text-slate-100">
             Work · Dynamic Task DAG
           </div>
           <div class="truncate text-[11px] text-slate-400">
             {activeWorkCount} active · isolated agy/pi workers
+          </div>
+        {:else}
+          <div class="truncate text-sm font-semibold text-slate-100">
+            Atlas · Memory, Timing &amp; Tools
+          </div>
+          <div class="truncate text-[11px] text-slate-400">
+            Bi-temporal graph · 100ms wheel · {pendingMemoryProposals} proposals
           </div>
         {/if}
       </div>
@@ -758,7 +858,11 @@
         <button
           type="button"
           class="touch-target shrink-0 rounded-xl border border-slate-700/80 bg-[#121721] px-2.5 text-xs font-medium text-slate-200 hover:border-teal-400/60"
-          onclick={() => (activeTab === 'inbox' ? refreshInbox() : refreshWork())}
+          onclick={() => {
+            if (activeTab === 'inbox') void refreshInbox();
+            else if (activeTab === 'work') void refreshWork();
+            else void atlasViewRef?.refreshActiveSubTab();
+          }}
         >
           Refresh
         </button>
@@ -840,8 +944,50 @@
           limits={workLimits}
           onRefresh={refreshWork}
         />
+      {:else if activeTab === 'atlas'}
+        <AtlasView
+          bind:this={atlasViewRef}
+          {activeThreadId}
+          onPendingProposalsChange={(count) => {
+            pendingMemoryProposals = count;
+          }}
+          onThreadContextChanged={(ctx) => {
+            threadContext = ctx;
+            latestKvTelemetry = ctx.telemetry;
+          }}
+        />
       {:else}
         <div class="mx-auto flex w-full max-w-3xl flex-col gap-3 py-4">
+          {#if latestKvTelemetry}
+            <div
+              data-testid="kv-cache-pill"
+              class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800/80 bg-[#10151f]/90 px-3 py-1.5 text-[11px] text-slate-300"
+            >
+              <div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono">
+                <span class="font-semibold text-teal-300">
+                  KV Cache {(latestKvTelemetry.cache_hit_ratio_bps / 100).toFixed(0)}%
+                </span>
+                <span class="text-slate-400">
+                  T0:{latestKvTelemetry.tier0_tokens} T1:{latestKvTelemetry.tier1_tokens} T2:{latestKvTelemetry.tier2_tokens} T3:{latestKvTelemetry.tier3_tokens}
+                </span>
+                {#if threadContext}
+                  <span class="text-slate-500">
+                    tools:{threadContext.mounted_tools.length} · compact:{threadContext.compaction_nodes.length}
+                  </span>
+                {/if}
+              </div>
+              {#if activeThreadId}
+                <button
+                  type="button"
+                  data-testid="chat-compact-btn"
+                  class="touch-target rounded-lg border border-slate-700/80 bg-slate-900/70 px-3 text-xs font-medium text-slate-200 hover:border-teal-400/60"
+                  onclick={() => void handleCompactChatThread()}
+                >
+                  Compact
+                </button>
+              {/if}
+            </div>
+          {/if}
           {#if bannerError}
             <div
               class="flex items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200"
@@ -1052,7 +1198,7 @@
         <button
           type="button"
           data-testid="tab-work"
-          class="touch-target flex items-center justify-center gap-1.5 rounded-xl text-xs font-semibold transition {activeTab === 'work'
+          class="touch-target flex items-center justify-center gap-1 rounded-xl px-1 text-xs font-semibold transition {activeTab === 'work'
             ? 'bg-teal-500/15 text-teal-200 ring-1 ring-teal-400/40'
             : 'text-slate-400 hover:text-slate-200'}"
           aria-current={activeTab === 'work' ? 'page' : undefined}
@@ -1062,6 +1208,23 @@
           {#if activeWorkCount > 0}
             <span class="rounded-full bg-sky-400 px-1.5 py-0.5 text-[10px] font-bold leading-none text-slate-950">
               {activeWorkCount}
+            </span>
+          {/if}
+        </button>
+
+        <button
+          type="button"
+          data-testid="tab-atlas"
+          class="touch-target flex items-center justify-center gap-1 rounded-xl px-1 text-xs font-semibold transition {activeTab === 'atlas'
+            ? 'bg-teal-500/15 text-teal-200 ring-1 ring-teal-400/40'
+            : 'text-slate-400 hover:text-slate-200'}"
+          aria-current={activeTab === 'atlas' ? 'page' : undefined}
+          onclick={() => switchTab('atlas')}
+        >
+          <span>Atlas</span>
+          {#if pendingMemoryProposals > 0}
+            <span class="rounded-full bg-amber-400 px-1.5 py-0.5 text-[10px] font-bold leading-none text-slate-950">
+              {pendingMemoryProposals}
             </span>
           {/if}
         </button>

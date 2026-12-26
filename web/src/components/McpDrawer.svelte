@@ -86,26 +86,29 @@
 
 {#if open}
   <div
-    class="fixed inset-0 z-50 flex items-end justify-center bg-black/65 backdrop-blur-xs sm:items-center p-2 sm:p-4"
+    class="fixed inset-0 z-50 flex items-end justify-center bg-black/65 backdrop-blur-xs sm:items-center p-3 sm:p-4"
     role="dialog"
     aria-modal="true"
     aria-label="MCP Connectors"
+    data-testid="mcp-drawer-modal"
   >
     <div
+      data-testid="mcp-drawer-panel"
       class="flex max-h-[85dvh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-700/70 bg-[#111620] shadow-2xl"
     >
-      <div class="flex items-center justify-between gap-2 border-b border-slate-700/60 px-4 py-3">
-        <div class="min-w-0">
+      <div class="flex items-start justify-between gap-3 border-b border-slate-700/60 px-4 py-3.5 sm:items-center sm:px-5">
+        <div class="min-w-0 flex-1 pr-1">
           <h2 class="truncate text-sm font-semibold text-slate-100">
             {readOnlyMode ? 'Read-Only MCP Mesh' : 'MCP Mesh (Draft-Before-Send)'}
           </h2>
-          <p class="text-xs text-slate-400">
+          <p class="mt-0.5 text-xs text-slate-400 break-words">
             14 permitted servers · W2 writes stage Inbox drafts · <span class="text-rose-300">admitter excluded (3 layers)</span>
           </p>
         </div>
         <button
           type="button"
-          class="touch-target rounded-lg border border-slate-700 px-3 text-xs text-slate-200 hover:bg-slate-800"
+          data-testid="mcp-drawer-close-btn"
+          class="touch-target shrink-0 mr-1 rounded-lg border border-slate-700 px-3.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
           onclick={onClose}
         >
           Close

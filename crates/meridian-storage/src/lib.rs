@@ -8,9 +8,11 @@ use meridian_kernel::{
     ToolCallRecord, TurnRecord,
 };
 use meridian_types::{
-    ApprovalState, BudgetEnvelope, BudgetUsage, CallId, CasHash, EdgeCondition, EventActor,
+    ApprovalState, BudgetEnvelope, BudgetUsage, CadenceId, CadenceRecord, CadenceSpec, CallId,
+    CasHash, CasPointerStub, CompactionId, CompactionNode, EdgeCondition, EventActor,
     EventEnvelope, EventId, EventPayload, HarnessKind, LeaseId, MessageId, ModelTier, NodeId,
-    NodeKind, NotificationId, NotificationUrgency, OutboxIntentId, OutboxState, SecurityLayer,
+    NodeKind, NotificationId, NotificationUrgency, OutboxIntentId, OutboxState, ProactiveRunId,
+    ProactiveRunRecord, SecurityLayer, SentinelId, SentinelRecord, SentinelSnooze, SentinelSpec,
     ThreadId, TimestampMs, ToolState, TraceId, TurnId, TurnState, WorkerState,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
@@ -24,6 +26,7 @@ use thiserror::Error;
 
 const INITIAL_SCHEMA_SQL: &str = include_str!("../../../migrations/0001_initial.sql");
 const SPRINT2_SCHEMA_SQL: &str = include_str!("../../../migrations/0002_sprint2.sql");
+const SPRINT3_SCHEMA_SQL: &str = include_str!("../../../migrations/0003_sprint3.sql");
 const READER_POOL_SIZE: usize = 8;
 
 #[derive(Debug, Error)]
@@ -190,6 +193,34 @@ impl Storage {
         Ok((bytes, media_type))
     }
 
+    /// Resolves a full 64-char hex BLAKE3 digest or an unambiguous `>= 8`-char hex prefix from `cas_blobs`.
+    pub fn resolve_cas_prefix(&self, hex_prefix: &str) -> Result<Option<CasHash>, StorageError> {
+        let clean = hex_prefix.trim().to_ascii_lowercase();
+        if clean.len() == 64 {
+            if let Ok(h) = CasHash::from_hex(&clean) {
+                if self.cas.exists(&h) {
+                    return Ok(Some(h));
+                }
+            }
+        }
+        let like_pat = format!("{clean}%");
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT blake3_hex FROM cas_blobs WHERE blake3_hex LIKE ?1 ORDER BY blake3_hex ASC LIMIT 2",
+            )?;
+            let matches = stmt
+                .query_map(params![like_pat], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            if matches.len() == 1 {
+                let h = CasHash::from_hex(&matches[0])
+                    .map_err(|e| StorageError::CorruptRow(format!("cas_hash: {e}")))?;
+                Ok(Some(h))
+            } else {
+                Ok(None)
+            }
+        })
+    }
+
     /// Atomically appends events, causal DAG edges, and synchronous transactional projections
     /// inside a single `BEGIN IMMEDIATE ... COMMIT` transaction.
     pub fn commit_events(&self, events: &[EventEnvelope]) -> Result<(), StorageError> {
@@ -326,6 +357,7 @@ impl Storage {
              DELETE FROM task_edges;
              DELETE FROM task_nodes;
              DELETE FROM security_violations;
+             DELETE FROM compaction_nodes;
              DELETE FROM tool_calls;
              DELETE FROM messages;
              DELETE FROM turns;
@@ -344,10 +376,12 @@ impl Storage {
         let mut all_turns = Vec::new();
         let mut all_messages = Vec::new();
         let mut all_tool_calls = Vec::new();
+        let mut all_compactions = Vec::new();
         for th in &threads {
             all_turns.extend(self.list_turns(th.thread_id)?);
             all_messages.extend(self.list_messages(th.thread_id)?);
             all_tool_calls.extend(self.list_tool_calls_for_thread(th.thread_id)?);
+            all_compactions.extend(self.list_compaction_nodes(th.thread_id)?);
         }
         let violations = self.list_security_violations()?;
         let outbox_intents = self.list_outbox_intents(None)?;
@@ -362,6 +396,7 @@ impl Storage {
             turns: Vec<TurnRecord>,
             messages: Vec<MessageRecord>,
             tool_calls: Vec<ToolCallRecord>,
+            compactions: Vec<CompactionNode>,
             outbox_intents: Vec<OutboxIntentRecord>,
             capability_leases: Vec<CapabilityLeaseRecord>,
             task_nodes: Vec<TaskNodeRecord>,
@@ -374,6 +409,7 @@ impl Storage {
             turns: all_turns,
             messages: all_messages,
             tool_calls: all_tool_calls,
+            compactions: all_compactions,
             outbox_intents,
             capability_leases,
             task_nodes,
@@ -389,11 +425,11 @@ impl Storage {
         self.with_reader(|conn| {
             let sql = if include_archived {
                 "SELECT thread_id, title, default_tier, harness_kind, external_conv_id, mounted_tools_json,
-                        active_turn_id, last_stream_seq, created_at_ms, updated_at_ms, archived
+                        mounted_skills_json, active_turn_id, last_stream_seq, created_at_ms, updated_at_ms, archived
                  FROM threads ORDER BY thread_id ASC"
             } else {
                 "SELECT thread_id, title, default_tier, harness_kind, external_conv_id, mounted_tools_json,
-                        active_turn_id, last_stream_seq, created_at_ms, updated_at_ms, archived
+                        mounted_skills_json, active_turn_id, last_stream_seq, created_at_ms, updated_at_ms, archived
                  FROM threads WHERE archived = 0 ORDER BY updated_at_ms DESC, thread_id DESC"
             };
             let mut stmt = conn.prepare(sql)?;
@@ -406,11 +442,12 @@ impl Storage {
                         row.get::<_, String>(3)?,
                         row.get::<_, Option<String>>(4)?,
                         row.get::<_, String>(5)?,
-                        row.get::<_, Option<String>>(6)?,
-                        row.get::<_, i64>(7)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, Option<String>>(7)?,
                         row.get::<_, i64>(8)?,
                         row.get::<_, i64>(9)?,
                         row.get::<_, i64>(10)?,
+                        row.get::<_, i64>(11)?,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -423,6 +460,7 @@ impl Storage {
                 harness_s,
                 ext_conv,
                 mounted_json,
+                skills_json,
                 active_turn_s,
                 last_stream_seq,
                 created_at_ms,
@@ -435,6 +473,7 @@ impl Storage {
                 let default_tier: ModelTier = serde_json::from_str(&format!("\"{tier_s}\""))?;
                 let harness_kind: HarnessKind = serde_json::from_str(&format!("\"{harness_s}\""))?;
                 let mounted_tools: Vec<String> = serde_json::from_str(&mounted_json)?;
+                let mounted_skills: Vec<String> = serde_json::from_str(&skills_json)?;
                 let active_turn_id = match active_turn_s {
                     Some(s) => Some(
                         TurnId::from_str(&s)
@@ -449,6 +488,7 @@ impl Storage {
                     harness_kind,
                     external_conversation_id: ext_conv,
                     mounted_tools,
+                    mounted_skills,
                     active_turn_id,
                     last_stream_seq: last_stream_seq as u64,
                     last_event_id: None,
@@ -1220,6 +1260,450 @@ impl Storage {
         let mode: String = conn.query_row("PRAGMA journal_mode;", [], |row| row.get(0))?;
         Ok(mode)
     }
+
+    // =========================================================================
+    // Sprint 3: Compaction Nodes, Cadences, Sentinels, Snoozes & Timing Wheel
+    // =========================================================================
+
+    pub fn list_compaction_nodes(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<Vec<CompactionNode>, StorageError> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT compaction_id, thread_id, parent_compaction_id, span_start_seq, span_end_seq,
+                        summary_cas_hash, summary_text, pointer_stubs_json, tokens_before, tokens_after, created_at_ms
+                 FROM compaction_nodes WHERE thread_id = ?1 ORDER BY created_at_ms ASC, compaction_id ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![thread_id.to_string()], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, i64>(8)?,
+                        r.get::<_, i64>(9)?,
+                        r.get::<_, i64>(10)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut out = Vec::with_capacity(rows.len());
+            for (
+                cid_s,
+                tid_s,
+                parent_s,
+                s_start,
+                s_end,
+                cas_s,
+                summary_text,
+                stubs_json,
+                tok_before,
+                tok_after,
+                created_at_ms,
+            ) in rows
+            {
+                let pointer_stubs: Vec<CasPointerStub> =
+                    serde_json::from_str(&stubs_json).unwrap_or_default();
+                out.push(CompactionNode {
+                    compaction_id: CompactionId::from_str(&cid_s)
+                        .map_err(|e| StorageError::CorruptRow(format!("compaction_id: {e}")))?,
+                    thread_id: ThreadId::from_str(&tid_s)
+                        .map_err(|e| StorageError::CorruptRow(format!("thread_id: {e}")))?,
+                    parent_compaction_id: match parent_s {
+                        Some(s) => Some(CompactionId::from_str(&s).map_err(|e| {
+                            StorageError::CorruptRow(format!("parent_compaction_id: {e}"))
+                        })?),
+                        None => None,
+                    },
+                    span_start_seq: s_start.max(0) as u64,
+                    span_end_seq: s_end.max(0) as u64,
+                    summary_cas_hash: CasHash::from_hex(&cas_s)
+                        .map_err(|e| StorageError::CorruptRow(format!("summary_cas_hash: {e}")))?,
+                    summary_text,
+                    pointer_stubs,
+                    tokens_before: tok_before.max(0) as u64,
+                    tokens_after: tok_after.max(0) as u64,
+                    created_at_ms,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn upsert_cadence(
+        &self,
+        spec: &CadenceSpec,
+        next_fire_at_ms: Option<TimestampMs>,
+        last_run_at_ms: Option<TimestampMs>,
+        last_status: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let spec_json = serde_json::to_string(spec)?;
+        let conn = self.writer.lock().expect("writer mutex poisoned");
+        conn.execute(
+            "INSERT INTO schedules (cadence_id, name, spec_json, enabled, next_fire_at_ms, last_run_at_ms, last_status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(cadence_id) DO UPDATE SET
+               name = excluded.name,
+               spec_json = excluded.spec_json,
+               enabled = excluded.enabled,
+               next_fire_at_ms = excluded.next_fire_at_ms,
+               last_run_at_ms = COALESCE(excluded.last_run_at_ms, schedules.last_run_at_ms),
+               last_status = COALESCE(excluded.last_status, schedules.last_status)",
+            params![
+                spec.id.to_string(),
+                spec.name,
+                spec_json,
+                if spec.enabled { 1i64 } else { 0i64 },
+                next_fire_at_ms,
+                last_run_at_ms,
+                last_status,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_cadences(&self) -> Result<Vec<CadenceRecord>, StorageError> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT spec_json, enabled, next_fire_at_ms, last_run_at_ms, last_status
+                 FROM schedules ORDER BY name ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut out = Vec::with_capacity(rows.len());
+            for (spec_json, enabled, next_fire, last_run, last_status) in rows {
+                let mut spec: CadenceSpec = serde_json::from_str(&spec_json)?;
+                spec.enabled = enabled != 0;
+                out.push(CadenceRecord {
+                    spec,
+                    next_fire_at_ms: next_fire,
+                    last_run_at_ms: last_run,
+                    last_status,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn get_cadence(&self, id: CadenceId) -> Result<Option<CadenceRecord>, StorageError> {
+        self.with_reader(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT spec_json, enabled, next_fire_at_ms, last_run_at_ms, last_status
+                     FROM schedules WHERE cadence_id = ?1",
+                    params![id.to_string()],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, Option<i64>>(2)?,
+                            r.get::<_, Option<i64>>(3)?,
+                            r.get::<_, Option<String>>(4)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            match row {
+                Some((spec_json, enabled, next_fire, last_run, last_status)) => {
+                    let mut spec: CadenceSpec = serde_json::from_str(&spec_json)?;
+                    spec.enabled = enabled != 0;
+                    Ok(Some(CadenceRecord {
+                        spec,
+                        next_fire_at_ms: next_fire,
+                        last_run_at_ms: last_run,
+                        last_status,
+                    }))
+                }
+                None => Ok(None),
+            }
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_sentinel(
+        &self,
+        spec: &SentinelSpec,
+        watermark_json: &str,
+        consecutive_hits: u32,
+        cooldown_until_ms: TimestampMs,
+        next_poll_at_ms: Option<TimestampMs>,
+        stage1_polls: u64,
+        stage2_triggers: u64,
+        last_poll_at_ms: Option<TimestampMs>,
+        last_summary: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let spec_json = serde_json::to_string(spec)?;
+        let conn = self.writer.lock().expect("writer mutex poisoned");
+        conn.execute(
+            "INSERT INTO sentinels
+             (sentinel_id, name, spec_json, enabled, watermark_json, consecutive_hits, cooldown_until_ms,
+              next_poll_at_ms, stage1_polls, stage2_triggers, last_poll_at_ms, last_summary)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(sentinel_id) DO UPDATE SET
+               name = excluded.name,
+               spec_json = excluded.spec_json,
+               enabled = excluded.enabled,
+               watermark_json = excluded.watermark_json,
+               consecutive_hits = excluded.consecutive_hits,
+               cooldown_until_ms = excluded.cooldown_until_ms,
+               next_poll_at_ms = excluded.next_poll_at_ms,
+               stage1_polls = excluded.stage1_polls,
+               stage2_triggers = excluded.stage2_triggers,
+               last_poll_at_ms = COALESCE(excluded.last_poll_at_ms, sentinels.last_poll_at_ms),
+               last_summary = COALESCE(excluded.last_summary, sentinels.last_summary)",
+            params![
+                spec.id.to_string(),
+                spec.name,
+                spec_json,
+                if spec.enabled { 1i64 } else { 0i64 },
+                watermark_json,
+                consecutive_hits as i64,
+                cooldown_until_ms,
+                next_poll_at_ms,
+                stage1_polls as i64,
+                stage2_triggers as i64,
+                last_poll_at_ms,
+                last_summary,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_sentinels(&self, now_ms: TimestampMs) -> Result<Vec<SentinelRecord>, StorageError> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT sentinel_id, spec_json, enabled, watermark_json, consecutive_hits,
+                        cooldown_until_ms, next_poll_at_ms, stage1_polls, stage2_triggers,
+                        last_poll_at_ms, last_summary
+                 FROM sentinels ORDER BY name ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, Option<i64>>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, i64>(8)?,
+                        r.get::<_, Option<i64>>(9)?,
+                        r.get::<_, Option<String>>(10)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let mut snooze_stmt = conn.prepare(
+                "SELECT MAX(snoozed_until_ms) FROM sentinel_snoozes
+                 WHERE sentinel_id = ?1 AND dedup_key IS NULL AND snoozed_until_ms > ?2",
+            )?;
+
+            let mut out = Vec::with_capacity(rows.len());
+            for (
+                sid_s,
+                spec_json,
+                enabled,
+                wm,
+                hits,
+                cool_until,
+                next_poll,
+                s1,
+                s2,
+                last_poll,
+                last_summary,
+            ) in rows
+            {
+                let mut spec: SentinelSpec = serde_json::from_str(&spec_json)?;
+                spec.enabled = enabled != 0;
+                let snoozed_until_ms: Option<i64> = snooze_stmt
+                    .query_row(params![sid_s, now_ms], |r| r.get(0))
+                    .optional()?
+                    .flatten();
+                out.push(SentinelRecord {
+                    spec,
+                    watermark_json: wm,
+                    consecutive_hits: hits.max(0) as u32,
+                    cooldown_until_ms: cool_until,
+                    next_poll_at_ms: next_poll,
+                    stage1_polls: s1.max(0) as u64,
+                    stage2_triggers: s2.max(0) as u64,
+                    last_poll_at_ms: last_poll,
+                    last_summary,
+                    snoozed_until_ms,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn get_sentinel(
+        &self,
+        id: SentinelId,
+        now_ms: TimestampMs,
+    ) -> Result<Option<SentinelRecord>, StorageError> {
+        let all = self.list_sentinels(now_ms)?;
+        Ok(all.into_iter().find(|s| s.spec.id == id))
+    }
+
+    pub fn upsert_sentinel_snooze(&self, snooze: &SentinelSnooze) -> Result<(), StorageError> {
+        let conn = self.writer.lock().expect("writer mutex poisoned");
+        conn.execute(
+            "INSERT INTO sentinel_snoozes (snooze_key, sentinel_id, dedup_key, snoozed_until_ms, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(snooze_key) DO UPDATE SET snoozed_until_ms = excluded.snoozed_until_ms",
+            params![
+                snooze.snooze_key,
+                snooze.sentinel_id.to_string(),
+                snooze.dedup_key,
+                snooze.snoozed_until_ms,
+                snooze.created_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_proactive_run(&self, run: &ProactiveRunRecord) -> Result<(), StorageError> {
+        let conn = self.writer.lock().expect("writer mutex poisoned");
+        conn.execute(
+            "INSERT INTO proactive_runs
+             (run_id, source_kind, source_id, source_name, dry_run, triggered_stage2, status,
+              summary, cost_microdollars, started_at_ms, finished_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                run.run_id.to_string(),
+                run.source_kind,
+                run.source_id,
+                run.source_name,
+                if run.dry_run { 1i64 } else { 0i64 },
+                if run.triggered_stage2 { 1i64 } else { 0i64 },
+                run.status,
+                run.summary,
+                run.cost_microdollars as i64,
+                run.started_at_ms,
+                run.finished_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_proactive_runs(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<ProactiveRunRecord>, StorageError> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT run_id, source_kind, source_id, source_name, dry_run, triggered_stage2,
+                        status, summary, cost_microdollars, started_at_ms, finished_at_ms
+                 FROM proactive_runs ORDER BY started_at_ms DESC LIMIT ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![limit as i64], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, i64>(8)?,
+                        r.get::<_, i64>(9)?,
+                        r.get::<_, i64>(10)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut out = Vec::with_capacity(rows.len());
+            for (rid_s, sk, sid, sname, dr, s2, st, sum, cost, start_ms, end_ms) in rows {
+                out.push(ProactiveRunRecord {
+                    run_id: ProactiveRunId::from_str(&rid_s)
+                        .map_err(|e| StorageError::CorruptRow(format!("run_id: {e}")))?,
+                    source_kind: sk,
+                    source_id: sid,
+                    source_name: sname,
+                    dry_run: dr != 0,
+                    triggered_stage2: s2 != 0,
+                    status: st,
+                    summary: sum,
+                    cost_microdollars: cost.max(0) as u64,
+                    started_at_ms: start_ms,
+                    finished_at_ms: end_ms,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn upsert_wheel_timer(
+        &self,
+        timer_key: &str,
+        kind: &str,
+        target_id: &str,
+        fire_at_ms: TimestampMs,
+        payload_json: &str,
+        now_ms: TimestampMs,
+    ) -> Result<(), StorageError> {
+        let conn = self.writer.lock().expect("writer mutex poisoned");
+        conn.execute(
+            "INSERT INTO timing_wheel_timers (timer_key, kind, target_id, fire_at_ms, payload_json, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(timer_key) DO UPDATE SET
+               kind = excluded.kind,
+               target_id = excluded.target_id,
+               fire_at_ms = excluded.fire_at_ms,
+               payload_json = excluded.payload_json",
+            params![timer_key, kind, target_id, fire_at_ms, payload_json, now_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_wheel_timer(&self, timer_key: &str) -> Result<(), StorageError> {
+        let conn = self.writer.lock().expect("writer mutex poisoned");
+        conn.execute(
+            "DELETE FROM timing_wheel_timers WHERE timer_key = ?1",
+            params![timer_key],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_wheel_timers(
+        &self,
+    ) -> Result<Vec<(String, String, String, TimestampMs, String)>, StorageError> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT timer_key, kind, target_id, fire_at_ms, payload_json
+                 FROM timing_wheel_timers ORDER BY fire_at_ms ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
 }
 
 fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
@@ -1256,6 +1740,21 @@ fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
         conn.execute_batch(SPRINT2_SCHEMA_SQL)?;
         conn.execute(
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (2, 0)",
+            [],
+        )?;
+    }
+    let has_v3: bool = conn
+        .query_row(
+            "SELECT 1 FROM schema_migrations WHERE version = 3",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if !has_v3 {
+        conn.execute_batch(SPRINT3_SCHEMA_SQL)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (3, 0)",
             [],
         )?;
     }
@@ -2312,7 +2811,111 @@ fn apply_projection_tx(tx: &Transaction<'_>, ev: &EventEnvelope) -> Result<(), S
             )?;
         }
 
-        EventPayload::SteeringInjected { .. } | EventPayload::CriticVerdictRecorded { .. } => {}
+        EventPayload::ToolsMounted { tool_ids, .. } => {
+            if let Some(tid) = ev.thread_id {
+                let existing_json: Option<String> = tx
+                    .query_row(
+                        "SELECT mounted_tools_json FROM threads WHERE thread_id = ?1",
+                        params![tid.to_string()],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(cur_json) = existing_json {
+                    let mut list: Vec<String> = serde_json::from_str(&cur_json).unwrap_or_default();
+                    for tool_id in tool_ids {
+                        if !list.iter().any(|x| x == tool_id) {
+                            list.push(tool_id.clone());
+                        }
+                    }
+                    tx.execute(
+                        "UPDATE threads SET mounted_tools_json = ?1, updated_at_ms = ?2 WHERE thread_id = ?3",
+                        params![
+                            serde_json::to_string(&list)?,
+                            ev.occurred_at_ms,
+                            tid.to_string()
+                        ],
+                    )?;
+                }
+            }
+        }
+
+        EventPayload::SkillLoaded { skill_id, .. } => {
+            if let Some(tid) = ev.thread_id {
+                let existing_json: Option<String> = tx
+                    .query_row(
+                        "SELECT mounted_skills_json FROM threads WHERE thread_id = ?1",
+                        params![tid.to_string()],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(cur_json) = existing_json {
+                    let mut list: Vec<String> = serde_json::from_str(&cur_json).unwrap_or_default();
+                    if !list.iter().any(|x| x == skill_id) {
+                        list.push(skill_id.clone());
+                    }
+                    tx.execute(
+                        "UPDATE threads SET mounted_skills_json = ?1, updated_at_ms = ?2 WHERE thread_id = ?3",
+                        params![
+                            serde_json::to_string(&list)?,
+                            ev.occurred_at_ms,
+                            tid.to_string()
+                        ],
+                    )?;
+                }
+            }
+        }
+
+        EventPayload::ContextCompacted {
+            compaction_id,
+            parent_compaction_id,
+            span_start_seq,
+            span_end_seq,
+            compaction_cas_hash,
+            summary_text,
+            pointer_stubs_json,
+            tokens_before,
+            tokens_after,
+        } => {
+            if let Some(tid) = ev.thread_id {
+                ensure_cas_meta_tx(
+                    tx,
+                    compaction_cas_hash,
+                    "application/json",
+                    summary_text.len(),
+                    ev.occurred_at_ms,
+                )?;
+                tx.execute(
+                    "INSERT INTO compaction_nodes
+                     (compaction_id, thread_id, parent_compaction_id, span_start_seq, span_end_seq,
+                      summary_cas_hash, created_at_ms, tokens_before, tokens_after, summary_text, pointer_stubs_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    params![
+                        compaction_id.to_string(),
+                        tid.to_string(),
+                        parent_compaction_id.map(|p| p.to_string()),
+                        *span_start_seq as i64,
+                        *span_end_seq as i64,
+                        compaction_cas_hash.to_hex(),
+                        ev.occurred_at_ms,
+                        *tokens_before as i64,
+                        *tokens_after as i64,
+                        summary_text,
+                        pointer_stubs_json,
+                    ],
+                )?;
+            }
+        }
+
+        EventPayload::SteeringInjected { .. }
+        | EventPayload::CriticVerdictRecorded { .. }
+        | EventPayload::MemoryClaimRecorded { .. }
+        | EventPayload::MemoryClaimPinned { .. }
+        | EventPayload::MemoryProposalSubmitted { .. }
+        | EventPayload::MemoryProposalDecided { .. }
+        | EventPayload::CadenceUpserted { .. }
+        | EventPayload::CadenceFired { .. }
+        | EventPayload::SentinelUpserted { .. }
+        | EventPayload::SentinelEvaluated { .. } => {}
     }
 
     Ok(())
@@ -2355,6 +2958,7 @@ mod tests {
                 budget: BudgetEnvelope::default(),
                 device_id: "iphone".into(),
                 harness_override: None,
+                context: meridian_kernel::TurnContextBundle::default(),
             },
             11_000,
         )
@@ -2550,6 +3154,7 @@ mod tests {
                     budget: BudgetEnvelope::default(),
                     device_id: "desktop".into(),
                     harness_override: None,
+                    context: meridian_kernel::TurnContextBundle::default(),
                 },
                 2_000,
             )

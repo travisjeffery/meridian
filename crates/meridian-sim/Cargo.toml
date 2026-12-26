@@ -6,8 +6,11 @@ license.workspace = true
 
 [dependencies]
 clap.workspace = true
+jiff.workspace = true
 meridian-kernel.workspace = true
 meridian-mcp.workspace = true
+meridian-memory.workspace = true
+meridian-notify.workspace = true
 meridian-storage.workspace = true
 meridian-types.workspace = true
 serde.workspace = true

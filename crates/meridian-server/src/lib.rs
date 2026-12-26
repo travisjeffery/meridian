@@ -1,10 +1,12 @@
 pub mod runtime;
+pub mod sprint3;
 pub mod webauthn;
 
 pub use runtime::{
     RuntimeError, RuntimeHandle, StandaloneToolErrorKind, StandaloneToolOutcome, StreamFrame,
     WorkSnapshot,
 };
+pub use sprint3::{AtlasServices, WakeBudgetSnapshot};
 pub use webauthn::{
     RegistrationFinishRequest, RegistrationStartResponse, StepUpFinishRequest,
     StepUpFinishResponse, StepUpStartResponse, WebAuthnError, WebAuthnManager,
@@ -172,6 +174,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/mcp/servers/{server}/tools", get(get_mcp_tools))
         .route("/mcp/call", post(post_mcp_call))
         .route("/cas/{hash}", get(get_cas_blob));
+    let api = sprint3::attach_sprint3_routes(api);
 
     Router::new()
         .nest("/api/v1", api)

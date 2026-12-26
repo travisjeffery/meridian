@@ -4,7 +4,8 @@ pub mod webpush;
 
 pub use dbus::{DbusNotifier, DbusOutcome};
 pub use policy::{
-    DeliveryPlan, NotificationPolicyEngine, NotificationRequest, PresenceState, is_in_quiet_hours,
+    DeliveryPlan, NotificationPolicyEngine, NotificationRequest, PendingEscalation, PresenceState,
+    is_in_quiet_hours,
 };
 pub use webpush::{PushSubscriptionTarget, WebPushClient, WebPushError, WebPushPayload};
 
@@ -67,6 +68,65 @@ impl NotificationRouter {
         self.presence.lock().expect("presence lock").clone()
     }
 
+    pub fn snooze_source(&self, source_id: impl Into<String>, until_ms: TimestampMs) {
+        self.policy
+            .lock()
+            .expect("policy lock")
+            .snooze_source(source_id, until_ms);
+    }
+
+    pub fn mute_dedup_key(&self, dedup_key: impl Into<String>, until_ms: TimestampMs) {
+        self.policy
+            .lock()
+            .expect("policy lock")
+            .mute_dedup_key(dedup_key, until_ms);
+    }
+
+    pub fn acknowledge_escalation(&self, dedup_key: &str) -> bool {
+        self.policy
+            .lock()
+            .expect("policy lock")
+            .acknowledge_escalation(dedup_key)
+    }
+
+    /// Dispatches any unacknowledged desktop P1 notifications whose 90s escalation timer elapsed
+    /// directly to iPhone Web Push endpoints.
+    pub async fn flush_due_escalations(
+        &self,
+        subscriptions: &[PushSubscriptionTarget],
+        now_ms: TimestampMs,
+    ) -> usize {
+        let due = self
+            .policy
+            .lock()
+            .expect("policy lock")
+            .take_due_escalations(now_ms);
+        let mut sent = 0usize;
+        for req in due {
+            if subscriptions.is_empty() {
+                continue;
+            }
+            let payload = WebPushPayload {
+                title: format!("Escalated: {}", req.title),
+                body: req.body,
+                urgency: req.urgency.as_str().to_string(),
+                route: req.route.unwrap_or_else(|| "/inbox".to_string()),
+                tag: req.dedup_key,
+            };
+            for sub in subscriptions {
+                if self
+                    .webpush
+                    .send_push(sub, &payload, req.urgency)
+                    .await
+                    .is_ok()
+                {
+                    sent += 1;
+                }
+            }
+        }
+        sent
+    }
+
     /// Evaluates priority policy & quiet hours, then dispatches across D-Bus and Web Push.
     pub async fn dispatch(
         &self,
@@ -116,7 +176,9 @@ impl NotificationRouter {
             }
         }
 
-        let status = if plan.deferred_quiet_hours {
+        let status = if plan.suppressed_snoozed {
+            "suppressed_snoozed".to_string()
+        } else if plan.deferred_quiet_hours {
             "deferred_quiet_hours".to_string()
         } else if plan.rate_limited_collapsed {
             "rate_limited_collapsed".to_string()

@@ -6,7 +6,7 @@ export type HarnessKind =
   | 'direct_http'
   | 'mock';
 export type ModelTier = 't0_fast' | 't1_balanced' | 't2_deep' | 't3_verifier';
-export type AppTab = 'chat' | 'inbox' | 'work';
+export type AppTab = 'chat' | 'inbox' | 'work' | 'atlas';
 
 export type TurnState =
   | 'queued'
@@ -360,6 +360,7 @@ export interface StreamFrame {
     | 'notification'
     | 'security_violation'
     | 'thread_updated'
+    | 'kv_telemetry'
     | 'resync'
     | 'ping';
   global_seq?: number;
@@ -386,4 +387,336 @@ export interface StreamFrame {
   rule?: string;
   server?: string;
   tool?: string;
+  telemetry?: KvCacheTelemetry;
+}
+
+// =============================================================================
+// Sprint 3: Atlas (Bi-Temporal Memory, Compaction/KV-Cache, Progressive Tools,
+// Proactive Cadences/Sentinels & MCP Health)
+// =============================================================================
+
+export type EntityKind =
+  | 'person'
+  | 'project'
+  | 'service'
+  | 'repository'
+  | 'preference'
+  | 'commitment'
+  | 'system'
+  | 'concept';
+
+export type MemorySourceKind =
+  | 'user_asserted'
+  | 'tool_observed'
+  | 'inferred'
+  | 'untrusted_turn'
+  | 'mcp_import';
+
+export type MemoryProposalStatus = 'pending' | 'approved' | 'rejected';
+
+export interface MemoryEntity {
+  entity_id: string;
+  kind: EntityKind;
+  canonical_name: string;
+  aliases: string[];
+  merged_into_id: string | null;
+  created_at_ms: number;
+}
+
+export interface MemoryClaim {
+  claim_id: string;
+  entity_id: string;
+  entity_name: string;
+  entity_kind: EntityKind;
+  predicate: string;
+  content_text: string;
+  source_kind: MemorySourceKind;
+  source_event_id: string;
+  supersedes_claim_id: string | null;
+  confidence_bps: number;
+  salience: number;
+  decay_lambda: number;
+  pinned: boolean;
+  access_count: number;
+  last_accessed_ms: number;
+  valid_from_ms: number;
+  valid_to_ms: number | null;
+  tx_from_ms: number;
+  tx_to_ms: number | null;
+}
+
+export interface MemoryEdge {
+  edge_id: string;
+  from_entity_id: string;
+  relation: string;
+  to_entity_id: string;
+  weight: number;
+  source_event_id: string;
+  valid_from_ms: number;
+  valid_to_ms: number | null;
+  tx_from_ms: number;
+  tx_to_ms: number | null;
+}
+
+export interface MemoryEpisode {
+  episode_id: string;
+  thread_id: string | null;
+  summary_text: string;
+  cas_hash: string;
+  started_at_ms: number;
+  ended_at_ms: number;
+}
+
+export interface MemoryProposal {
+  proposal_id: string;
+  thread_id: string | null;
+  turn_id: string | null;
+  source_event_id: string | null;
+  source_kind: MemorySourceKind;
+  entity_name: string;
+  entity_kind: EntityKind;
+  predicate: string;
+  content_text: string;
+  confidence_bps: number;
+  valid_from_ms: number;
+  valid_to_ms: number | null;
+  supersedes_claim_id: string | null;
+  status: MemoryProposalStatus;
+  review_note: string | null;
+  approved_claim_id: string | null;
+  created_at_ms: number;
+  reviewed_at_ms: number | null;
+}
+
+export interface MemorySearchHit {
+  claim: MemoryClaim;
+  rrf_score: number;
+  vec_score: number;
+  bm25_score: number;
+  graph_score: number;
+  salience_score: number;
+  final_score: number;
+}
+
+export interface MemorySearchResponse {
+  hits: MemorySearchHit[];
+  as_of_valid_ms: number;
+  as_of_tx_ms: number;
+  latency_ms: number;
+  embedder_backend: string;
+  indexed_vectors: number;
+}
+
+export interface MemoryGraphSnapshot {
+  entities: MemoryEntity[];
+  claims: MemoryClaim[];
+  edges: MemoryEdge[];
+  episodes: MemoryEpisode[];
+  embedder_backend: string;
+  indexed_vectors: number;
+}
+
+export interface ConsolidationReport {
+  duplicates_reinforced: number;
+  claims_superseded: number;
+  conflicts_staged_for_review: number;
+  claims_decayed: number;
+  ran_at_ms: number;
+}
+
+export interface CasPointerStub {
+  cas_hash: string;
+  turn_seq: number;
+  source_label: string;
+  bytes: number;
+  summary: string;
+}
+
+export interface CompactionNode {
+  compaction_id: string;
+  thread_id: string;
+  parent_compaction_id: string | null;
+  span_start_seq: number;
+  span_end_seq: number;
+  summary_cas_hash: string;
+  summary_text: string;
+  pointer_stubs: CasPointerStub[];
+  tokens_before: number;
+  tokens_after: number;
+  created_at_ms: number;
+}
+
+export interface KvCacheTelemetry {
+  prefix_hash_t0: string | null;
+  prefix_hash_t1: string | null;
+  prefix_hash_t2: string | null;
+  tier0_tokens: number;
+  tier1_tokens: number;
+  tier2_tokens: number;
+  tier3_tokens: number;
+  total_input_tokens: number;
+  cached_input_tokens: number;
+  cache_hit_ratio_bps: number;
+  t0_cache_hit: boolean;
+  t1_cache_hit: boolean;
+  t2_cache_hit: boolean;
+}
+
+export interface ThreadContextResponse {
+  thread_id: string;
+  mounted_tools: string[];
+  mounted_skills: string[];
+  compaction_nodes: CompactionNode[];
+  telemetry: KvCacheTelemetry;
+  tier0_max_tokens: number;
+}
+
+export interface ToolSummary {
+  tool_id: string;
+  server: string;
+  name: string;
+  description: string;
+  capability: CapabilityClass;
+  estimated_tokens: number;
+  mounted: boolean;
+}
+
+export interface SkillSummary {
+  skill_id: string;
+  title: string;
+  description: string;
+  tags: string[];
+  estimated_tokens: number;
+  loaded: boolean;
+}
+
+export interface ServerDirectoryEntry {
+  name: string;
+  scope: string;
+  classes: string;
+}
+
+export interface CatalogToolsResponse {
+  tools: ToolSummary[];
+  server_directory: ServerDirectoryEntry[];
+  tier0_tokens: number;
+  tier0_max_tokens: number;
+  admitter_excluded: boolean;
+}
+
+export type ScheduleExpr =
+  | { kind: 'cron'; expr: string }
+  | { kind: 'interval_secs'; secs: number }
+  | { kind: 'one_shot'; at_ms: number };
+
+export interface CadenceSpec {
+  id: string;
+  name: string;
+  schedule: ScheduleExpr;
+  timezone: string;
+  jitter_max_secs: number;
+  quiet_hours_policy: 'defer' | 'run_silent' | 'bypass';
+  objective_template: string;
+  default_tier: ModelTier;
+  urgency: string;
+  enabled: boolean;
+}
+
+export interface CadenceRecord {
+  spec: CadenceSpec;
+  next_fire_at_ms: number | null;
+  last_run_at_ms: number | null;
+  last_status: string | null;
+}
+
+export interface SentinelSpec {
+  id: string;
+  name: string;
+  poll_interval_secs: number;
+  probe:
+    | { kind: 'mcp_read_query'; server: string; tool: string; args_json: string }
+    | { kind: 'local_metric'; metric_name: string };
+  predicate: Record<string, unknown>;
+  dedup_key_path: string | null;
+  min_consecutive_matches: number;
+  cooldown_secs: number;
+  urgency: string;
+  enabled: boolean;
+}
+
+export interface SentinelRecord {
+  spec: SentinelSpec;
+  watermark_json: string;
+  consecutive_hits: number;
+  cooldown_until_ms: number;
+  next_poll_at_ms: number | null;
+  stage1_polls: number;
+  stage2_triggers: number;
+  last_poll_at_ms: number | null;
+  last_summary: string | null;
+  snoozed_until_ms: number | null;
+}
+
+export interface TimingWheelStats {
+  tick_ms: number;
+  current_time_ms: number;
+  active_timers: number;
+  l0_count: number;
+  l1_count: number;
+  l2_count: number;
+  l3_count: number;
+  overflow_count: number;
+  next_fire_at_ms: number | null;
+}
+
+export interface WakeBudgetSnapshot {
+  wakes_last_hour: number;
+  max_wakes_per_hour: number;
+  stage2_last_hour: number;
+  max_stage2_per_hour: number;
+  daily_cost_microdollars: number;
+  max_daily_cost_microdollars: number;
+}
+
+export interface ProactiveRunRecord {
+  run_id: string;
+  source_kind: string;
+  source_id: string;
+  source_name: string;
+  dry_run: boolean;
+  triggered_stage2: boolean;
+  status: string;
+  summary: string;
+  cost_microdollars: number;
+  started_at_ms: number;
+  finished_at_ms: number;
+}
+
+export interface McpTokenHealth {
+  token_path: string;
+  file_exists: boolean;
+  token_loaded: boolean;
+  permissions_ok_0600: boolean;
+  mode_octal: string | null;
+  modified_at_ms: number | null;
+  age_hours: number | null;
+  expiry_status: string;
+}
+
+export interface McpServerHealthRow {
+  name: string;
+  allowed: boolean;
+  reachable: boolean;
+  available_permits: number;
+  max_permits: number;
+  cached_tool_count: number;
+  error: string | null;
+}
+
+export interface McpHealthResponse {
+  base_url: string;
+  read_only_mode: boolean;
+  admitter_excluded_layers: number;
+  token_health: McpTokenHealth;
+  servers: McpServerHealthRow[];
 }

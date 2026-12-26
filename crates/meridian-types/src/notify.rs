@@ -37,8 +37,12 @@ pub struct NotificationPolicyConfig {
     #[serde(default = "default_quiet_end_minute")]
     pub quiet_end_minute: u8,
     /// UTC offset in minutes for local quiet-hours evaluation (e.g. -300 = America/Toronto EST).
+    /// Used when `timezone` is None.
     #[serde(default = "default_tz_offset_minutes")]
     pub timezone_offset_minutes: i32,
+    /// Optional IANA timezone (e.g. `"America/Toronto"`) resolved via `jiff` for DST-accurate quiet hours.
+    #[serde(default)]
+    pub timezone: Option<String>,
     /// Seconds without desktop heartbeat/input before desktop is considered idle.
     #[serde(default = "default_idle_secs")]
     pub desktop_idle_threshold_secs: u64,
@@ -65,6 +69,7 @@ impl Default for NotificationPolicyConfig {
             quiet_end_hour: 7,
             quiet_end_minute: 30,
             timezone_offset_minutes: -300,
+            timezone: None,
             desktop_idle_threshold_secs: 60,
             escalation_delay_secs: 90,
             max_pushes_per_source_per_hour: 3,

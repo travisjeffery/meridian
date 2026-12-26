@@ -6,16 +6,16 @@ pub use outbox::{ApprovedOutboxDispatch, ReconcileProbeRequest, run_read_after_w
 
 use meridian_types::{
     CapabilityClass, CasHash, ConfigError, McpConfig, ReconcileOutcome, SecretScrubber,
-    SecurityLayer, canonicalize_json_str, is_forbidden_server, normalize_server_name,
+    SecurityLayer, TimestampMs, canonicalize_json_str, is_forbidden_server, normalize_server_name,
 };
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::sync::Semaphore;
 use url::Url;
@@ -78,6 +78,29 @@ pub struct McpServerStatus {
     pub read_only_enforced: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpTokenHealth {
+    pub token_path: String,
+    pub file_exists: bool,
+    pub token_loaded: bool,
+    pub permissions_ok_0600: bool,
+    pub mode_octal: Option<String>,
+    pub modified_at_ms: Option<TimestampMs>,
+    pub age_hours: Option<u64>,
+    pub expiry_status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpServerHealthRow {
+    pub name: String,
+    pub allowed: bool,
+    pub reachable: bool,
+    pub available_permits: usize,
+    pub max_permits: usize,
+    pub cached_tool_count: usize,
+    pub error: Option<String>,
+}
+
 /// Streamable HTTP `mcp-mux` client enforcing:
 /// - 3-layer `admitter` exclusion (Layer 1: Config/Boot, Layer 2: Transport URL, Layer 3: Tool-Call)
 /// - Per-MCP-server concurrency cap (`PER_MCP_SERVER_SLOTS = 4`)
@@ -86,6 +109,8 @@ pub struct McpServerStatus {
 #[derive(Clone)]
 pub struct McpMuxClient {
     base_url: Url,
+    token_path: PathBuf,
+    enforce_token_permissions: bool,
     allowed_servers: BTreeSet<String>,
     read_only_mode: bool,
     token: Option<Arc<SecretString>>,
@@ -147,6 +172,8 @@ impl McpMuxClient {
 
         Ok(Self {
             base_url,
+            token_path: cfg.token_path.clone(),
+            enforce_token_permissions: cfg.enforce_token_permissions,
             allowed_servers: cfg.allowed_servers.clone(),
             read_only_mode: cfg.read_only_mode,
             token: token.map(Arc::new),
@@ -155,6 +182,81 @@ impl McpMuxClient {
             server_semaphores: Arc::new(RwLock::new(sems)),
             scrubber: Arc::new(scrubber),
         })
+    }
+
+    pub fn base_url_str(&self) -> &str {
+        self.base_url.as_str()
+    }
+
+    /// Inspects bearer token file hygiene and rotation age without ever reading or exposing secrets.
+    pub fn token_health(&self, now_ms: TimestampMs) -> McpTokenHealth {
+        let path_str = self.token_path.display().to_string();
+        let exists = self.token_path.exists();
+        if !exists {
+            return McpTokenHealth {
+                token_path: path_str,
+                file_exists: false,
+                token_loaded: self.token.is_some(),
+                permissions_ok_0600: false,
+                mode_octal: None,
+                modified_at_ms: None,
+                age_hours: None,
+                expiry_status: "missing".to_string(),
+            };
+        }
+
+        let meta = std::fs::metadata(&self.token_path).ok();
+        let (permissions_ok_0600, mode_octal) = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Some(ref m) = meta {
+                    let mode = m.permissions().mode() & 0o777;
+                    ((mode & 0o077) == 0, Some(format!("{mode:04o}")))
+                } else {
+                    (false, None)
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                (true, None)
+            }
+        };
+
+        let modified_at_ms = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|st| st.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as TimestampMs);
+        let age_hours =
+            modified_at_ms.map(|mt| (now_ms.saturating_sub(mt).max(0) as u64) / 3_600_000);
+
+        let expiry_status = if !permissions_ok_0600 && self.enforce_token_permissions {
+            "insecure_permissions".to_string()
+        } else if !self.has_token() {
+            "empty".to_string()
+        } else if let Some(hrs) = age_hours {
+            if hrs >= 24 * 30 {
+                "rotation_recommended".to_string()
+            } else if hrs >= 24 * 21 {
+                "aging".to_string()
+            } else {
+                "healthy".to_string()
+            }
+        } else {
+            "healthy".to_string()
+        };
+
+        McpTokenHealth {
+            token_path: path_str,
+            file_exists: true,
+            token_loaded: self.has_token(),
+            permissions_ok_0600,
+            mode_octal,
+            modified_at_ms,
+            age_hours,
+            expiry_status,
+        }
     }
 
     pub fn has_token(&self) -> bool {

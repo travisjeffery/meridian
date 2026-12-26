@@ -1,11 +1,14 @@
 pub mod budget;
 pub mod canonical;
 pub mod config;
+pub mod context;
 pub mod dag;
 pub mod events;
 pub mod fsm;
 pub mod ids;
+pub mod memory;
 pub mod notify;
+pub mod proactive;
 pub mod scrub;
 
 pub use budget::{BudgetEnvelope, BudgetError, BudgetUsage};
@@ -15,7 +18,12 @@ pub use canonical::{
 };
 pub use config::{
     AuthConfig, ConfigError, DEFAULT_ALLOWED_SERVERS, FORBIDDEN_SERVERS, HarnessConfig, McpConfig,
-    MeridianConfig, ServerConfig, is_forbidden_server, normalize_server_name,
+    MemoryConfig, MeridianConfig, ProactiveConfig, ServerConfig, SkillsConfig, is_forbidden_server,
+    normalize_server_name,
+};
+pub use context::{
+    CasPointerStub, CompactionNode, KvCacheTelemetry, RecallCasMode, RecallCasRequest,
+    RecallCasResponse, SkillDocument, SkillSummary, ToolSummary,
 };
 pub use dag::{
     CapabilityMask, CriticIssue, CriticVerdict, DeadLetterResolution, EdgeCondition,
@@ -25,10 +33,20 @@ pub use dag::{
 pub use events::{EventActor, EventEnvelope, EventPayload, SecurityLayer};
 pub use fsm::{ApprovalState, OutboxState, ToolState, TurnState, WorkerState};
 pub use ids::{
-    CallId, CasHash, EventId, LeaseId, MessageId, NodeId, NotificationId, OutboxIntentId, ThreadId,
-    TimestampMs, TraceId, TurnId,
+    CadenceId, CallId, CasHash, ClaimId, CompactionId, EdgeId, EntityId, EpisodeId, EventId,
+    LeaseId, MessageId, NodeId, NotificationId, OutboxIntentId, ProactiveRunId, ProposalId,
+    SentinelId, ThreadId, TimestampMs, TraceId, TurnId,
+};
+pub use memory::{
+    ConsolidationReport, EntityKind, MemoryClaim, MemoryEdge, MemoryEntity, MemoryEpisode,
+    MemoryProposal, MemoryProposalStatus, MemorySearchHit, MemorySourceKind,
 };
 pub use notify::{NotificationPolicyConfig, NotificationUrgency};
+pub use proactive::{
+    CadenceRecord, CadenceSpec, MisfirePolicy, ProactiveRunRecord, QuietHoursPolicy, ScheduleExpr,
+    SentinelPredicate, SentinelProbeKind, SentinelRecord, SentinelSnooze, SentinelSpec,
+    WakeBudgetConfig,
+};
 pub use scrub::SecretScrubber;
 
 use serde::{Deserialize, Serialize};

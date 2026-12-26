@@ -2,9 +2,11 @@ use crate::budget::{BudgetEnvelope, BudgetUsage};
 use crate::dag::{CriticVerdict, EdgeCondition, ModelFamily, NodeKind};
 use crate::fsm::{ApprovalState, OutboxState, ToolState, TurnState, WorkerState};
 use crate::ids::{
-    CallId, CasHash, EventId, LeaseId, MessageId, NodeId, NotificationId, OutboxIntentId, ThreadId,
-    TimestampMs, TraceId, TurnId,
+    CadenceId, CallId, CasHash, ClaimId, CompactionId, EntityId, EventId, LeaseId, MessageId,
+    NodeId, NotificationId, OutboxIntentId, ProposalId, SentinelId, ThreadId, TimestampMs, TraceId,
+    TurnId,
 };
+use crate::memory::{EntityKind, MemorySourceKind};
 use crate::notify::NotificationUrgency;
 use crate::{CapabilityClass, HarnessKind, ModelTier};
 use serde::{Deserialize, Serialize};
@@ -270,6 +272,97 @@ pub enum EventPayload {
         rule: String,
         layer: SecurityLayer,
     },
+    // =========================================================================
+    // Sprint 3: Lossless Compaction, Progressive Tools/Skills, Memory & Proactive
+    // =========================================================================
+    ContextCompacted {
+        compaction_id: CompactionId,
+        parent_compaction_id: Option<CompactionId>,
+        span_start_seq: u64,
+        span_end_seq: u64,
+        compaction_cas_hash: CasHash,
+        summary_text: String,
+        pointer_stubs_json: String,
+        tokens_before: u64,
+        tokens_after: u64,
+    },
+    ToolsMounted {
+        turn_id: Option<TurnId>,
+        tool_ids: Vec<String>,
+        reason: String,
+    },
+    SkillLoaded {
+        turn_id: Option<TurnId>,
+        skill_id: String,
+    },
+    MemoryClaimRecorded {
+        claim_id: ClaimId,
+        entity_id: EntityId,
+        entity_name: String,
+        entity_kind: EntityKind,
+        predicate: String,
+        content_text: String,
+        source_kind: MemorySourceKind,
+        supersedes_claim_id: Option<ClaimId>,
+        confidence_bps: u16,
+        valid_from_ms: TimestampMs,
+        valid_to_ms: Option<TimestampMs>,
+    },
+    MemoryClaimPinned {
+        claim_id: ClaimId,
+        pinned: bool,
+    },
+    MemoryProposalSubmitted {
+        proposal_id: ProposalId,
+        turn_id: Option<TurnId>,
+        entity_name: String,
+        entity_kind: EntityKind,
+        predicate: String,
+        content_text: String,
+        source_kind: MemorySourceKind,
+        confidence_bps: u16,
+        valid_from_ms: TimestampMs,
+        valid_to_ms: Option<TimestampMs>,
+        supersedes_claim_id: Option<ClaimId>,
+    },
+    MemoryProposalDecided {
+        proposal_id: ProposalId,
+        approved: bool,
+        approved_claim_id: Option<ClaimId>,
+        note: Option<String>,
+    },
+    CadenceUpserted {
+        cadence_id: CadenceId,
+        name: String,
+        spec_json: String,
+        enabled: bool,
+        next_fire_at_ms: Option<TimestampMs>,
+    },
+    CadenceFired {
+        cadence_id: CadenceId,
+        name: String,
+        scheduled_for_ms: TimestampMs,
+        dry_run: bool,
+        status: String,
+        summary: String,
+    },
+    SentinelUpserted {
+        sentinel_id: SentinelId,
+        name: String,
+        spec_json: String,
+        enabled: bool,
+        next_poll_at_ms: Option<TimestampMs>,
+    },
+    SentinelEvaluated {
+        sentinel_id: SentinelId,
+        name: String,
+        stage2_invoked: bool,
+        consecutive_hits: u32,
+        dedup_key: String,
+        urgency: NotificationUrgency,
+        dry_run: bool,
+        summary: String,
+    },
 }
 
 impl EventPayload {
@@ -301,6 +394,17 @@ impl EventPayload {
             Self::CapabilityLeaseRevoked { .. } => "capability_lease_revoked",
             Self::NotificationDispatched { .. } => "notification_dispatched",
             Self::SecurityPolicyViolation { .. } => "security_policy_violation",
+            Self::ContextCompacted { .. } => "context_compacted",
+            Self::ToolsMounted { .. } => "tools_mounted",
+            Self::SkillLoaded { .. } => "skill_loaded",
+            Self::MemoryClaimRecorded { .. } => "memory_claim_recorded",
+            Self::MemoryClaimPinned { .. } => "memory_claim_pinned",
+            Self::MemoryProposalSubmitted { .. } => "memory_proposal_submitted",
+            Self::MemoryProposalDecided { .. } => "memory_proposal_decided",
+            Self::CadenceUpserted { .. } => "cadence_upserted",
+            Self::CadenceFired { .. } => "cadence_fired",
+            Self::SentinelUpserted { .. } => "sentinel_upserted",
+            Self::SentinelEvaluated { .. } => "sentinel_evaluated",
         }
     }
 }

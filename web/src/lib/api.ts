@@ -1,15 +1,32 @@
 import type {
   ApprovalsListResponse,
+  CadenceRecord,
+  CatalogToolsResponse,
+  CompactionNode,
+  ConsolidationReport,
+  EntityKind,
   HarnessKind,
   HealthResponse,
+  McpHealthResponse,
   McpServerStatus,
   McpToolInfo,
+  MemoryClaim,
+  MemoryGraphSnapshot,
+  MemoryProposal,
+  MemorySearchResponse,
   OutboxIntentRecord,
+  ProactiveRunRecord,
+  ScheduleExpr,
+  SentinelRecord,
+  SkillSummary,
   StepUpAssertionPayload,
   StepUpRequiredError,
   StreamFrame,
+  ThreadContextResponse,
   ThreadDetailResponse,
   ThreadSummary,
+  TimingWheelStats,
+  WakeBudgetSnapshot,
   WebAuthnCredentialRecord,
   WorkResponse,
 } from './types';
@@ -413,6 +430,270 @@ export async function callMcpTool(
       arguments: argumentsJson,
     }),
   });
+}
+
+// =============================================================================
+// Sprint 3: Atlas (Bi-Temporal Memory, Compaction, Progressive Tools & Proactive)
+// =============================================================================
+
+export async function searchMemory(params: {
+  q: string;
+  asOfValidMs?: number | null;
+  asOfTxMs?: number | null;
+  limit?: number;
+}): Promise<MemorySearchResponse> {
+  const qs = new URLSearchParams();
+  qs.set('q', params.q);
+  if (params.asOfValidMs != null) qs.set('as_of_valid_ms', String(params.asOfValidMs));
+  if (params.asOfTxMs != null) qs.set('as_of_tx_ms', String(params.asOfTxMs));
+  if (params.limit != null) qs.set('limit', String(params.limit));
+  return apiFetch<MemorySearchResponse>(`/api/v1/memory/search?${qs.toString()}`);
+}
+
+export async function getMemoryGraph(params?: {
+  asOfValidMs?: number | null;
+  asOfTxMs?: number | null;
+  includeSuperseded?: boolean;
+}): Promise<{ snapshot: MemoryGraphSnapshot; as_of_valid_ms: number; as_of_tx_ms: number }> {
+  const qs = new URLSearchParams();
+  if (params?.asOfValidMs != null) qs.set('as_of_valid_ms', String(params.asOfValidMs));
+  if (params?.asOfTxMs != null) qs.set('as_of_tx_ms', String(params.asOfTxMs));
+  if (params?.includeSuperseded) qs.set('include_superseded', 'true');
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return apiFetch(`/api/v1/memory/graph${suffix}`);
+}
+
+export async function createMemoryClaim(payload: {
+  entity_name: string;
+  entity_kind: EntityKind;
+  predicate: string;
+  content_text: string;
+  pinned?: boolean;
+}): Promise<MemoryClaim> {
+  const res = await apiFetch<{ claim: MemoryClaim }>('/api/v1/memory/claims', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  return res.claim;
+}
+
+export async function pinMemoryClaim(claimId: string, pinned: boolean): Promise<MemoryClaim> {
+  const res = await apiFetch<{ claim: MemoryClaim }>(
+    `/api/v1/memory/claims/${encodeURIComponent(claimId)}/pin`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ pinned }),
+    },
+  );
+  return res.claim;
+}
+
+export async function correctMemoryClaim(
+  claimId: string,
+  newContentText: string,
+  newPredicate?: string,
+): Promise<MemoryClaim> {
+  const res = await apiFetch<{ claim: MemoryClaim }>(
+    `/api/v1/memory/claims/${encodeURIComponent(claimId)}/correct`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        new_content_text: newContentText,
+        new_predicate: newPredicate,
+      }),
+    },
+  );
+  return res.claim;
+}
+
+export async function runMemoryConsolidation(): Promise<ConsolidationReport> {
+  const res = await apiFetch<{ report: ConsolidationReport }>('/api/v1/memory/consolidate', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+  return res.report;
+}
+
+export async function listMemoryProposals(): Promise<{
+  proposals: MemoryProposal[];
+  pending_count: number;
+}> {
+  return apiFetch('/api/v1/memory/proposals');
+}
+
+export async function approveMemoryProposal(
+  proposalId: string,
+  note?: string,
+): Promise<{ proposal: MemoryProposal; claim: MemoryClaim }> {
+  return apiFetch(`/api/v1/memory/proposals/${encodeURIComponent(proposalId)}/approve`, {
+    method: 'POST',
+    body: JSON.stringify({ note }),
+  });
+}
+
+export async function rejectMemoryProposal(
+  proposalId: string,
+  note?: string,
+): Promise<{ proposal: MemoryProposal }> {
+  return apiFetch(`/api/v1/memory/proposals/${encodeURIComponent(proposalId)}/reject`, {
+    method: 'POST',
+    body: JSON.stringify({ note }),
+  });
+}
+
+export async function importMcpMemory(stageAsProposals = true): Promise<{
+  report: {
+    source_server: string;
+    fetched_count: number;
+    imported_count: number;
+    skipped_duplicates: number;
+    gated_as_proposals: boolean;
+    read_only_verified: boolean;
+  };
+}> {
+  return apiFetch('/api/v1/memory/import-mcp', {
+    method: 'POST',
+    body: JSON.stringify({ stage_as_proposals: stageAsProposals }),
+  });
+}
+
+export async function getThreadContext(threadId: string): Promise<ThreadContextResponse> {
+  return apiFetch(`/api/v1/threads/${encodeURIComponent(threadId)}/context`);
+}
+
+export async function compactThread(
+  threadId: string,
+  force = true,
+): Promise<{ compacted: boolean; compaction_nodes: CompactionNode[] }> {
+  return apiFetch(`/api/v1/threads/${encodeURIComponent(threadId)}/compact`, {
+    method: 'POST',
+    body: JSON.stringify({ force }),
+  });
+}
+
+export async function mountThreadTools(
+  threadId: string,
+  toolIds: string[],
+): Promise<{ mounted_tools: string[]; monotonic: boolean }> {
+  return apiFetch(`/api/v1/threads/${encodeURIComponent(threadId)}/mount-tools`, {
+    method: 'POST',
+    body: JSON.stringify({ tool_ids: toolIds }),
+  });
+}
+
+export async function loadThreadSkill(
+  threadId: string,
+  skillId: string,
+): Promise<{ mounted_skills: string[] }> {
+  return apiFetch(`/api/v1/threads/${encodeURIComponent(threadId)}/load-skill`, {
+    method: 'POST',
+    body: JSON.stringify({ skill_id: skillId }),
+  });
+}
+
+export async function searchCatalogTools(params?: {
+  q?: string;
+  server?: string;
+  threadId?: string | null;
+}): Promise<CatalogToolsResponse> {
+  const qs = new URLSearchParams();
+  if (params?.q) qs.set('q', params.q);
+  if (params?.server) qs.set('server', params.server);
+  if (params?.threadId) qs.set('thread_id', params.threadId);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return apiFetch<CatalogToolsResponse>(`/api/v1/catalog/tools${suffix}`);
+}
+
+export async function listCatalogSkills(threadId?: string | null): Promise<SkillSummary[]> {
+  const qs = threadId ? `?thread_id=${encodeURIComponent(threadId)}` : '';
+  const data = await apiFetch<{ skills: SkillSummary[] }>(`/api/v1/catalog/skills${qs}`);
+  return data.skills;
+}
+
+export async function listCadences(): Promise<{
+  cadences: CadenceRecord[];
+  wheel: TimingWheelStats;
+  wake_budget: WakeBudgetSnapshot;
+}> {
+  return apiFetch('/api/v1/proactive/cadences');
+}
+
+export async function createCadence(payload: {
+  name: string;
+  schedule: ScheduleExpr;
+  timezone: string;
+  objective_template: string;
+  enabled: boolean;
+}): Promise<{ cadence: CadenceRecord }> {
+  return apiFetch('/api/v1/proactive/cadences', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function toggleCadence(cadenceId: string, enabled: boolean): Promise<void> {
+  await apiFetch(`/api/v1/proactive/cadences/${encodeURIComponent(cadenceId)}/toggle`, {
+    method: 'POST',
+    body: JSON.stringify({ enabled }),
+  });
+}
+
+export async function runCadence(
+  cadenceId: string,
+  dryRun: boolean,
+): Promise<{ run: ProactiveRunRecord }> {
+  return apiFetch(`/api/v1/proactive/cadences/${encodeURIComponent(cadenceId)}/run`, {
+    method: 'POST',
+    body: JSON.stringify({ dry_run: dryRun }),
+  });
+}
+
+export async function listSentinels(): Promise<{
+  sentinels: SentinelRecord[];
+  wheel: TimingWheelStats;
+  wake_budget: WakeBudgetSnapshot;
+}> {
+  return apiFetch('/api/v1/proactive/sentinels');
+}
+
+export async function toggleSentinel(sentinelId: string, enabled: boolean): Promise<void> {
+  await apiFetch(`/api/v1/proactive/sentinels/${encodeURIComponent(sentinelId)}/toggle`, {
+    method: 'POST',
+    body: JSON.stringify({ enabled }),
+  });
+}
+
+export async function runSentinel(
+  sentinelId: string,
+  dryRun: boolean,
+): Promise<{ run: ProactiveRunRecord; decision: Record<string, unknown> }> {
+  return apiFetch(`/api/v1/proactive/sentinels/${encodeURIComponent(sentinelId)}/run`, {
+    method: 'POST',
+    body: JSON.stringify({ dry_run: dryRun }),
+  });
+}
+
+export async function snoozeSentinel(
+  sentinelId: string,
+  durationSecs: number,
+  dedupKey?: string,
+): Promise<void> {
+  await apiFetch(`/api/v1/proactive/sentinels/${encodeURIComponent(sentinelId)}/snooze`, {
+    method: 'POST',
+    body: JSON.stringify({ duration_secs: durationSecs, dedup_key: dedupKey }),
+  });
+}
+
+export async function listProactiveRuns(): Promise<{
+  runs: ProactiveRunRecord[];
+  wheel: TimingWheelStats;
+  wake_budget: WakeBudgetSnapshot;
+}> {
+  return apiFetch('/api/v1/proactive/runs');
+}
+
+export async function getMcpHealth(): Promise<McpHealthResponse> {
+  return apiFetch('/api/v1/mcp/health');
 }
 
 // =============================================================================

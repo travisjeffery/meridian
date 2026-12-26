@@ -1,10 +1,22 @@
+pub mod compaction;
 pub mod context;
 pub mod dag;
 pub mod fsm;
 pub mod mailbox;
 pub mod policy;
+pub mod proactive;
+pub mod progressive;
+pub mod wheel;
 
-pub use context::{CompiledContext, HistoryEntry, MerkleContextBuilder};
+pub use compaction::{
+    CompactableTurnItem, CompactionPolicy, DEFAULT_PROTECT_RECENT_TOKENS,
+    DEFAULT_PROTECT_RECENT_TURNS, PlannedCompaction, estimate_tokens_str, execute_recall_cas,
+    normalize_cas_hash_query, plan_compaction,
+};
+pub use context::{
+    CompiledContext, ContextBudgetConfig, ContextBuildRequest, HistoryEntry, MerkleContextBuilder,
+    PrefixCacheCheckpoint,
+};
 pub use dag::{
     ReadinessStatus, TaskEdgeRecord, TaskNodeRecord, can_reach, collect_subtree_nodes,
     critical_path_lengths, evaluate_node_readiness, is_graph_acyclic,
@@ -17,16 +29,31 @@ pub use fsm::{
 };
 pub use mailbox::{DualLaneMailbox, LaneItem, MailboxError};
 pub use policy::{CapabilityGuard, CapabilityLeaseRecord, PolicyDecision, SecurityViolationInfo};
+pub use proactive::{
+    CronSchedule, MisfireDecision, ProactiveError, SentinelStage1Decision, SentinelWatermark,
+    WakeBudgetGuard, compute_next_cadence_fire_ms, default_seed_cadences, default_seed_sentinels,
+    deterministic_jitter_ms, evaluate_sentinel_stage1, next_quiet_hours_end_ms,
+    reconcile_cadence_misfire, validate_cadence_spec,
+};
+pub use progressive::{
+    CatalogToolEntry, PRE_MOUNT_MAX_TOKENS, PRE_MOUNT_MAX_TOOLS, ProgressiveLoadError,
+    ProgressiveToolCatalog, ServerDirectoryEntry, SkillRegistry, TIER0_MAX_TOKENS,
+    compact_server_directory, default_allowed_server_set, render_stage0_directory_block,
+};
+pub use wheel::{
+    ExpiredTimer, L0_SLOTS, L1_SLOTS, L2_SLOTS, L3_SLOTS, TimerToken, TimingWheel,
+    TimingWheelStats, WHEEL_TICK_MS,
+};
 
 use meridian_types::{
     ApprovalState, BudgetEnvelope, BudgetError, BudgetUsage, CallId, CapabilityClass,
-    CapabilityMask, CasHash, CriticVerdict, DEFAULT_ALLOWED_SERVERS, DeadLetterResolution,
-    EdgeCondition, EventActor, EventEnvelope, EventId, EventPayload, HarnessKind, LeaseId,
-    MAX_CRITIC_REVISIONS, MAX_WORKER_DEPTH, MessageId, ModelFamily, ModelTier, NodeId, NodeKind,
-    NotificationId, NotificationUrgency, OutboxIntentId, OutboxState, ReconcileOutcome,
-    SecurityLayer, ThreadId, TimestampMs, ToolState, TraceId, TurnId, TurnState, WorkerState,
-    canonicalize_json_str, derive_idempotency_key, is_forbidden_server, is_high_risk_action,
-    normalize_server_name,
+    CapabilityMask, CasHash, CasPointerStub, CompactionId, CompactionNode, CriticVerdict,
+    DEFAULT_ALLOWED_SERVERS, DeadLetterResolution, EdgeCondition, EventActor, EventEnvelope,
+    EventId, EventPayload, HarnessKind, KvCacheTelemetry, LeaseId, MAX_CRITIC_REVISIONS,
+    MAX_WORKER_DEPTH, MessageId, ModelFamily, ModelTier, NodeId, NodeKind, NotificationId,
+    NotificationUrgency, OutboxIntentId, OutboxState, ReconcileOutcome, SecurityLayer, ThreadId,
+    TimestampMs, ToolState, TraceId, TurnId, TurnState, WorkerState, canonicalize_json_str,
+    derive_idempotency_key, is_forbidden_server, is_high_risk_action, normalize_server_name,
 };
 use serde::{Deserialize, Serialize};
 use smallvec::{SmallVec, smallvec};
@@ -104,6 +131,10 @@ impl DeterministicRng {
     pub fn next_notification_id(&mut self, now_ms: TimestampMs) -> NotificationId {
         NotificationId::from_parts(now_ms.max(0) as u64, self.next_u128_80bit())
     }
+
+    pub fn next_compaction_id(&mut self, now_ms: TimestampMs) -> CompactionId {
+        CompactionId::from_parts(now_ms.max(0) as u64, self.next_u128_80bit())
+    }
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -176,6 +207,8 @@ pub struct ThreadRecord {
     pub harness_kind: HarnessKind,
     pub external_conversation_id: Option<String>,
     pub mounted_tools: Vec<String>,
+    #[serde(default)]
+    pub mounted_skills: Vec<String>,
     pub active_turn_id: Option<TurnId>,
     pub last_stream_seq: u64,
     pub last_event_id: Option<EventId>,
@@ -311,6 +344,7 @@ pub struct KernelState {
     pub threads: BTreeMap<ThreadId, ThreadRecord>,
     pub turns: BTreeMap<TurnId, TurnRecord>,
     pub messages: BTreeMap<ThreadId, Vec<MessageRecord>>,
+    pub compaction_nodes: BTreeMap<ThreadId, Vec<CompactionNode>>,
     pub tool_calls: BTreeMap<CallId, ToolCallRecord>,
     pub outbox_intents: BTreeMap<OutboxIntentId, OutboxIntentRecord>,
     pub capability_leases: BTreeMap<LeaseId, CapabilityLeaseRecord>,
@@ -333,6 +367,7 @@ impl KernelState {
             threads: BTreeMap::new(),
             turns: BTreeMap::new(),
             messages: BTreeMap::new(),
+            compaction_nodes: BTreeMap::new(),
             tool_calls: BTreeMap::new(),
             outbox_intents: BTreeMap::new(),
             capability_leases: BTreeMap::new(),
@@ -365,6 +400,7 @@ impl KernelState {
             threads: &'a BTreeMap<ThreadId, ThreadRecord>,
             turns: &'a BTreeMap<TurnId, TurnRecord>,
             messages: &'a BTreeMap<ThreadId, Vec<MessageRecord>>,
+            compaction_nodes: &'a BTreeMap<ThreadId, Vec<CompactionNode>>,
             tool_calls: &'a BTreeMap<CallId, ToolCallRecord>,
             outbox_intents: &'a BTreeMap<OutboxIntentId, OutboxIntentRecord>,
             capability_leases: &'a BTreeMap<LeaseId, CapabilityLeaseRecord>,
@@ -380,6 +416,7 @@ impl KernelState {
             threads: &self.threads,
             turns: &self.turns,
             messages: &self.messages,
+            compaction_nodes: &self.compaction_nodes,
             tool_calls: &self.tool_calls,
             outbox_intents: &self.outbox_intents,
             capability_leases: &self.capability_leases,
@@ -415,6 +452,28 @@ pub struct WorkGraphEdgeSpec {
     pub condition: EdgeCondition,
 }
 
+/// Pre-fetched deterministic context bundle supplied by the outer I/O shell on a live turn.
+/// Keeps `Kernel::step` 100% Sans-IO deterministic while ensuring pinned profile claims,
+/// bi-temporal memory snippets, mounted tool JSON schemas, and loaded skill docs flow into
+/// the exact prompt dispatched to the harness and recorded in CAS / telemetry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnContextBundle {
+    #[serde(default)]
+    pub pinned_profile_claims: Vec<String>,
+    #[serde(default)]
+    pub mounted_tool_schemas: Option<String>,
+    #[serde(default)]
+    pub loaded_skill_docs: Option<String>,
+    #[serde(default)]
+    pub retrieved_memory_snippets: Vec<String>,
+    #[serde(default)]
+    pub active_work_summary: Option<String>,
+    #[serde(default)]
+    pub context_budget: Option<ContextBudgetConfig>,
+    #[serde(default)]
+    pub prev_prefix_checkpoint: Option<PrefixCacheCheckpoint>,
+}
+
 #[derive(Debug, Clone)]
 pub enum KernelInput {
     CreateThread {
@@ -437,6 +496,7 @@ pub enum KernelInput {
         budget: BudgetEnvelope,
         device_id: String,
         harness_override: Option<HarnessKind>,
+        context: TurnContextBundle,
     },
     SteerTurn {
         thread_id: ThreadId,
@@ -677,6 +737,30 @@ pub enum KernelInput {
         thread_id: ThreadId,
         turn_id: TurnId,
     },
+    // =========================================================================
+    // Sprint 3: Lossless Compaction, Progressive Tools/Skills & Audit Events
+    // =========================================================================
+    MountThreadTools {
+        thread_id: ThreadId,
+        turn_id: Option<TurnId>,
+        tool_ids: Vec<String>,
+        reason: String,
+    },
+    LoadThreadSkill {
+        thread_id: ThreadId,
+        turn_id: Option<TurnId>,
+        skill_id: String,
+    },
+    CompactThreadContext {
+        thread_id: ThreadId,
+        force: bool,
+        policy: Option<CompactionPolicy>,
+    },
+    RecordSprint3Event {
+        thread_id: Option<ThreadId>,
+        actor: EventActor,
+        payload: EventPayload,
+    },
     CrashRecover,
 }
 
@@ -695,6 +779,8 @@ pub enum Effect {
         prefix_hash_t1: CasHash,
         prefix_hash_t2: CasHash,
         prompt_cas_hash: CasHash,
+        telemetry: KvCacheTelemetry,
+        prefix_checkpoint: PrefixCacheCheckpoint,
     },
     CancelScope {
         thread_id: ThreadId,
@@ -879,6 +965,7 @@ impl Kernel {
                 budget,
                 device_id,
                 harness_override,
+                context,
             } => {
                 if text.trim().is_empty() {
                     return Err(KernelError::InvalidInput(
@@ -939,12 +1026,24 @@ impl Kernel {
                     },
                 )?;
 
+                let latest_compaction = state
+                    .compaction_nodes
+                    .get(&thread_id)
+                    .and_then(|nodes| nodes.last())
+                    .cloned();
+                let compacted_up_to = latest_compaction
+                    .as_ref()
+                    .map(|c| c.span_end_seq)
+                    .unwrap_or(0);
+
                 let history: Vec<HistoryEntry> = state
                     .messages
                     .get(&thread_id)
                     .map(|msgs| {
                         msgs.iter()
-                            .filter(|m| m.message_id != message_id)
+                            .filter(|m| {
+                                m.message_id != message_id && m.stream_seq > compacted_up_to
+                            })
                             .map(|m| HistoryEntry {
                                 role: m.role.clone(),
                                 content: m.content_text.clone(),
@@ -953,14 +1052,27 @@ impl Kernel {
                     })
                     .unwrap_or_default();
 
-                let compiled = MerkleContextBuilder::build(
-                    &state.allowed_servers,
-                    &thread.mounted_tools,
-                    &history,
-                    &[],
-                    &text,
+                let ctx_req = ContextBuildRequest {
+                    allowed_servers: &state.allowed_servers,
+                    pinned_profile_claims: &context.pinned_profile_claims,
+                    mounted_tools: &thread.mounted_tools,
+                    mounted_tool_schemas: context.mounted_tool_schemas.as_deref(),
+                    loaded_skills: &thread.mounted_skills,
+                    loaded_skill_docs: context.loaded_skill_docs.as_deref(),
+                    latest_compaction: latest_compaction.as_ref(),
+                    history: &history,
+                    retrieved_memory_snippets: &context.retrieved_memory_snippets,
+                    active_work_summary: context.active_work_summary.as_deref(),
+                    steers: &[],
+                    current_user_message: &text,
                     now_ms,
+                    budget: context.context_budget.unwrap_or_default(),
+                };
+                let compiled = MerkleContextBuilder::build_v3(
+                    &ctx_req,
+                    context.prev_prefix_checkpoint.as_ref(),
                 );
+                let prefix_checkpoint = PrefixCacheCheckpoint::from_compiled(&compiled);
 
                 out.effects.push(Effect::PersistCasBlob {
                     hash: compiled.prompt_cas_hash,
@@ -1016,6 +1128,8 @@ impl Kernel {
                     prefix_hash_t1: compiled.prefix_hash_t1,
                     prefix_hash_t2: compiled.prefix_hash_t2,
                     prompt_cas_hash: compiled.prompt_cas_hash,
+                    telemetry: compiled.telemetry,
+                    prefix_checkpoint,
                 });
             }
 
@@ -1528,11 +1642,21 @@ impl Kernel {
                         .get(&thread_id)
                         .ok_or(KernelError::ThreadNotFound(thread_id))?
                         .clone();
+                    let latest_compaction = state
+                        .compaction_nodes
+                        .get(&thread_id)
+                        .and_then(|nodes| nodes.last())
+                        .cloned();
+                    let compacted_up_to = latest_compaction
+                        .as_ref()
+                        .map(|c| c.span_end_seq)
+                        .unwrap_or(0);
                     let history: Vec<HistoryEntry> = state
                         .messages
                         .get(&thread_id)
                         .map(|msgs| {
                             msgs.iter()
+                                .filter(|m| m.stream_seq > compacted_up_to)
                                 .map(|m| HistoryEntry {
                                     role: m.role.clone(),
                                     content: m.content_text.clone(),
@@ -1545,14 +1669,24 @@ impl Kernel {
                          Synthesize the answer for the user based on this tool output.",
                         tc.server, tc.tool_name, output_preview
                     );
-                    let compiled = MerkleContextBuilder::build(
-                        &state.allowed_servers,
-                        &thread.mounted_tools,
-                        &history,
-                        &turn.steering_directives,
-                        &tool_summary,
+                    let ctx_req = ContextBuildRequest {
+                        allowed_servers: &state.allowed_servers,
+                        pinned_profile_claims: &[],
+                        mounted_tools: &thread.mounted_tools,
+                        mounted_tool_schemas: None,
+                        loaded_skills: &thread.mounted_skills,
+                        loaded_skill_docs: None,
+                        latest_compaction: latest_compaction.as_ref(),
+                        history: &history,
+                        retrieved_memory_snippets: &[],
+                        active_work_summary: None,
+                        steers: &turn.steering_directives,
+                        current_user_message: &tool_summary,
                         now_ms,
-                    );
+                        budget: ContextBudgetConfig::default(),
+                    };
+                    let compiled = MerkleContextBuilder::build_v3(&ctx_req, None);
+                    let prefix_checkpoint = PrefixCacheCheckpoint::from_compiled(&compiled);
                     out.effects.push(Effect::RunHarnessStep {
                         thread_id,
                         turn_id,
@@ -1565,6 +1699,8 @@ impl Kernel {
                         prefix_hash_t1: compiled.prefix_hash_t1,
                         prefix_hash_t2: compiled.prefix_hash_t2,
                         prompt_cas_hash: compiled.prompt_cas_hash,
+                        telemetry: compiled.telemetry,
+                        prefix_checkpoint,
                     });
                 }
             }
@@ -3977,6 +4113,215 @@ impl Kernel {
                 }
             }
 
+            KernelInput::MountThreadTools {
+                thread_id,
+                turn_id,
+                tool_ids,
+                reason,
+            } => {
+                let thread = state
+                    .threads
+                    .get(&thread_id)
+                    .ok_or(KernelError::ThreadNotFound(thread_id))?
+                    .clone();
+                let trace_id = turn_id
+                    .and_then(|tid| state.turns.get(&tid).map(|t| t.trace_id))
+                    .unwrap_or_else(|| state.rng.next_trace_id(now_ms));
+                let parents: SmallVec<[EventId; 2]> = thread.last_event_id.into_iter().collect();
+
+                let mut clean_new = Vec::new();
+                for tid in &tool_ids {
+                    if is_forbidden_server(tid) {
+                        return Err(KernelError::InvalidInput(format!(
+                            "forbidden server in mount_tools: {tid}"
+                        )));
+                    }
+                    if let Some((srv, _)) = tid.split_once('.') {
+                        let norm = normalize_server_name(srv);
+                        if !state.allowed_servers.contains(&norm) && norm != "meridian" {
+                            return Err(KernelError::InvalidInput(format!(
+                                "server '{norm}' not in allowlist"
+                            )));
+                        }
+                    }
+                    if !thread.mounted_tools.iter().any(|x| x == tid)
+                        && !clean_new.iter().any(|x| x == tid)
+                    {
+                        clean_new.push(tid.clone());
+                    }
+                }
+
+                if !clean_new.is_empty() {
+                    emit(
+                        state,
+                        &mut out,
+                        Some(thread_id),
+                        trace_id,
+                        parents,
+                        now_ms,
+                        EventActor::System,
+                        EventPayload::ToolsMounted {
+                            turn_id,
+                            tool_ids: clean_new,
+                            reason,
+                        },
+                    )?;
+                }
+            }
+
+            KernelInput::LoadThreadSkill {
+                thread_id,
+                turn_id,
+                skill_id,
+            } => {
+                let thread = state
+                    .threads
+                    .get(&thread_id)
+                    .ok_or(KernelError::ThreadNotFound(thread_id))?
+                    .clone();
+                let clean = skill_id.trim().to_string();
+                if clean.is_empty() {
+                    return Err(KernelError::InvalidInput("skill_id cannot be empty".into()));
+                }
+                if !thread.mounted_skills.iter().any(|s| s == &clean) {
+                    let trace_id = turn_id
+                        .and_then(|tid| state.turns.get(&tid).map(|t| t.trace_id))
+                        .unwrap_or_else(|| state.rng.next_trace_id(now_ms));
+                    let parents: SmallVec<[EventId; 2]> =
+                        thread.last_event_id.into_iter().collect();
+                    emit(
+                        state,
+                        &mut out,
+                        Some(thread_id),
+                        trace_id,
+                        parents,
+                        now_ms,
+                        EventActor::System,
+                        EventPayload::SkillLoaded {
+                            turn_id,
+                            skill_id: clean,
+                        },
+                    )?;
+                }
+            }
+
+            KernelInput::CompactThreadContext {
+                thread_id,
+                force,
+                policy,
+            } => {
+                let thread = state
+                    .threads
+                    .get(&thread_id)
+                    .ok_or(KernelError::ThreadNotFound(thread_id))?
+                    .clone();
+                let parent_comp = state
+                    .compaction_nodes
+                    .get(&thread_id)
+                    .and_then(|v| v.last())
+                    .cloned();
+                let compacted_up_to = parent_comp.as_ref().map(|c| c.span_end_seq).unwrap_or(0);
+
+                let msgs: Vec<CompactableTurnItem> = state
+                    .messages
+                    .get(&thread_id)
+                    .map(|list| {
+                        list.iter()
+                            .filter(|m| m.stream_seq > compacted_up_to)
+                            .map(|m| CompactableTurnItem {
+                                turn_id: m.turn_id,
+                                stream_seq: m.stream_seq,
+                                role: m.role.clone(),
+                                source_label: m.model.clone().unwrap_or_else(|| m.role.clone()),
+                                content: m.content_text.clone(),
+                                cas_hash: m.content_cas_hash.unwrap_or_else(|| {
+                                    CasHash::from_bytes(m.content_text.as_bytes())
+                                }),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                // Protect any turn referenced by an active PendingReview Outbox Intent
+                let protected_turns: std::collections::HashSet<TurnId> = state
+                    .outbox_intents
+                    .values()
+                    .filter(|i| {
+                        i.thread_id == Some(thread_id)
+                            && i.approval_state == ApprovalState::PendingReview
+                    })
+                    .filter_map(|i| i.turn_id)
+                    .collect();
+
+                let compaction_id = state.rng.next_compaction_id(now_ms);
+                let pol = policy.unwrap_or_default();
+                if let Some(planned) = plan_compaction(
+                    thread_id,
+                    compaction_id,
+                    parent_comp.as_ref(),
+                    &msgs,
+                    &protected_turns,
+                    &pol,
+                    force,
+                    now_ms,
+                ) {
+                    // Persist raw message blobs for the compacted span into CAS so pointer stubs
+                    // are ALWAYS verbatim-recallable via meridian.recall_cas!
+                    for item in &msgs[..planned.kept_items_start_index] {
+                        out.effects.push(Effect::PersistCasBlob {
+                            hash: item.cas_hash,
+                            media_type: "text/plain; charset=utf-8".to_string(),
+                            bytes: item.content.as_bytes().to_vec(),
+                        });
+                    }
+                    let trace_id = state.rng.next_trace_id(now_ms);
+                    let parents: SmallVec<[EventId; 2]> =
+                        thread.last_event_id.into_iter().collect();
+                    let stubs_json = serde_json::to_string(&planned.node.pointer_stubs)
+                        .unwrap_or_else(|_| "[]".to_string());
+                    out.effects.push(Effect::PersistCasBlob {
+                        hash: planned.node.summary_cas_hash,
+                        media_type: "application/json".to_string(),
+                        bytes: planned.cas_blob_bytes,
+                    });
+                    emit(
+                        state,
+                        &mut out,
+                        Some(thread_id),
+                        trace_id,
+                        parents,
+                        now_ms,
+                        EventActor::System,
+                        EventPayload::ContextCompacted {
+                            compaction_id: planned.node.compaction_id,
+                            parent_compaction_id: planned.node.parent_compaction_id,
+                            span_start_seq: planned.node.span_start_seq,
+                            span_end_seq: planned.node.span_end_seq,
+                            compaction_cas_hash: planned.node.summary_cas_hash,
+                            summary_text: planned.node.summary_text,
+                            pointer_stubs_json: stubs_json,
+                            tokens_before: planned.node.tokens_before,
+                            tokens_after: planned.node.tokens_after,
+                        },
+                    )?;
+                }
+            }
+
+            KernelInput::RecordSprint3Event {
+                thread_id,
+                actor,
+                payload,
+            } => {
+                let trace_id = state.rng.next_trace_id(now_ms);
+                let parents: SmallVec<[EventId; 2]> = thread_id
+                    .and_then(|tid| state.threads.get(&tid).and_then(|t| t.last_event_id))
+                    .into_iter()
+                    .collect();
+                emit(
+                    state, &mut out, thread_id, trace_id, parents, now_ms, actor, payload,
+                )?;
+            }
+
             KernelInput::CrashRecover => {
                 // 1. Recover active task nodes (docs/DESIGN.md §6.2):
                 // Any node in Provisioning / Running / Verifying from a prior epoch fails cleanly
@@ -4220,6 +4565,7 @@ impl Kernel {
                         harness_kind: *harness_kind,
                         external_conversation_id: None,
                         mounted_tools: Vec::new(),
+                        mounted_skills: Vec::new(),
                         active_turn_id: None,
                         last_stream_seq: event.stream_seq.unwrap_or(1),
                         last_event_id: Some(event.event_id),
@@ -4943,6 +5289,71 @@ impl Kernel {
                     occurred_at_ms: event.occurred_at_ms,
                 });
             }
+
+            EventPayload::ToolsMounted { tool_ids, .. } => {
+                if let Some(tid) = event.thread_id {
+                    if let Some(thread) = state.threads.get_mut(&tid) {
+                        for tool_id in tool_ids {
+                            if !thread.mounted_tools.iter().any(|x| x == tool_id) {
+                                thread.mounted_tools.push(tool_id.clone());
+                            }
+                        }
+                    }
+                }
+            }
+
+            EventPayload::SkillLoaded { skill_id, .. } => {
+                if let Some(tid) = event.thread_id {
+                    if let Some(thread) = state.threads.get_mut(&tid) {
+                        if !thread.mounted_skills.iter().any(|x| x == skill_id) {
+                            thread.mounted_skills.push(skill_id.clone());
+                        }
+                    }
+                }
+            }
+
+            EventPayload::ContextCompacted {
+                compaction_id,
+                parent_compaction_id,
+                span_start_seq,
+                span_end_seq,
+                compaction_cas_hash,
+                summary_text,
+                pointer_stubs_json,
+                tokens_before,
+                tokens_after,
+            } => {
+                if let Some(tid) = event.thread_id {
+                    let pointer_stubs: Vec<CasPointerStub> =
+                        serde_json::from_str(pointer_stubs_json).unwrap_or_default();
+                    state
+                        .compaction_nodes
+                        .entry(tid)
+                        .or_default()
+                        .push(CompactionNode {
+                            compaction_id: *compaction_id,
+                            thread_id: tid,
+                            parent_compaction_id: *parent_compaction_id,
+                            span_start_seq: *span_start_seq,
+                            span_end_seq: *span_end_seq,
+                            summary_cas_hash: *compaction_cas_hash,
+                            summary_text: summary_text.clone(),
+                            pointer_stubs,
+                            tokens_before: *tokens_before,
+                            tokens_after: *tokens_after,
+                            created_at_ms: event.occurred_at_ms,
+                        });
+                }
+            }
+
+            EventPayload::MemoryClaimRecorded { .. }
+            | EventPayload::MemoryClaimPinned { .. }
+            | EventPayload::MemoryProposalSubmitted { .. }
+            | EventPayload::MemoryProposalDecided { .. }
+            | EventPayload::CadenceUpserted { .. }
+            | EventPayload::CadenceFired { .. }
+            | EventPayload::SentinelUpserted { .. }
+            | EventPayload::SentinelEvaluated { .. } => {}
         }
 
         Ok(())
@@ -6174,6 +6585,7 @@ mod tests {
                 budget: BudgetEnvelope::default(),
                 device_id: "desktop".into(),
                 harness_override: None,
+                context: TurnContextBundle::default(),
             },
             2_000,
         )
@@ -6672,6 +7084,7 @@ mod tests {
                 budget: BudgetEnvelope::default(),
                 device_id: "desktop".into(),
                 harness_override: None,
+                context: TurnContextBundle::default(),
             },
             2_000,
         )

@@ -289,11 +289,11 @@ body {
   width: 100%;
   min-width: 0;
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 6px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
   padding-top: 6px;
-  padding-left: max(10px, env(safe-area-inset-left));
-  padding-right: max(10px, env(safe-area-inset-right));
+  padding-left: max(8px, env(safe-area-inset-left));
+  padding-right: max(8px, env(safe-area-inset-right));
   padding-bottom: max(8px, env(safe-area-inset-bottom));
   background: rgba(11, 14, 19, 0.98);
   border-top: 1px solid var(--border-subtle);

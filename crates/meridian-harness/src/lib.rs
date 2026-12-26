@@ -118,11 +118,25 @@ pub trait AgentHarness: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct MockHarness {
     pub chunk_delay_ms: u64,
+    captured_requests: Option<Arc<std::sync::Mutex<Vec<StepRequest>>>>,
 }
 
 impl Default for MockHarness {
     fn default() -> Self {
-        Self { chunk_delay_ms: 5 }
+        Self {
+            chunk_delay_ms: 5,
+            captured_requests: None,
+        }
+    }
+}
+
+impl MockHarness {
+    /// Creates a zero-delay mock harness that records every dispatched `StepRequest`.
+    pub fn recording(captured_requests: Arc<std::sync::Mutex<Vec<StepRequest>>>) -> Self {
+        Self {
+            chunk_delay_ms: 0,
+            captured_requests: Some(captured_requests),
+        }
     }
 }
 
@@ -147,6 +161,9 @@ impl AgentHarness for MockHarness {
         tx: mpsc::Sender<HarnessEvent>,
         cancel: CancellationToken,
     ) -> Result<StepUsage, HarnessError> {
+        if let Some(ref log) = self.captured_requests {
+            log.lock().expect("mock harness log lock").push(req.clone());
+        }
         let reply = format!(
             "Meridian mock response ({:?}) for: {}",
             req.tier,
@@ -255,6 +272,11 @@ impl HarnessRouter {
 
     pub fn get(&self, kind: HarnessKind) -> Option<Arc<dyn AgentHarness>> {
         self.backends.get(&kind).cloned()
+    }
+
+    /// Registers or replaces a harness backend implementation for a given `HarnessKind`.
+    pub fn register_backend(&mut self, kind: HarnessKind, backend: Arc<dyn AgentHarness>) {
+        self.backends.insert(kind, backend);
     }
 
     pub fn resolve(

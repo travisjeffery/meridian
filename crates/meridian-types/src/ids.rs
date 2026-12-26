@@ -53,6 +53,15 @@ define_ulid_id!(OutboxIntentId);
 define_ulid_id!(TraceId);
 define_ulid_id!(LeaseId);
 define_ulid_id!(NotificationId);
+define_ulid_id!(EntityId);
+define_ulid_id!(ClaimId);
+define_ulid_id!(EdgeId);
+define_ulid_id!(EpisodeId);
+define_ulid_id!(ProposalId);
+define_ulid_id!(CompactionId);
+define_ulid_id!(CadenceId);
+define_ulid_id!(SentinelId);
+define_ulid_id!(ProactiveRunId);
 
 /// Content-addressed BLAKE3-256 digest.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
