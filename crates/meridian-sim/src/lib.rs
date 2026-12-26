@@ -427,6 +427,7 @@ pub fn run_seed(seed: u64) -> SeedReport {
                 budget,
                 device_id: "sim-iphone".to_string(),
                 harness_override: None,
+                context: meridian_kernel::TurnContextBundle::default(),
             },
             clock.advance(50),
         )
@@ -1817,6 +1818,7 @@ fn run_dag_and_critic_scenario(
             budget: turn_budget,
             device_id: "sim-desktop".to_string(),
             harness_override: None,
+            context: meridian_kernel::TurnContextBundle::default(),
         },
         clock.advance(20),
     )
@@ -3572,6 +3574,7 @@ mod tests {
                 budget: BudgetEnvelope::default(),
                 device_id: "sim".into(),
                 harness_override: None,
+                context: meridian_kernel::TurnContextBundle::default(),
             },
             200,
         )

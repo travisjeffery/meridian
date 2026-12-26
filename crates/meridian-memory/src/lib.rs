@@ -10,9 +10,10 @@ pub use embedder::{
     DeterministicLocalEmbedder, EMBED_DIM, Embedder, EmbedderError, OnnxEmbedder, build_embedder,
 };
 pub use graph::{
-    BiTemporalSearchParams, DEFAULT_CHANNEL_TOP_N, DEFAULT_RETRIEVAL_TOKEN_BUDGET, HOP_DECAY,
-    MMR_LAMBDA, MemoryError, MemoryGraph, MemoryGraphSnapshot, RecordClaimInput, RecordEdgeInput,
-    compute_salience, estimate_claim_tokens,
+    BiTemporalSearchParams, DEFAULT_CHANNEL_TOP_N, DEFAULT_DECAY_LAMBDA,
+    DEFAULT_RETRIEVAL_TOKEN_BUDGET, HOP_DECAY, MMR_LAMBDA, MemoryError, MemoryGraph,
+    MemoryGraphSnapshot, RecordClaimInput, RecordEdgeInput, compute_salience,
+    estimate_claim_tokens,
 };
 pub use importer::{
     ALLOWED_READONLY_MEMORY_IMPORT_TOOLS, ImportedMemoryItem, McpImportReport,

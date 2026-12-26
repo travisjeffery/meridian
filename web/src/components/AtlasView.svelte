@@ -131,9 +131,19 @@
     const ry = count <= 2 ? 0 : 68;
     const posById = new Map<string, { x: number; y: number; name: string; kind: EntityKind }>();
     const nodes = entities.map((e, i) => {
-      const angle = count <= 1 ? 0 : (Math.PI * 2 * i) / count - Math.PI / 2;
-      const x = count === 1 ? cx : Math.round(cx + rx * Math.cos(angle));
-      const y = count === 1 ? cy : Math.round(cy + ry * Math.sin(angle));
+      let x: number;
+      let y: number;
+      if (count === 1) {
+        x = cx;
+        y = cy;
+      } else if (count === 2) {
+        x = i === 0 ? cx - rx : cx + rx;
+        y = cy;
+      } else {
+        const angle = (Math.PI * 2 * i) / count - Math.PI / 2;
+        x = Math.round(cx + rx * Math.cos(angle));
+        y = Math.round(cy + ry * Math.sin(angle));
+      }
       posById.set(e.entity_id, { x, y, name: e.canonical_name, kind: e.kind });
       return { entity: e, x, y };
     });
@@ -933,6 +943,7 @@
               {/each}
               {#each graphLayout.nodes as n (n.entity.entity_id)}
                 <g
+                  data-testid="entity-graph-node"
                   class="cursor-pointer"
                   role="button"
                   tabindex="0"
@@ -955,6 +966,7 @@
                     stroke-width="1.5"
                   />
                   <text
+                    data-testid="entity-graph-label"
                     x={n.x}
                     y={n.y + 28}
                     text-anchor="middle"

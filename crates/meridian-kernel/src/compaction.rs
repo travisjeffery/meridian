@@ -26,7 +26,7 @@ impl CompactableTurnItem {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionPolicy {
     pub tier2_budget_tokens: u64,
     pub trigger_ratio_bps: u16,
@@ -175,34 +175,17 @@ pub fn plan_compaction(
     let span_end_seq = span.last().unwrap().stream_seq;
 
     let mut pointer_stubs = Vec::new();
+    let mut seen_stub_keys: HashSet<(CasHash, u64)> = HashSet::new();
     // Carry forward prior compaction pointers so compaction chains remain 100% lossless!
     if let Some(prev) = parent_compaction {
-        pointer_stubs.extend(prev.pointer_stubs.clone());
-    }
-
-    let mut narrative = String::new();
-    narrative.push_str(&format!(
-        "Lossless Compaction Summary (seq {span_start_seq}..={span_end_seq}):\n"
-    ));
-    if let Some(prev) = parent_compaction {
-        let prev_head = prev
-            .summary_text
-            .lines()
-            .filter(|l| !l.starts_with("[cas:b3_"))
-            .take(6)
-            .collect::<Vec<_>>()
-            .join("\n");
-        if !prev_head.is_empty() {
-            narrative.push_str("Prior context:\n");
-            narrative.push_str(&prev_head);
-            narrative.push('\n');
+        for stub in &prev.pointer_stubs {
+            if seen_stub_keys.insert((stub.cas_hash, stub.turn_seq)) {
+                pointer_stubs.push(stub.clone());
+            }
         }
     }
 
     let mut distinct_turns = HashSet::new();
-    narrative.push_str(
-        "Key points & verbatim recall pointers (use meridian.recall_cas for full text):\n",
-    );
     for item in span {
         distinct_turns.insert(item.turn_id);
         let short_summary = compact_snippet(&item.content, 110);
@@ -213,9 +196,40 @@ pub fn plan_compaction(
             bytes: item.content.len() as u64,
             summary: short_summary,
         };
+        if seen_stub_keys.insert((stub.cas_hash, stub.turn_seq)) {
+            pointer_stubs.push(stub);
+        }
+    }
+
+    let mut narrative = String::new();
+    narrative.push_str(&format!(
+        "Lossless Compaction Summary (seq {span_start_seq}..={span_end_seq}):\n"
+    ));
+    if let Some(prev) = parent_compaction {
+        let prev_head = prev
+            .summary_text
+            .lines()
+            .filter(|l| {
+                !l.starts_with("[cas:b3_")
+                    && !l.starts_with("Key points & verbatim recall pointers")
+                    && !l.starts_with("Prior context:")
+            })
+            .take(6)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !prev_head.is_empty() {
+            narrative.push_str("Prior context:\n");
+            narrative.push_str(&prev_head);
+            narrative.push('\n');
+        }
+    }
+
+    narrative.push_str(
+        "Key points & verbatim recall pointers (use meridian.recall_cas for full text):\n",
+    );
+    for stub in &pointer_stubs {
         narrative.push_str(&stub.render_stub_line());
         narrative.push('\n');
-        pointer_stubs.push(stub);
     }
 
     let tokens_before =

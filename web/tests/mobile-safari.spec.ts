@@ -1142,6 +1142,20 @@ async function mockMeridianApi(page: Page): Promise<MockState> {
     });
   });
 
+  await page.route('**/api/v1/mcp/servers', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        servers: [
+          { name: 'kubernetes', allowed: true, read_only_enforced: false },
+          { name: 'grafana', allowed: true, read_only_enforced: false },
+          { name: 'memory', allowed: true, read_only_enforced: false },
+        ],
+      }),
+    });
+  });
+
   await page.route('**/api/v1/mcp/health', async (route) => {
     await route.fulfill({
       status: 200,
@@ -1444,6 +1458,23 @@ for (const vp of [
     await expect(page.getByTestId('memory-proposal-card')).toHaveCount(2);
     await assertZeroHorizontalOverflow(page);
 
+    // 2-entity Atlas graph MUST separate both nodes and labels horizontally without overlap
+    const graphNodes = page.getByTestId('entity-graph-node');
+    const graphLabels = page.getByTestId('entity-graph-label');
+    await expect(graphNodes).toHaveCount(2);
+    await expect(graphLabels).toHaveCount(2);
+    const nodeBox0 = await graphNodes.nth(0).boundingBox();
+    const nodeBox1 = await graphNodes.nth(1).boundingBox();
+    const labelBox0 = await graphLabels.nth(0).boundingBox();
+    const labelBox1 = await graphLabels.nth(1).boundingBox();
+    expect(nodeBox0).not.toBeNull();
+    expect(nodeBox1).not.toBeNull();
+    expect(labelBox0).not.toBeNull();
+    expect(labelBox1).not.toBeNull();
+    assertRectsDoNotOverlap(nodeBox0!, nodeBox1!);
+    assertRectsDoNotOverlap(labelBox0!, labelBox1!);
+    expect(Math.abs(nodeBox0!.x - nodeBox1!.x)).toBeGreaterThanOrEqual(60);
+
     // Memory search + As-Of inputs MUST be >=16px and keyboard-open MUST hide bottom tabs with zero overflow
     const memSearch = page.getByTestId('memory-search-input');
     const memAsOf = page.getByTestId('memory-asof-input');
@@ -1546,6 +1577,23 @@ for (const vp of [
       healthCardBox!.x + healthCardBox!.width + 0.5,
     );
     await assertZeroHorizontalOverflow(page);
+
+    // Mobile MCP Mesh modal: verify Close button has comfortable right padding/margin inside modal panel
+    await page.getByRole('button', { name: 'MCP', exact: true }).click();
+    const mcpPanel = page.getByTestId('mcp-drawer-panel');
+    const mcpClose = page.getByTestId('mcp-drawer-close-btn');
+    await expect(mcpPanel).toBeVisible();
+    await expect(mcpClose).toBeVisible();
+    const mcpPanelBox = await mcpPanel.boundingBox();
+    const mcpCloseBox = await mcpClose.boundingBox();
+    expect(mcpPanelBox).not.toBeNull();
+    expect(mcpCloseBox).not.toBeNull();
+    expect(mcpPanelBox!.x + mcpPanelBox!.width - (mcpCloseBox!.x + mcpCloseBox!.width)).toBeGreaterThanOrEqual(
+      16,
+    );
+    await assertZeroHorizontalOverflow(page);
+    await mcpClose.click();
+    await expect(mcpPanel).toBeHidden();
   });
 }
 

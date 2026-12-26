@@ -210,6 +210,24 @@ impl MerkleContextBuilder {
             if !tier2_history.ends_with('\n') {
                 tier2_history.push('\n');
             }
+            // Defensively render any carried-forward pointer stubs not already present
+            // in `comp.summary_text` so chained compactions never drop older CAS pointers.
+            let mut missing_stubs = Vec::new();
+            for stub in &comp.pointer_stubs {
+                let line = stub.render_stub_line();
+                if !tier2_history.contains(&line) {
+                    missing_stubs.push(line);
+                }
+            }
+            if !missing_stubs.is_empty() {
+                tier2_history.push_str(
+                    "Retained verbatim recall pointers (use meridian.recall_cas for full text):\n",
+                );
+                for line in missing_stubs {
+                    tier2_history.push_str(&line);
+                    tier2_history.push('\n');
+                }
+            }
         }
         for entry in req.history {
             tier2_history.push_str(&format!("[{}]: {}\n", entry.role, entry.content));
@@ -635,5 +653,203 @@ mod tests {
         .unwrap();
         assert!(head_res.truncated);
         assert_eq!(head_res.content.as_bytes(), &raw_bytes[..64]);
+    }
+
+    #[test]
+    fn chained_compactions_preserve_all_earlier_cas_pointer_stubs_in_tier2_and_recall_cas() {
+        let allowed = default_allowed_server_set();
+        let thread_id = ThreadId::from_parts(2_000, 1);
+        let mut cas_store: HashMap<CasHash, (Vec<u8>, String)> = HashMap::new();
+        let mut all_items: Vec<CompactableTurnItem> = Vec::new();
+
+        for seq in 1..=24u64 {
+            let turn_id = TurnId::from_parts(2_000 + seq * 100, seq as u128);
+            let body = format!(
+                "Turn {seq} unique forensic marker FORENSIC_CHAIN_SEQ_{seq}: {}",
+                "diagnostic-detail-segment ".repeat(18)
+            );
+            let hash = CasHash::from_bytes(body.as_bytes());
+            cas_store.insert(hash, (body.as_bytes().to_vec(), "text/plain".to_string()));
+            all_items.push(CompactableTurnItem {
+                turn_id,
+                stream_seq: seq,
+                role: "assistant".to_string(),
+                source_label: format!("turn_source_{seq}"),
+                content: body,
+                cas_hash: hash,
+            });
+        }
+
+        let policy = CompactionPolicy {
+            tier2_budget_tokens: 1_200,
+            trigger_ratio_bps: 7_500,
+            target_ratio_bps: 3_500,
+            protect_recent_turns: 4,
+            protect_recent_tokens: 100,
+        };
+        let protected = HashSet::new();
+
+        // Compaction #1 over turns 1..=12
+        let comp1 = plan_compaction(
+            thread_id,
+            CompactionId::from_parts(10_000, 1),
+            None,
+            &all_items[..12],
+            &protected,
+            &policy,
+            true,
+            10_000,
+        )
+        .expect("compaction 1 should succeed");
+        assert!(!comp1.node.pointer_stubs.is_empty());
+        let comp1_end = comp1.node.span_end_seq;
+        let comp1_stub_count = comp1.node.pointer_stubs.len();
+
+        // Compaction #2 chained on top of comp1, adding turns up to 18
+        let remaining_after_1: Vec<CompactableTurnItem> = all_items
+            .iter()
+            .filter(|i| i.stream_seq > comp1_end && i.stream_seq <= 18)
+            .cloned()
+            .collect();
+        let comp2 = plan_compaction(
+            thread_id,
+            CompactionId::from_parts(20_000, 2),
+            Some(&comp1.node),
+            &remaining_after_1,
+            &protected,
+            &policy,
+            true,
+            20_000,
+        )
+        .expect("compaction 2 should succeed");
+        assert_eq!(
+            comp2.node.parent_compaction_id,
+            Some(comp1.node.compaction_id)
+        );
+        assert!(comp2.node.pointer_stubs.len() > comp1_stub_count);
+        let comp2_end = comp2.node.span_end_seq;
+
+        // Compaction #3 chained on top of comp2, adding turns up to 24
+        let remaining_after_2: Vec<CompactableTurnItem> = all_items
+            .iter()
+            .filter(|i| i.stream_seq > comp2_end)
+            .cloned()
+            .collect();
+        let comp3 = plan_compaction(
+            thread_id,
+            CompactionId::from_parts(30_000, 3),
+            Some(&comp2.node),
+            &remaining_after_2,
+            &protected,
+            &policy,
+            true,
+            30_000,
+        )
+        .expect("compaction 3 should succeed");
+        assert_eq!(
+            comp3.node.parent_compaction_id,
+            Some(comp2.node.compaction_id)
+        );
+        assert!(comp3.node.pointer_stubs.len() > comp2.node.pointer_stubs.len());
+
+        // Compile Tier-2 prompt using latest chained compaction node (comp3)
+        let recent_history: Vec<HistoryEntry> = all_items
+            .iter()
+            .filter(|i| i.stream_seq > comp3.node.span_end_seq)
+            .map(|i| HistoryEntry {
+                role: i.role.clone(),
+                content: i.content.clone(),
+            })
+            .collect();
+        let compiled = MerkleContextBuilder::build_v3(
+            &ContextBuildRequest {
+                allowed_servers: &allowed,
+                pinned_profile_claims: &[],
+                mounted_tools: &[],
+                mounted_tool_schemas: None,
+                loaded_skills: &[],
+                loaded_skill_docs: None,
+                latest_compaction: Some(&comp3.node),
+                history: &recent_history,
+                retrieved_memory_snippets: &[],
+                active_work_summary: None,
+                steers: &[],
+                current_user_message: "Recall earliest turn details",
+                now_ms: 35_000,
+                budget: ContextBudgetConfig::default(),
+            },
+            None,
+        );
+
+        // EVERY earlier pointer stub from comp1, comp2, and comp3 MUST appear exactly once in Tier-2
+        // AND resolve verbatim via meridian.recall_cas!
+        for stub in &comp3.node.pointer_stubs {
+            let line = stub.render_stub_line();
+            assert_eq!(
+                compiled.tier2_history.matches(&line).count(),
+                1,
+                "stub line for turn_seq={} must appear exactly once in Tier-2: {line}",
+                stub.turn_seq
+            );
+            assert!(
+                compiled.full_prompt.contains(&line),
+                "compiled prompt missing chained stub line for turn_seq={}",
+                stub.turn_seq
+            );
+
+            let (raw_bytes, media_type) = cas_store
+                .get(&stub.cas_hash)
+                .expect("CAS blob for earlier stub must exist");
+            let expected_marker = format!("FORENSIC_CHAIN_SEQ_{}", stub.turn_seq);
+            let recalled = execute_recall_cas(
+                raw_bytes,
+                stub.cas_hash,
+                Some(media_type.clone()),
+                &RecallCasRequest {
+                    hash: format!("b3_{}", &stub.cas_hash.to_hex()[..12]),
+                    mode: RecallCasMode::Grep,
+                    query: Some(expected_marker.clone()),
+                    offset: 0,
+                    max_bytes: 2048,
+                },
+            )
+            .expect("recall_cas must succeed for chained stub");
+            assert!(
+                recalled.content.contains(&expected_marker),
+                "recall_cas content missing {expected_marker}"
+            );
+        }
+
+        // Also verify defensive rendering when a legacy CompactionNode's summary_text omits earlier stubs
+        let mut legacy_node = comp3.node.clone();
+        legacy_node.summary_text = "Legacy summary without inline stub lines".to_string();
+        let legacy_compiled = MerkleContextBuilder::build_v3(
+            &ContextBuildRequest {
+                allowed_servers: &allowed,
+                pinned_profile_claims: &[],
+                mounted_tools: &[],
+                mounted_tool_schemas: None,
+                loaded_skills: &[],
+                loaded_skill_docs: None,
+                latest_compaction: Some(&legacy_node),
+                history: &recent_history,
+                retrieved_memory_snippets: &[],
+                active_work_summary: None,
+                steers: &[],
+                current_user_message: "Recall legacy stubs",
+                now_ms: 36_000,
+                budget: ContextBudgetConfig::default(),
+            },
+            None,
+        );
+        for stub in &comp1.node.pointer_stubs {
+            assert!(
+                legacy_compiled
+                    .tier2_history
+                    .contains(&stub.render_stub_line()),
+                "defensive Tier-2 rendering must include omitted pointer stub for seq {}",
+                stub.turn_seq
+            );
+        }
     }
 }

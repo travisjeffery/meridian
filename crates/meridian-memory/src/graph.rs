@@ -19,6 +19,7 @@ const SPRINT3_SCHEMA_SQL: &str = include_str!("../../../migrations/0003_sprint3.
 
 pub const DEFAULT_RETRIEVAL_TOKEN_BUDGET: u64 = 3_000;
 pub const DEFAULT_CHANNEL_TOP_N: usize = 60;
+pub const DEFAULT_DECAY_LAMBDA: f32 = 0.008;
 pub const HOP_DECAY: f32 = 0.55;
 pub const MMR_LAMBDA: f32 = 0.75;
 
@@ -570,7 +571,7 @@ impl MemoryGraph {
             if input.pinned || input.entity_kind == EntityKind::Preference {
                 0.0
             } else {
-                0.008
+                DEFAULT_DECAY_LAMBDA
             }
         });
 
@@ -707,10 +708,16 @@ impl MemoryGraph {
         })
     }
 
-    /// Supersedes an existing claim cleanly without mutating history:
-    /// - Closes `tx_to_ms = now_ms` (and optionally `valid_to_ms`) on `old_claim_id`
-    /// - Appends a new claim referencing `supersedes_claim_id = Some(old_claim_id)`
-    /// - Exact historical `as_of(old_date)` queries still see the old claim unchanged!
+    /// Supersedes an existing claim atomically and immutably in a single SQLite transaction:
+    /// - Validates all inputs before opening the write transaction (so invalid input leaves the
+    ///   existing claim completely untouched).
+    /// - Never mutates historical `valid_to_ms` in place; only closes `tx_to_ms = now_ms` on
+    ///   `old_claim_id` so prior transaction-time snapshots `as_of(valid_t, old_tx_t)` remain
+    ///   100% immutable even when `close_old_valid_to_ms` is backdated.
+    /// - When `close_old_valid_to_ms` narrows the historical validity window (`old.valid_from_ms < vt`),
+    ///   records an immutable closed-validity slice at `tx_from_ms = now_ms` covering
+    ///   `[old.valid_from_ms, vt)` so current-tx historical valid-time queries remain accurate.
+    /// - Appends the replacement claim referencing `supersedes_claim_id = Some(old_claim_id)`.
     #[allow(clippy::too_many_arguments)]
     pub fn correct_or_supersede_claim(
         &self,
@@ -724,49 +731,249 @@ impl MemoryGraph {
         source_event_id: EventId,
         now_ms: TimestampMs,
     ) -> Result<MemoryClaim, MemoryError> {
+        let new_content = new_content_text.trim();
+        if new_content.is_empty() {
+            return Err(MemoryError::InvalidInput(
+                "claim content_text cannot be empty".into(),
+            ));
+        }
+
         let old = self
             .get_claim(old_claim_id)?
             .ok_or(MemoryError::ClaimNotFound(old_claim_id))?;
 
-        if let Some(vt) = close_old_valid_to_ms {
-            let conn = self.conn.lock().expect("conn lock");
-            conn.execute(
-                "UPDATE mem_claims SET valid_to_ms = ?1 WHERE claim_id = ?2",
-                params![vt, old_claim_id.to_string()],
-            )?;
-            let mut idx = self.index.lock().expect("index lock");
-            idx.slab
-                .update_temporal_bounds(old_claim_id, Some(vt), None);
-            if let Some(m) = idx.claim_meta.get_mut(&old_claim_id) {
-                m.valid_to_ms = Some(vt);
+        let predicate_owned = new_predicate.unwrap_or_else(|| old.predicate.clone());
+        let predicate = predicate_owned.trim();
+        if predicate.is_empty() {
+            return Err(MemoryError::InvalidInput(
+                "claim predicate cannot be empty".into(),
+            ));
+        }
+
+        let effective_new_valid_from = new_valid_from_ms.unwrap_or(old.valid_from_ms);
+        if let Some(nvt) = new_valid_to_ms {
+            if nvt <= effective_new_valid_from {
+                return Err(MemoryError::InvalidInput(
+                    "new_valid_to_ms must be strictly greater than new_valid_from_ms".into(),
+                ));
             }
         }
 
-        self.record_claim(RecordClaimInput {
-            claim_id: None,
+        // Pre-compute embeddings before opening the SQLite write transaction so any failure
+        // leaves storage and in-memory indexes untouched.
+        let new_embed_input = format!("{} {} {}", old.entity_name, predicate, new_content);
+        let new_embedding = self.embedder.embed_document(&new_embed_input)?;
+        let new_embed_blob = encode_f32_le(&new_embedding);
+
+        let closed_slice_vt = close_old_valid_to_ms.filter(|&vt| {
+            vt > old.valid_from_ms && old.valid_to_ms.map(|ovt| vt < ovt).unwrap_or(true)
+        });
+        let closed_slice_prep = if let Some(vt) = closed_slice_vt {
+            let old_embed_input =
+                format!("{} {} {}", old.entity_name, old.predicate, old.content_text);
+            let old_embedding = self.embedder.embed_document(&old_embed_input)?;
+            let old_embed_blob = encode_f32_le(&old_embedding);
+            let closed_id = derive_closed_slice_claim_id(old_claim_id, source_event_id, vt, now_ms);
+            Some((closed_id, vt, old_embedding, old_embed_blob))
+        } else {
+            None
+        };
+
+        let new_claim_id = ClaimId::new_random();
+        let new_confidence = if source_kind == MemorySourceKind::UserAsserted {
+            9_800u16
+        } else {
+            old.confidence_bps
+        };
+        let new_salience = old.salience;
+        let new_decay_lambda = old.decay_lambda;
+
+        let mut conn = self.conn.lock().expect("conn lock");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        // Re-verify target claim inside the write transaction.
+        let exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM mem_claims WHERE claim_id = ?1",
+                params![old_claim_id.to_string()],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !exists {
+            return Err(MemoryError::ClaimNotFound(old_claim_id));
+        }
+
+        ensure_source_event_tx(&tx, source_event_id, now_ms)?;
+
+        // Close ONLY transaction time on the historical row — NEVER mutate its valid_to_ms in place!
+        tx.execute(
+            "UPDATE mem_claims SET tx_to_ms = ?1 WHERE claim_id = ?2 AND tx_to_ms IS NULL",
+            params![now_ms, old_claim_id.to_string()],
+        )?;
+
+        // If valid_to_ms was narrowed (e.g. backdated supersession), append an immutable
+        // transaction-time row representing the narrowed validity interval `[old.valid_from_ms, vt)`.
+        if let Some((closed_id, vt, _, ref old_embed_blob)) = closed_slice_prep {
+            tx.execute(
+                "INSERT INTO mem_claims
+                 (claim_id, entity_id, predicate, content_text, source_kind, source_event_id,
+                  supersedes_claim_id, confidence_bps, salience, decay_lambda, pinned,
+                  access_count, last_accessed_ms, valid_from_ms, valid_to_ms, tx_from_ms, tx_to_ms, embedding_f32)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, NULL, ?17)",
+                params![
+                    closed_id.to_string(),
+                    old.entity_id.to_string(),
+                    old.predicate,
+                    old.content_text,
+                    old.source_kind.as_claim_db_str(),
+                    source_event_id.to_string(),
+                    old_claim_id.to_string(),
+                    old.confidence_bps.min(10_000) as i64,
+                    old.salience as f64,
+                    old.decay_lambda as f64,
+                    if old.pinned { 1i64 } else { 0i64 },
+                    old.access_count as i64,
+                    old.last_accessed_ms,
+                    old.valid_from_ms,
+                    vt,
+                    now_ms,
+                    old_embed_blob,
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO mem_claims_fts (claim_id, entity_name, predicate, content_text)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    closed_id.to_string(),
+                    old.entity_name,
+                    old.predicate,
+                    old.content_text,
+                ],
+            )?;
+        }
+
+        // Insert the replacement claim atomically in the same transaction.
+        tx.execute(
+            "INSERT INTO mem_claims
+             (claim_id, entity_id, predicate, content_text, source_kind, source_event_id,
+              supersedes_claim_id, confidence_bps, salience, decay_lambda, pinned,
+              access_count, last_accessed_ms, valid_from_ms, valid_to_ms, tx_from_ms, tx_to_ms, embedding_f32)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13, ?14, ?15, NULL, ?16)",
+            params![
+                new_claim_id.to_string(),
+                old.entity_id.to_string(),
+                predicate,
+                new_content,
+                source_kind.as_claim_db_str(),
+                source_event_id.to_string(),
+                old_claim_id.to_string(),
+                new_confidence.min(10_000) as i64,
+                new_salience as f64,
+                new_decay_lambda as f64,
+                if old.pinned { 1i64 } else { 0i64 },
+                now_ms,
+                effective_new_valid_from,
+                new_valid_to_ms,
+                now_ms,
+                new_embed_blob,
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO mem_claims_fts (claim_id, entity_name, predicate, content_text)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                new_claim_id.to_string(),
+                old.entity_name,
+                predicate,
+                new_content,
+            ],
+        )?;
+
+        tx.commit()?;
+        drop(conn);
+
+        // Update in-memory indexes only after durable commit succeeds.
+        let mut idx = self.index.lock().expect("index lock");
+        idx.slab
+            .update_temporal_bounds(old_claim_id, None, Some(now_ms));
+        if let Some(m) = idx.claim_meta.get_mut(&old_claim_id) {
+            if m.tx_to_ms.is_none() {
+                m.tx_to_ms = Some(now_ms);
+            }
+        }
+        if let Some((closed_id, vt, old_embedding, _)) = closed_slice_prep {
+            idx.slab.upsert(
+                closed_id,
+                old.entity_id,
+                old.valid_from_ms,
+                Some(vt),
+                now_ms,
+                None,
+                &old_embedding,
+            );
+            idx.claim_meta.insert(
+                closed_id,
+                CachedClaimMeta {
+                    valid_from_ms: old.valid_from_ms,
+                    valid_to_ms: Some(vt),
+                    tx_from_ms: now_ms,
+                    tx_to_ms: None,
+                },
+            );
+            idx.claims_by_entity
+                .entry(old.entity_id)
+                .or_default()
+                .push(closed_id);
+        }
+        idx.slab.upsert(
+            new_claim_id,
+            old.entity_id,
+            effective_new_valid_from,
+            new_valid_to_ms,
+            now_ms,
+            None,
+            &new_embedding,
+        );
+        idx.claim_meta.insert(
+            new_claim_id,
+            CachedClaimMeta {
+                valid_from_ms: effective_new_valid_from,
+                valid_to_ms: new_valid_to_ms,
+                tx_from_ms: now_ms,
+                tx_to_ms: None,
+            },
+        );
+        idx.claims_by_entity
+            .entry(old.entity_id)
+            .or_default()
+            .push(new_claim_id);
+
+        Ok(MemoryClaim {
+            claim_id: new_claim_id,
+            entity_id: old.entity_id,
             entity_name: old.entity_name,
             entity_kind: old.entity_kind,
-            aliases: Vec::new(),
-            predicate: new_predicate.unwrap_or(old.predicate),
-            content_text: new_content_text,
+            predicate: predicate.to_string(),
+            content_text: new_content.to_string(),
             source_kind,
             source_event_id,
             supersedes_claim_id: Some(old_claim_id),
-            confidence_bps: if source_kind == MemorySourceKind::UserAsserted {
-                9_800
-            } else {
-                old.confidence_bps
-            },
-            salience: Some(old.salience),
-            decay_lambda: Some(old.decay_lambda),
+            confidence_bps: new_confidence.min(10_000),
+            salience: new_salience,
+            decay_lambda: new_decay_lambda,
             pinned: old.pinned,
-            valid_from_ms: new_valid_from_ms.unwrap_or(old.valid_from_ms),
+            access_count: 0,
+            last_accessed_ms: now_ms,
+            valid_from_ms: effective_new_valid_from,
             valid_to_ms: new_valid_to_ms,
             tx_from_ms: now_ms,
+            tx_to_ms: None,
         })
     }
 
     /// Pins or unpins a claim (pinned claims receive 1.25 salience multiplier and never decay).
+    /// Unpinning restores `DEFAULT_DECAY_LAMBDA` (`0.008`) for non-preference claims.
     pub fn set_claim_pinned(
         &self,
         claim_id: ClaimId,
@@ -774,8 +981,20 @@ impl MemoryGraph {
     ) -> Result<MemoryClaim, MemoryError> {
         let conn = self.conn.lock().expect("conn lock");
         let changed = conn.execute(
-            "UPDATE mem_claims SET pinned = ?1, decay_lambda = CASE WHEN ?1 = 1 THEN 0.0 ELSE decay_lambda END WHERE claim_id = ?2",
-            params![if pinned { 1i64 } else { 0i64 }, claim_id.to_string()],
+            "UPDATE mem_claims
+             SET pinned = ?1,
+                 decay_lambda = CASE
+                     WHEN ?1 = 1 THEN 0.0
+                     WHEN (SELECT lower(e.kind) FROM mem_entities e WHERE e.entity_id = mem_claims.entity_id) = 'preference' THEN 0.0
+                     WHEN decay_lambda <= 0.0 THEN ?2
+                     ELSE decay_lambda
+                 END
+             WHERE claim_id = ?3",
+            params![
+                if pinned { 1i64 } else { 0i64 },
+                DEFAULT_DECAY_LAMBDA as f64,
+                claim_id.to_string(),
+            ],
         )?;
         drop(conn);
         if changed == 0 {
@@ -783,6 +1002,41 @@ impl MemoryGraph {
         }
         self.get_claim(claim_id)?
             .ok_or(MemoryError::ClaimNotFound(claim_id))
+    }
+
+    /// Lists active pinned claims in deterministic monotonic insertion order (`tx_from_ms ASC, claim_id ASC`)
+    /// so Tier-1 Pinned Profile Merkle prefixes stay byte-stable across turns.
+    pub fn list_pinned_claims(
+        &self,
+        valid_at_ms: TimestampMs,
+        tx_at_ms: TimestampMs,
+        limit: usize,
+    ) -> Result<Vec<MemoryClaim>, MemoryError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().expect("conn lock");
+        let mut stmt = conn.prepare_cached(
+            "SELECT c.claim_id, c.entity_id, e.canonical_name, e.kind, c.predicate, c.content_text,
+                    c.source_kind, c.source_event_id, c.supersedes_claim_id, c.confidence_bps,
+                    c.salience, c.decay_lambda, c.pinned, c.access_count, c.last_accessed_ms,
+                    c.valid_from_ms, c.valid_to_ms, c.tx_from_ms, c.tx_to_ms
+             FROM mem_claims c
+             JOIN mem_entities e ON e.entity_id = c.entity_id
+             WHERE c.pinned = 1
+               AND c.valid_from_ms <= ?1 AND (c.valid_to_ms IS NULL OR ?1 < c.valid_to_ms)
+               AND c.tx_from_ms <= ?2 AND (c.tx_to_ms IS NULL OR ?2 < c.tx_to_ms)
+             ORDER BY c.tx_from_ms ASC, c.claim_id ASC
+             LIMIT ?3",
+        )?;
+        let rows = stmt
+            .query_map(params![valid_at_ms, tx_at_ms, limit as i64], map_claim_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(decode_claim_row(r)?);
+        }
+        Ok(out)
     }
 
     /// Retracts a claim from current belief (`tx_to_ms = now_ms`) while preserving historical audit.
@@ -953,7 +1207,13 @@ impl MemoryGraph {
 
             let cid = inp.claim_id.unwrap_or_else(ClaimId::new_random);
             let salience = inp.salience.unwrap_or(1.0);
-            let decay_lambda = inp.decay_lambda.unwrap_or(0.008);
+            let decay_lambda = inp.decay_lambda.unwrap_or_else(|| {
+                if inp.pinned || inp.entity_kind == EntityKind::Preference {
+                    0.0
+                } else {
+                    DEFAULT_DECAY_LAMBDA
+                }
+            });
 
             tx.execute(
                 "INSERT INTO mem_claims
@@ -1222,85 +1482,107 @@ impl MemoryGraph {
         top_n: usize,
     ) -> Result<Vec<(ClaimId, f32)>, MemoryError> {
         let terms = extract_fts5_terms(query_text);
-        if terms.is_empty() {
+        if terms.is_empty() || top_n == 0 {
             return Ok(Vec::new());
         }
 
-        // Strategy for <2ms FTS5 BM25 on 50k+ claims:
-        // 1. Try fast conjunctive AND query with bounded candidate pool (500) ranked by BM25.
-        // 2. If AND returns 0 rows and there are >= 2 terms, try AND of the 2 longest (most specific)
-        //    terms, then fall back to bounded OR over the 2 longest terms.
-        let mut raw_rows: Vec<(String, f64)> = Vec::new();
-        {
-            let conn = self.conn.lock().expect("conn lock");
-            let fetch_limit = (top_n * 2) as i64;
-            let mut stmt = conn.prepare_cached(
-                "SELECT claim_id, bm25_score
-                 FROM (
-                     SELECT claim_id, bm25(mem_claims_fts) AS bm25_score
-                     FROM mem_claims_fts
-                     WHERE mem_claims_fts MATCH ?1
-                     LIMIT 400
-                 )
-                 ORDER BY bm25_score ASC
-                 LIMIT ?2",
-            )?;
+        // Strategy for exact & fast FTS5 BM25 on 50k+ claims:
+        // Never apply an unranked inner `LIMIT 400` before BM25 ranking or active-time filtering.
+        // - Fast path: rank all FTS5 matches with SQLite's bounded top-K heap (`ORDER BY bm25_score ASC LIMIT ?2`)
+        //   and filter via the O(1) in-memory bi-temporal index. Because results stream in exact
+        //   global BM25 order, once `top_n` active claims are collected (or all FTS matches are
+        //   exhausted), the result is mathematically exact.
+        // - Exact fallback: if superseded/inactive claims saturate the fast-path window so fewer
+        //   than `top_n` active claims were found while more FTS matches exist, run the covering-index
+        //   active-filtered SQL join so arbitrary numbers of superseded historical claims (>400+)
+        //   can never crowd out active claims.
+        let conn = self.conn.lock().expect("conn lock");
+        let idx = self.index.lock().expect("index lock");
+        let fast_limit = (top_n * 2).max(64) as i64;
+        let top_limit = top_n as i64;
 
-            let and_query = terms
-                .iter()
-                .map(|t| format!("\"{t}\""))
-                .collect::<Vec<_>>()
-                .join(" AND ");
-            raw_rows.extend(
-                stmt.query_map(params![and_query, fetch_limit], |r| {
+        let mut fast_stmt = conn.prepare_cached(
+            "SELECT claim_id, bm25(mem_claims_fts) AS bm25_score
+             FROM mem_claims_fts
+             WHERE mem_claims_fts MATCH ?1
+             ORDER BY bm25_score ASC
+             LIMIT ?2",
+        )?;
+        let mut exact_stmt = conn.prepare_cached(
+            "SELECT mem_claims_fts.claim_id, bm25(mem_claims_fts) AS bm25_score
+             FROM mem_claims_fts
+             JOIN mem_claims c ON c.claim_id = mem_claims_fts.claim_id
+             WHERE mem_claims_fts MATCH ?1
+               AND c.valid_from_ms <= ?2 AND (c.valid_to_ms IS NULL OR ?2 < c.valid_to_ms)
+               AND c.tx_from_ms <= ?3 AND (c.tx_to_ms IS NULL OR ?3 < c.tx_to_ms)
+             ORDER BY bm25_score ASC
+             LIMIT ?4",
+        )?;
+
+        let mut run_fts = |fts_query: &str| -> Result<Vec<(ClaimId, f32)>, MemoryError> {
+            let mut raw_count = 0i64;
+            let mut out = Vec::with_capacity(top_n);
+            {
+                let mut rows = fast_stmt.query(params![fts_query, fast_limit])?;
+                while let Some(row) = rows.next()? {
+                    raw_count += 1;
+                    let cid_s: String = row.get(0)?;
+                    let Ok(cid) = ClaimId::from_str(&cid_s) else {
+                        continue;
+                    };
+                    let is_active = idx
+                        .claim_meta
+                        .get(&cid)
+                        .map(|m| m.is_active_at(valid_t, tx_t))
+                        .unwrap_or(false);
+                    if is_active {
+                        let bm25_neg: f64 = row.get(1)?;
+                        out.push((cid, (-bm25_neg) as f32));
+                        if out.len() >= top_n {
+                            return Ok(out);
+                        }
+                    }
+                }
+            }
+            if raw_count < fast_limit {
+                return Ok(out);
+            }
+            // Superseded/inactive claims filled the top window; query active claims directly.
+            let rows = exact_stmt
+                .query_map(params![fts_query, valid_t, tx_t, top_limit], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
                 })?
-                .collect::<Result<Vec<_>, _>>()?,
-            );
-
-            if raw_rows.is_empty() && terms.len() >= 2 {
-                let mut by_len = terms.clone();
-                by_len.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-                by_len.truncate(2);
-
-                let pair_and = format!("\"{}\" AND \"{}\"", by_len[0], by_len[1]);
-                raw_rows.extend(
-                    stmt.query_map(params![pair_and, fetch_limit], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?,
-                );
-
-                if raw_rows.is_empty() {
-                    let pair_or = format!("\"{}\" OR \"{}\"", by_len[0], by_len[1]);
-                    raw_rows.extend(
-                        stmt.query_map(params![pair_or, fetch_limit], |r| {
-                            Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
-                        })?
-                        .collect::<Result<Vec<_>, _>>()?,
-                    );
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut exact_out = Vec::with_capacity(rows.len());
+            for (cid_s, bm25_neg) in rows {
+                if let Ok(cid) = ClaimId::from_str(&cid_s) {
+                    exact_out.push((cid, (-bm25_neg) as f32));
                 }
+            }
+            Ok(exact_out)
+        };
+
+        let and_query = terms
+            .iter()
+            .map(|t| format!("\"{t}\""))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let mut active = run_fts(&and_query)?;
+
+        if active.is_empty() && terms.len() >= 2 {
+            let mut by_len = terms.clone();
+            by_len.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+            by_len.truncate(2);
+
+            let pair_and = format!("\"{}\" AND \"{}\"", by_len[0], by_len[1]);
+            active = run_fts(&pair_and)?;
+
+            if active.is_empty() {
+                let pair_or = format!("\"{}\" OR \"{}\"", by_len[0], by_len[1]);
+                active = run_fts(&pair_or)?;
             }
         }
 
-        let idx = self.index.lock().expect("index lock");
-        let mut active = Vec::with_capacity(top_n);
-        for (cid_s, bm25_neg) in raw_rows {
-            let Ok(cid) = ClaimId::from_str(&cid_s) else {
-                continue;
-            };
-            let is_active = idx
-                .claim_meta
-                .get(&cid)
-                .map(|m| m.is_active_at(valid_t, tx_t))
-                .unwrap_or(false);
-            if is_active {
-                active.push((cid, (-bm25_neg) as f32));
-                if active.len() >= top_n {
-                    break;
-                }
-            }
-        }
         Ok(active)
     }
 
@@ -1857,6 +2139,10 @@ fn ensure_memory_migrations(conn: &Connection) -> Result<(), MemoryError> {
             )?;
         }
     }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_mem_claims_cover_bitemp
+         ON mem_claims(claim_id, valid_from_ms, valid_to_ms, tx_from_ms, tx_to_ms);",
+    )?;
     Ok(())
 }
 
@@ -1958,4 +2244,22 @@ fn decode_claim_row(r: ClaimRawRow) -> Result<MemoryClaim, MemoryError> {
         tx_from_ms,
         tx_to_ms,
     })
+}
+
+fn derive_closed_slice_claim_id(
+    old_claim_id: ClaimId,
+    source_event_id: EventId,
+    valid_to_ms: TimestampMs,
+    tx_from_ms: TimestampMs,
+) -> ClaimId {
+    let material = format!(
+        "bitemp_closed_slice|{}|{}|{}|{}",
+        old_claim_id, source_event_id, valid_to_ms, tx_from_ms
+    );
+    let digest = CasHash::from_bytes(material.as_bytes());
+    let b = digest.as_bytes();
+    let mut rand_bytes = [0u8; 16];
+    rand_bytes[6..16].copy_from_slice(&b[..10]);
+    let rand80 = u128::from_be_bytes(rand_bytes);
+    ClaimId::from_parts(tx_from_ms.max(0) as u64, rand80)
 }

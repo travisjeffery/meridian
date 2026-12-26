@@ -2958,6 +2958,7 @@ mod tests {
                 budget: BudgetEnvelope::default(),
                 device_id: "iphone".into(),
                 harness_override: None,
+                context: meridian_kernel::TurnContextBundle::default(),
             },
             11_000,
         )
@@ -3153,6 +3154,7 @@ mod tests {
                     budget: BudgetEnvelope::default(),
                     device_id: "desktop".into(),
                     harness_override: None,
+                    context: meridian_kernel::TurnContextBundle::default(),
                 },
                 2_000,
             )

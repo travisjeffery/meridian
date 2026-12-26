@@ -1,9 +1,9 @@
 use crate::sprint3::{AtlasServices, WheelJob};
 use meridian_harness::{HarnessEvent, HarnessRouter, LlmPriority, StepRequest};
 use meridian_kernel::{
-    CriticVerdictRecord, DEFAULT_OUTBOX_LEASE_TTL_MS, Effect, Kernel, KernelError, KernelInput,
-    KernelState, MAX_OUTBOX_ATTEMPTS, OutboxIntentRecord, StepOutcome, TaskEdgeRecord,
-    TaskNodeRecord, WorkGraphEdgeSpec, WorkGraphNodeSpec,
+    CompactionPolicy, CriticVerdictRecord, DEFAULT_OUTBOX_LEASE_TTL_MS, Effect, Kernel,
+    KernelError, KernelInput, KernelState, MAX_OUTBOX_ATTEMPTS, OutboxIntentRecord, StepOutcome,
+    TaskEdgeRecord, TaskNodeRecord, TurnContextBundle, WorkGraphEdgeSpec, WorkGraphNodeSpec,
 };
 use meridian_mcp::{
     ApprovedOutboxDispatch, McpMuxClient, McpPolicyError, ReconcileProbeRequest,
@@ -248,9 +248,19 @@ impl RuntimeHandle {
         mcp: McpMuxClient,
         scrubber: Arc<SecretScrubber>,
     ) -> Result<Self, RuntimeError> {
+        let harness_router = HarnessRouter::from_config(&config.harness, scrubber.clone());
+        Self::spawn_with_harness_router(config, storage, mcp, harness_router, scrubber)
+    }
+
+    pub fn spawn_with_harness_router(
+        config: MeridianConfig,
+        storage: Storage,
+        mcp: McpMuxClient,
+        harness_router: HarnessRouter,
+        scrubber: Arc<SecretScrubber>,
+    ) -> Result<Self, RuntimeError> {
         let notifier = NotificationRouter::open(&config.data_dir, config.notifications.clone())?;
         let atlas = AtlasServices::open(&config, &storage, now_ms())?;
-        let harness_router = HarnessRouter::from_config(&config.harness, scrubber.clone());
         let mut kernel_state = KernelState::new(
             now_ms() as u64,
             config.mcp.allowed_servers.clone(),
@@ -407,28 +417,54 @@ impl RuntimeHandle {
         harness_override: Option<HarnessKind>,
         device_id: String,
     ) -> Result<TurnId, RuntimeError> {
-        // Stage-1 progressive entity pre-mounter + Merkle KV-cache telemetry
-        let (pre_mounted, telemetry) = self.atlas.compile_turn_telemetry(
-            &self.storage,
-            &self.config.mcp.allowed_servers,
-            thread_id,
-            &text,
-            now_ms(),
-        );
-        if !pre_mounted.is_empty() {
-            let _ = self
-                .mount_thread_tools(
-                    thread_id,
-                    None,
-                    pre_mounted,
-                    "stage1_entity_pre_mount".to_string(),
-                )
-                .await;
-        }
-        let mut tframe = StreamFrame::empty("kv_telemetry");
-        tframe.thread_id = Some(thread_id);
-        tframe.message = serde_json::to_value(&telemetry).ok();
-        let _ = self.stream_tx.send(tframe);
+        let can_prepare = !text.trim().is_empty()
+            && self
+                .storage
+                .list_threads(true)
+                .ok()
+                .and_then(|list| list.into_iter().find(|t| t.thread_id == thread_id))
+                .map(|t| t.active_turn_id.is_none())
+                .unwrap_or(false);
+
+        let context = if can_prepare {
+            // 1. Stage-1 deterministic read-only entity pre-mounter
+            let pre_mounted = self
+                .atlas
+                .pre_mount_candidates(&self.storage, thread_id, &text);
+            if !pre_mounted.is_empty() {
+                let _ = self
+                    .mount_thread_tools(
+                        thread_id,
+                        None,
+                        pre_mounted,
+                        "stage1_entity_pre_mount".to_string(),
+                    )
+                    .await;
+            }
+
+            // 2. Automatic lossless compaction when Tier-2 crosses 75% of budget (docs/DESIGN.md §8.2)
+            let compaction_policy = CompactionPolicy::default();
+            if self
+                .atlas
+                .should_auto_compact(&self.storage, thread_id, compaction_policy)
+            {
+                let _ = self
+                    .send_data(KernelInput::CompactThreadContext {
+                        thread_id,
+                        force: false,
+                        policy: Some(compaction_policy),
+                    })
+                    .await;
+            }
+
+            // 3. Gather deterministic TurnContextBundle (pinned profile claims, bi-temporal memory
+            //    snippets, mounted tool JSON schemas, loaded skill docs, prior prefix checkpoint)
+            //    so Kernel::step compiles the exact prompt dispatched to the harness and telemetry.
+            self.atlas
+                .prepare_turn_context(&self.storage, thread_id, &text, now_ms())
+        } else {
+            TurnContextBundle::default()
+        };
 
         let events = self
             .send_data(KernelInput::SubmitUserMessage {
@@ -438,6 +474,7 @@ impl RuntimeHandle {
                 budget: BudgetEnvelope::default(),
                 device_id,
                 harness_override,
+                context,
             })
             .await?;
         for ev in events {
@@ -1202,6 +1239,7 @@ impl RuntimeActor {
                         budget: BudgetEnvelope::default(),
                         device_id: "mcp-direct".to_string(),
                         harness_override: None,
+                        context: TurnContextBundle::default(),
                     },
                     now,
                 );
@@ -2204,8 +2242,20 @@ impl RuntimeActor {
                 external_conversation_id,
                 compiled_prompt,
                 user_message,
+                telemetry,
+                prefix_checkpoint,
                 ..
             } => {
+                // Record and broadcast the EXACT Merkle KV-cache telemetry compiled by Kernel::step
+                // for this dispatched prompt so telemetry, CAS, and harness input stay 100% consistent.
+                self.atlas
+                    .record_turn_telemetry(thread_id, telemetry.clone(), prefix_checkpoint);
+                let mut tframe = StreamFrame::empty("kv_telemetry");
+                tframe.thread_id = Some(thread_id);
+                tframe.turn_id = Some(turn_id);
+                tframe.message = serde_json::to_value(&telemetry).ok();
+                let _ = self.stream_tx.send(tframe);
+
                 let scope = self
                     .scopes
                     .entry(turn_id)

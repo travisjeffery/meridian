@@ -1,6 +1,7 @@
 use meridian_memory::{
-    BiTemporalSearchParams, ConsolidationCandidate, DeterministicLocalEmbedder, Embedder,
-    MemoryGraph, RecordClaimInput, RecordEdgeInput, SubmitProposalInput, compute_salience,
+    BiTemporalSearchParams, ConsolidationCandidate, DEFAULT_DECAY_LAMBDA,
+    DeterministicLocalEmbedder, Embedder, MemoryGraph, RecordClaimInput, RecordEdgeInput,
+    SubmitProposalInput, compute_salience,
 };
 use meridian_types::{ClaimId, EntityKind, EventId, MemoryProposalStatus, MemorySourceKind};
 use std::sync::Arc;
@@ -415,5 +416,302 @@ fn bitemporal_supersession_and_rrf_bench() {
     assert!(
         p99_ms < 25.0,
         "50,000-claim hybrid retrieval p99 latency {p99_ms:.2}ms exceeded 25.0ms budget (samples={latencies_ms:?})"
+    );
+}
+
+#[test]
+fn supersede_claim_is_atomic_on_invalid_input_and_preserves_bitemporal_as_of_immutability() {
+    let embedder: Arc<dyn Embedder> = Arc::new(DeterministicLocalEmbedder::new());
+    let graph = MemoryGraph::open_in_memory(embedder).unwrap();
+
+    let t_nov10 = 1_762_732_800_000i64;
+    let t_nov12 = 1_762_905_600_000i64;
+    let t_nov15 = 1_763_164_800_000i64;
+    let t_dec01 = 1_764_547_200_000i64;
+    let t_dec26 = 1_766_707_200_000i64;
+
+    let c1 = graph
+        .record_claim(RecordClaimInput {
+            claim_id: None,
+            entity_name: "payments-api".into(),
+            entity_kind: EntityKind::Service,
+            aliases: vec![],
+            predicate: "primary_region".into(),
+            content_text: "payments-api runs in us-east-1 legacy cluster".into(),
+            source_kind: MemorySourceKind::UserAsserted,
+            source_event_id: EventId::from_parts(t_nov10 as u64, 101),
+            supersedes_claim_id: None,
+            confidence_bps: 9_500,
+            salience: Some(1.0),
+            decay_lambda: Some(DEFAULT_DECAY_LAMBDA),
+            pinned: false,
+            valid_from_ms: t_nov10,
+            valid_to_ms: None,
+            tx_from_ms: t_nov10,
+        })
+        .unwrap();
+
+    // 1. Atomicity on invalid input: empty new_content_text with close_old_valid_to_ms MUST fail
+    //    and leave c1 completely untouched in BOTH SQLite and in-memory indexes!
+    let err = graph.correct_or_supersede_claim(
+        c1.claim_id,
+        "   ".into(),
+        None,
+        Some(t_nov15),
+        None,
+        Some(t_nov15),
+        MemorySourceKind::UserAsserted,
+        EventId::from_parts(t_dec26 as u64, 102),
+        t_dec26,
+    );
+    assert!(err.is_err(), "empty new_content_text must be rejected");
+
+    let c1_after_err = graph.get_claim(c1.claim_id).unwrap().unwrap();
+    assert_eq!(c1_after_err.valid_to_ms, None);
+    assert_eq!(c1_after_err.tx_to_ms, None);
+    let hits_after_err = graph
+        .search(&BiTemporalSearchParams::as_of(
+            "payments-api primary_region",
+            t_dec01,
+            t_dec01,
+        ))
+        .unwrap();
+    assert!(
+        hits_after_err
+            .iter()
+            .any(|h| h.claim.claim_id == c1.claim_id),
+        "failed supersession must leave c1 active in search"
+    );
+
+    // 2. Backdated supersession on Dec 26 (backdated to Nov 15):
+    //    Historical snapshot as_of(Dec 01, Dec 01) MUST still see c1 (what we knew on Dec 01)!
+    let c2 = graph
+        .correct_or_supersede_claim(
+            c1.claim_id,
+            "payments-api migrated to ca-central-1 active cluster".into(),
+            None,
+            Some(t_nov15),
+            None,
+            Some(t_nov15),
+            MemorySourceKind::UserAsserted,
+            EventId::from_parts(t_dec26 as u64, 103),
+            t_dec26,
+        )
+        .unwrap();
+    assert_eq!(c2.supersedes_claim_id, Some(c1.claim_id));
+
+    // Historical row c1 must NEVER have its valid_to_ms mutated in place!
+    let c1_stored = graph.get_claim(c1.claim_id).unwrap().unwrap();
+    assert_eq!(
+        c1_stored.valid_to_ms, None,
+        "historical row valid_to_ms must remain immutable"
+    );
+    assert_eq!(c1_stored.tx_to_ms, Some(t_dec26));
+
+    // Prior transaction-time snapshot as_of(valid=Dec 01, tx=Dec 01) still sees c1, NOT c2!
+    let dec01_belief = graph
+        .search(&BiTemporalSearchParams::as_of(
+            "payments-api primary_region",
+            t_dec01,
+            t_dec01,
+        ))
+        .unwrap();
+    assert!(
+        dec01_belief.iter().any(|h| h.claim.claim_id == c1.claim_id),
+        "as_of(Dec 01, Dec 01) must still see c1 as believed prior to Dec 26 supersession"
+    );
+    assert!(
+        !dec01_belief.iter().any(|h| h.claim.claim_id == c2.claim_id),
+        "as_of(Dec 01, Dec 01) must not see future tx claim c2"
+    );
+
+    // Also check snapshot() at (Dec 01, Dec 01) sees c1!
+    let dec01_snap = graph.snapshot(t_dec01, t_dec01, false, 50).unwrap();
+    assert!(dec01_snap.claims.iter().any(|c| c.claim_id == c1.claim_id));
+    assert!(!dec01_snap.claims.iter().any(|c| c.claim_id == c2.claim_id));
+
+    // Current-tx historical valid-time query as_of(valid=Nov 12, tx=Dec 26) still knows
+    // payments-api was in us-east-1 prior to Nov 15!
+    let nov12_known_today = graph
+        .search(&BiTemporalSearchParams::as_of(
+            "payments-api primary_region",
+            t_nov12,
+            t_dec26,
+        ))
+        .unwrap();
+    assert!(
+        nov12_known_today
+            .iter()
+            .any(|h| h.claim.content_text.contains("us-east-1")),
+        "as_of(Nov 12, Dec 26) must preserve historical validity [Nov 10, Nov 15)"
+    );
+    assert!(
+        !nov12_known_today
+            .iter()
+            .any(|h| h.claim.claim_id == c2.claim_id),
+        "as_of(Nov 12, Dec 26) must not return c2 which starts on Nov 15"
+    );
+
+    // Current-tx query as_of(valid=Dec 01, tx=Dec 26) and as_of(valid=Dec 26, tx=Dec 26)
+    // return ONLY c2!
+    for vt in [t_dec01, t_dec26] {
+        let cur = graph
+            .search(&BiTemporalSearchParams::as_of(
+                "payments-api primary_region",
+                vt,
+                t_dec26,
+            ))
+            .unwrap();
+        assert!(cur.iter().any(|h| h.claim.claim_id == c2.claim_id));
+        assert!(
+            !cur.iter()
+                .any(|h| h.claim.content_text.contains("us-east-1")),
+            "superseded us-east-1 must not appear at valid_t={vt}, tx_t=Dec 26"
+        );
+    }
+}
+
+#[test]
+fn fts5_channel_not_crowded_out_by_over_400_superseded_claims() {
+    let embedder: Arc<dyn Embedder> = Arc::new(DeterministicLocalEmbedder::new());
+    let graph = MemoryGraph::open_in_memory(embedder).unwrap();
+
+    let t0 = 1_760_000_000_000i64;
+    let t1 = t0 + 10_000;
+    let t2 = t0 + 20_000;
+    let ev = EventId::from_parts(t0 as u64, 500);
+
+    // Insert 450 historical claims matching "zirconium-canary" and retract all 450 at t1
+    let mut old_ids = Vec::with_capacity(450);
+    let mut batch = Vec::with_capacity(450);
+    for i in 0..450u64 {
+        let cid = ClaimId::from_parts(t0 as u64, 10_000 + i as u128);
+        old_ids.push(cid);
+        batch.push(RecordClaimInput {
+            claim_id: Some(cid),
+            entity_name: "legacy-node".into(),
+            entity_kind: EntityKind::Service,
+            aliases: vec![],
+            predicate: "status".into(),
+            content_text: format!("zirconium-canary historical observation revision {i}"),
+            source_kind: MemorySourceKind::ToolObserved,
+            source_event_id: ev,
+            supersedes_claim_id: None,
+            confidence_bps: 8_000,
+            salience: Some(1.0),
+            decay_lambda: Some(DEFAULT_DECAY_LAMBDA),
+            pinned: false,
+            valid_from_ms: t0,
+            valid_to_ms: None,
+            tx_from_ms: t0,
+        });
+    }
+    graph.bulk_insert_claims(&batch).unwrap();
+    for cid in old_ids {
+        graph.retract_claim(cid, t1).unwrap();
+    }
+
+    // Insert 1 active claim at t2 (451st matching FTS5 row!)
+    let active = graph
+        .record_claim(RecordClaimInput {
+            claim_id: None,
+            entity_name: "active-node".into(),
+            entity_kind: EntityKind::Service,
+            aliases: vec![],
+            predicate: "status".into(),
+            content_text: "zirconium-canary current live truth".into(),
+            source_kind: MemorySourceKind::UserAsserted,
+            source_event_id: EventId::from_parts(t2 as u64, 501),
+            supersedes_claim_id: None,
+            confidence_bps: 9_800,
+            salience: Some(1.0),
+            decay_lambda: Some(DEFAULT_DECAY_LAMBDA),
+            pinned: false,
+            valid_from_ms: t2,
+            valid_to_ms: None,
+            tx_from_ms: t2,
+        })
+        .unwrap();
+
+    let hits = graph
+        .search(&BiTemporalSearchParams::as_of("zirconium-canary", t2, t2))
+        .unwrap();
+    let active_hit = hits
+        .iter()
+        .find(|h| h.claim.claim_id == active.claim_id)
+        .expect("active claim must not be crowded out by >400 superseded claims");
+    assert!(
+        active_hit.bm25_score > 0.0,
+        "FTS5 BM25 channel must score active claim after >400 superseded claims"
+    );
+}
+
+#[test]
+fn unpinning_non_preference_claim_restores_default_decay_lambda() {
+    let embedder: Arc<dyn Embedder> = Arc::new(DeterministicLocalEmbedder::new());
+    let graph = MemoryGraph::open_in_memory(embedder).unwrap();
+    let now = 1_766_707_200_000i64;
+
+    // Non-preference claim: pin -> decay_lambda=0.0, unpin -> restores 0.008
+    let svc = graph
+        .record_claim(RecordClaimInput {
+            claim_id: None,
+            entity_name: "cache-tier".into(),
+            entity_kind: EntityKind::Service,
+            aliases: vec![],
+            predicate: "owner".into(),
+            content_text: "cache-tier owned by infra".into(),
+            source_kind: MemorySourceKind::UserAsserted,
+            source_event_id: EventId::from_parts(now as u64, 601),
+            supersedes_claim_id: None,
+            confidence_bps: 9_500,
+            salience: Some(1.0),
+            decay_lambda: None,
+            pinned: false,
+            valid_from_ms: now,
+            valid_to_ms: None,
+            tx_from_ms: now,
+        })
+        .unwrap();
+    assert!((svc.decay_lambda - DEFAULT_DECAY_LAMBDA).abs() < 1e-6);
+
+    let pinned = graph.set_claim_pinned(svc.claim_id, true).unwrap();
+    assert!(pinned.pinned);
+    assert_eq!(pinned.decay_lambda, 0.0);
+
+    let unpinned = graph.set_claim_pinned(svc.claim_id, false).unwrap();
+    assert!(!unpinned.pinned);
+    assert!(
+        (unpinned.decay_lambda - DEFAULT_DECAY_LAMBDA).abs() < 1e-6,
+        "unpinning non-preference claim must restore default decay_lambda ({DEFAULT_DECAY_LAMBDA}), got {}",
+        unpinned.decay_lambda
+    );
+
+    // Preference claim: unpin keeps decay_lambda = 0.0
+    let pref = graph
+        .record_claim(RecordClaimInput {
+            claim_id: None,
+            entity_name: "response-style".into(),
+            entity_kind: EntityKind::Preference,
+            aliases: vec![],
+            predicate: "format".into(),
+            content_text: "Prefer concise bullet summaries".into(),
+            source_kind: MemorySourceKind::UserAsserted,
+            source_event_id: EventId::from_parts(now as u64, 602),
+            supersedes_claim_id: None,
+            confidence_bps: 9_800,
+            salience: Some(1.0),
+            decay_lambda: None,
+            pinned: true,
+            valid_from_ms: now,
+            valid_to_ms: None,
+            tx_from_ms: now,
+        })
+        .unwrap();
+    let pref_unpinned = graph.set_claim_pinned(pref.claim_id, false).unwrap();
+    assert!(!pref_unpinned.pinned);
+    assert_eq!(
+        pref_unpinned.decay_lambda, 0.0,
+        "preference claims must keep decay_lambda = 0.0 when unpinned"
     );
 }

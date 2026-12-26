@@ -5,14 +5,16 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use meridian_kernel::{
-    ContextBudgetConfig, ContextBuildRequest, HistoryEntry, MerkleContextBuilder,
-    PrefixCacheCheckpoint, ProgressiveToolCatalog, SentinelStage1Decision, SentinelWatermark,
-    SkillRegistry, TIER0_MAX_TOKENS, TimingWheel, TimingWheelStats, WakeBudgetGuard,
-    compact_server_directory, compute_next_cadence_fire_ms, default_seed_cadences,
-    default_seed_sentinels, evaluate_sentinel_stage1, execute_recall_cas, next_quiet_hours_end_ms,
+    CompactionPolicy, MerkleContextBuilder, PrefixCacheCheckpoint, ProgressiveToolCatalog,
+    SentinelStage1Decision, SentinelWatermark, SkillRegistry, TIER0_MAX_TOKENS, TimingWheel,
+    TimingWheelStats, TurnContextBundle, WakeBudgetGuard, compact_server_directory,
+    compute_next_cadence_fire_ms, default_seed_cadences, default_seed_sentinels,
+    estimate_tokens_str, evaluate_sentinel_stage1, execute_recall_cas, next_quiet_hours_end_ms,
     normalize_cas_hash_query, reconcile_cadence_misfire, validate_cadence_spec,
 };
-use meridian_mcp::{McpServerHealthRow, PER_MCP_SERVER_SLOTS};
+use meridian_mcp::{
+    McpPolicyError, McpServerHealthRow, PER_MCP_SERVER_SLOTS, classify_tool_capability,
+};
 use meridian_memory::{
     BiTemporalSearchParams, McpMuxMemoryReadOnlySource, MemoryGraph, RecordClaimInput,
     SubmitProposalInput, build_embedder,
@@ -20,16 +22,16 @@ use meridian_memory::{
 use meridian_notify::{NotificationRequest, PushSubscriptionTarget, is_in_quiet_hours};
 use meridian_storage::Storage;
 use meridian_types::{
-    BudgetEnvelope, CadenceId, CadenceSpec, CapabilityMask, ClaimId, EntityKind, EventActor,
-    EventPayload, KvCacheTelemetry, MemoryProposalStatus, MemorySourceKind, MeridianConfig,
-    MisfirePolicy, ModelTier, NotificationUrgency, ProactiveRunId, ProactiveRunRecord, ProposalId,
-    QuietHoursPolicy, RecallCasRequest, ScheduleExpr, SentinelId, SentinelPredicate,
-    SentinelProbeKind, SentinelSnooze, SentinelSpec, ThreadId, TimestampMs, is_forbidden_server,
-    normalize_server_name,
+    BudgetEnvelope, CadenceId, CadenceSpec, CapabilityClass, CapabilityMask, ClaimId, EntityKind,
+    EventActor, EventPayload, KvCacheTelemetry, MemoryProposalStatus, MemorySourceKind,
+    MeridianConfig, MisfirePolicy, ModelTier, NotificationUrgency, ProactiveRunId,
+    ProactiveRunRecord, ProposalId, QuietHoursPolicy, RecallCasRequest, ScheduleExpr, SentinelId,
+    SentinelPredicate, SentinelProbeKind, SentinelSnooze, SentinelSpec, ThreadId, TimestampMs,
+    is_forbidden_server, normalize_server_name,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
@@ -350,20 +352,63 @@ impl AtlasServices {
         expired.into_iter().map(|e| e.payload).collect()
     }
 
-    /// Pre-turn Stage-1 progressive pre-mounter + Merkle KV-cache telemetry recorder.
-    pub fn compile_turn_telemetry(
+    /// Stage-1 deterministic read-only entity pre-mounter candidates for a user prompt.
+    pub fn pre_mount_candidates(
         &self,
         storage: &Storage,
-        allowed_servers: &std::collections::BTreeSet<String>,
+        thread_id: ThreadId,
+        user_prompt: &str,
+    ) -> Vec<String> {
+        let mounted_tools = storage
+            .list_threads(true)
+            .ok()
+            .and_then(|list| list.into_iter().find(|t| t.thread_id == thread_id))
+            .map(|t| t.mounted_tools)
+            .unwrap_or_default();
+        let cat = self.catalog.read().expect("catalog lock");
+        cat.pre_mount_for_prompt(user_prompt, &mounted_tools)
+    }
+
+    /// Returns true when the thread's uncompacted Tier-2 history plus latest compaction summary
+    /// has crossed the 75% high-water compaction trigger (`policy.trigger_threshold_tokens()`).
+    pub fn should_auto_compact(
+        &self,
+        storage: &Storage,
+        thread_id: ThreadId,
+        policy: CompactionPolicy,
+    ) -> bool {
+        let compactions = storage.list_compaction_nodes(thread_id).unwrap_or_default();
+        let latest_comp = compactions.last();
+        let compacted_up_to = latest_comp.map(|c| c.span_end_seq).unwrap_or(0);
+        let parent_tokens = latest_comp
+            .map(|c| estimate_tokens_str(&c.summary_text))
+            .unwrap_or(0);
+        let items_tokens: u64 = storage
+            .list_messages(thread_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| m.stream_seq > compacted_up_to)
+            .map(|m| estimate_tokens_str(&m.content_text) + 12)
+            .sum();
+        parent_tokens.saturating_add(items_tokens) >= policy.trigger_threshold_tokens()
+    }
+
+    /// Gathers the deterministic `TurnContextBundle` (pinned profile claims, bi-temporal memory
+    /// snippets, mounted tool JSON schemas, loaded skill docs, and previous prefix checkpoint)
+    /// to pass into `KernelInput::SubmitUserMessage` so `Kernel::step` compiles the single
+    /// authoritative prompt used for CAS, telemetry, and harness execution.
+    pub fn prepare_turn_context(
+        &self,
+        storage: &Storage,
         thread_id: ThreadId,
         user_prompt: &str,
         now_ms: TimestampMs,
-    ) -> (Vec<String>, KvCacheTelemetry) {
+    ) -> TurnContextBundle {
         let thread = storage
             .list_threads(true)
             .ok()
             .and_then(|list| list.into_iter().find(|t| t.thread_id == thread_id));
-        let mut mounted_tools = thread
+        let mounted_tools = thread
             .as_ref()
             .map(|t| t.mounted_tools.clone())
             .unwrap_or_default();
@@ -372,45 +417,32 @@ impl AtlasServices {
             .map(|t| t.mounted_skills.clone())
             .unwrap_or_default();
 
-        // Stage-1 deterministic read-only pre-mounter
-        let newly_pre_mounted = {
-            let cat = self.catalog.read().expect("catalog lock");
-            cat.pre_mount_for_prompt(user_prompt, &mounted_tools)
-        };
-        for tid in &newly_pre_mounted {
-            if !mounted_tools.iter().any(|x| x == tid) {
-                mounted_tools.push(tid.clone());
-            }
-        }
-
         let mounted_schemas = {
             let cat = self.catalog.read().expect("catalog lock");
             cat.render_mounted_schemas(&mounted_tools)
         };
         let loaded_skill_docs = self.skills.render_loaded_skills(&mounted_skills);
 
-        let compactions = storage.list_compaction_nodes(thread_id).unwrap_or_default();
-        let latest_comp = compactions.last();
-        let compacted_up_to = latest_comp.map(|c| c.span_end_seq).unwrap_or(0);
-
-        let history: Vec<HistoryEntry> = storage
-            .list_messages(thread_id)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|m| m.stream_seq > compacted_up_to)
-            .map(|m| HistoryEntry {
-                role: m.role,
-                content: m.content_text,
-            })
+        // Fetch active pinned profile claims in deterministic monotonic order for Tier-1 stability.
+        let pinned_claims = self
+            .memory
+            .list_pinned_claims(now_ms, now_ms, 64)
+            .unwrap_or_default();
+        let pinned_ids: HashSet<ClaimId> = pinned_claims.iter().map(|c| c.claim_id).collect();
+        let pinned_profile_claims: Vec<String> = pinned_claims
+            .iter()
+            .map(|c| format!("[{} · {}]: {}", c.entity_name, c.predicate, c.content_text))
             .collect();
 
-        // Retrieve top bi-temporal memory snippets (placed strictly in Tier-3 tail!)
+        // Retrieve top bi-temporal memory snippets (placed strictly in Tier-3 ephemeral tail!).
+        // Exclude claims already rendered in Tier-1 Pinned Profile so Tier-3 budget isn't duplicated.
         let mem_hits = self
             .memory
             .search(&BiTemporalSearchParams::current(user_prompt, now_ms))
             .unwrap_or_default();
-        let mem_snippets: Vec<String> = mem_hits
+        let retrieved_memory_snippets: Vec<String> = mem_hits
             .iter()
+            .filter(|h| !pinned_ids.contains(&h.claim.claim_id))
             .take(8)
             .map(|h| {
                 format!(
@@ -420,41 +452,44 @@ impl AtlasServices {
             })
             .collect();
 
-        let prev_cp = self
+        let prev_prefix_checkpoint = self
             .prefix_checkpoints
             .lock()
             .expect("cp lock")
             .get(&thread_id)
             .cloned();
 
-        let req = ContextBuildRequest {
-            allowed_servers,
-            pinned_profile_claims: &[],
-            mounted_tools: &mounted_tools,
-            mounted_tool_schemas: Some(&mounted_schemas),
-            loaded_skills: &mounted_skills,
-            loaded_skill_docs: Some(&loaded_skill_docs),
-            latest_compaction: latest_comp,
-            history: &history,
-            retrieved_memory_snippets: &mem_snippets,
+        TurnContextBundle {
+            pinned_profile_claims,
+            mounted_tool_schemas: Some(mounted_schemas),
+            loaded_skill_docs: if loaded_skill_docs.trim().is_empty() {
+                None
+            } else {
+                Some(loaded_skill_docs)
+            },
+            retrieved_memory_snippets,
             active_work_summary: None,
-            steers: &[],
-            current_user_message: user_prompt,
-            now_ms,
-            budget: ContextBudgetConfig::default(),
-        };
-        let compiled = MerkleContextBuilder::build_v3(&req, prev_cp.as_ref());
+            context_budget: None,
+            prev_prefix_checkpoint,
+        }
+    }
 
+    /// Records the exact Merkle KV-cache telemetry and prefix checkpoint computed by `Kernel::step`
+    /// for a dispatched turn.
+    pub fn record_turn_telemetry(
+        &self,
+        thread_id: ThreadId,
+        telemetry: KvCacheTelemetry,
+        checkpoint: PrefixCacheCheckpoint,
+    ) {
         self.prefix_checkpoints
             .lock()
             .expect("cp lock")
-            .insert(thread_id, PrefixCacheCheckpoint::from_compiled(&compiled));
+            .insert(thread_id, checkpoint);
         self.latest_telemetry
             .lock()
             .expect("telemetry lock")
-            .insert(thread_id, compiled.telemetry.clone());
-
-        (newly_pre_mounted, compiled.telemetry)
+            .insert(thread_id, telemetry);
     }
 
     /// Executes built-in `R0_Pure` `meridian.*` meta-tools (`recall_cas`, `search_tools`, `mount_tools`, `load_skill`).
@@ -774,11 +809,53 @@ impl AtlasServices {
                     if is_forbidden_server(server) || is_forbidden_server(tool) {
                         return Err("security violation: admitter excluded from sentinels".into());
                     }
+                    let norm = normalize_server_name(server);
+                    let cap = classify_tool_capability(&norm, tool);
+                    if cap == CapabilityClass::XForbidden {
+                        return Err(format!(
+                            "policy violation: sentinel probe '{norm}.{tool}' is forbidden"
+                        ));
+                    }
+                    if !cap.is_read_only() {
+                        return Err(format!(
+                            "policy violation: sentinel Stage-1 probe '{norm}.{tool}' must be read-only ({cap:?})"
+                        ));
+                    }
                     let args: Value = serde_json::from_str(args_json).unwrap_or_else(|_| json!({}));
-                    match runtime.mcp().call_tool(server, tool, args).await {
+                    match runtime.mcp().call_tool(&norm, tool, args).await {
                         Ok(res) => serde_json::from_str::<Value>(&res.content_text).unwrap_or_else(
                             |_| json!({ "raw": res.content_text, "value": 0.0, "max_restarts": 0 }),
                         ),
+                        Err(McpPolicyError::SecurityPolicyViolation {
+                            server,
+                            tool,
+                            rule,
+                            layer,
+                        }) => {
+                            warn!(
+                                sentinel = %spec.name,
+                                %server,
+                                %tool,
+                                %rule,
+                                ?layer,
+                                "sentinel Stage-1 MCP probe rejected by security policy"
+                            );
+                            return Err(format!(
+                                "policy violation ({layer:?}): {server}.{tool} rejected ({rule})"
+                            ));
+                        }
+                        Err(McpPolicyError::WriteBlockedDirect { server, tool, cap }) => {
+                            warn!(
+                                sentinel = %spec.name,
+                                %server,
+                                %tool,
+                                ?cap,
+                                "sentinel Stage-1 MCP probe rejected: non-read-only tool"
+                            );
+                            return Err(format!(
+                                "policy violation: sentinel Stage-1 probe '{server}.{tool}' blocked ({cap:?} is not read-only)"
+                            ));
+                        }
                         Err(e) => {
                             debug!(sentinel = %spec.name, error = %e, "sentinel Stage-1 MCP probe offline; returning baseline");
                             json!({ "probe_offline": true, "error": e.to_string(), "value": 0.0, "max_restarts": 0 })
@@ -1299,6 +1376,9 @@ async fn post_correct_memory_claim(
     let Ok(old_id) = ClaimId::from_str(&id) else {
         return api_error(StatusCode::BAD_REQUEST, "invalid claim_id");
     };
+    if req.new_content_text.trim().is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "new_content_text cannot be empty");
+    }
     let Some(old) = state
         .runtime
         .atlas()
@@ -2096,6 +2176,21 @@ async fn post_upsert_sentinel(
                 format!("server '{norm}' not allowed"),
             );
         }
+        let cap = classify_tool_capability(&norm, tool);
+        if cap == CapabilityClass::XForbidden {
+            return api_error(
+                StatusCode::FORBIDDEN,
+                format!("sentinel probe tool '{norm}.{tool}' is forbidden by policy"),
+            );
+        }
+        if !cap.is_read_only() {
+            return api_error(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "sentinel Stage-1 probe '{norm}.{tool}' must be strictly read-only (classified as {cap:?})"
+                ),
+            );
+        }
     }
     let now = runtime::now_ms();
     let id = req
@@ -2236,7 +2331,14 @@ async fn post_run_sentinel(
             Json(json!({ "run": run, "decision": decision })),
         )
             .into_response(),
-        Err(e) => api_error(StatusCode::BAD_REQUEST, e),
+        Err(e) => {
+            let status = if e.contains("policy violation") || e.contains("security violation") {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            api_error(status, e)
+        }
     }
 }
 
@@ -2694,6 +2796,546 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(health["admitter_excluded_layers"], 3);
         assert_eq!(health["servers"].as_array().unwrap().len(), 14);
+
+        runtime.shutdown().await;
+    }
+
+    async fn wait_for_idle_thread(runtime: &RuntimeHandle, thread_id: ThreadId) {
+        for _ in 0..100 {
+            let active = runtime
+                .storage()
+                .list_threads(true)
+                .unwrap()
+                .into_iter()
+                .find(|t| t.thread_id == thread_id)
+                .and_then(|t| t.active_turn_id);
+            if active.is_none() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("thread {thread_id} did not become idle in time");
+    }
+
+    #[tokio::test]
+    async fn live_chat_turn_wires_pinned_profile_memory_tool_schemas_skill_docs_and_consistent_telemetry()
+     {
+        let dir = tempdir().unwrap();
+        let mut cfg = MeridianConfig::default();
+        cfg.data_dir = dir.path().to_path_buf();
+        cfg.harness.primary = HarnessKind::Mock;
+        cfg.mcp.token_path = dir.path().join("missing-token");
+        let storage = Storage::open(&cfg.data_dir).unwrap();
+        let mcp = McpMuxClient::from_config(&cfg.mcp).unwrap();
+        let scrubber = Arc::new(SecretScrubber::new());
+
+        let captured = Arc::new(Mutex::new(Vec::<meridian_harness::StepRequest>::new()));
+        let mut router =
+            meridian_harness::HarnessRouter::from_config(&cfg.harness, scrubber.clone());
+        router.register_backend(
+            HarnessKind::Mock,
+            Arc::new(meridian_harness::MockHarness::recording(captured.clone())),
+        );
+
+        let runtime =
+            RuntimeHandle::spawn_with_harness_router(cfg, storage, mcp, router, scrubber).unwrap();
+        let app = build_router(AppState::new(runtime.clone()));
+
+        // 1. Seed a pinned profile claim (Tier-1) and a non-pinned bi-temporal memory claim (Tier-3)
+        let (st, _) = json_response(
+            &app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/memory/claims")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "entity_name": "Travis",
+                        "entity_kind": "preference",
+                        "predicate": "timezone_pref",
+                        "content_text": "PINNED_PROFILE_CANARY_TORONTO_TZ",
+                        "pinned": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        let (st, _) = json_response(
+            &app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/memory/claims")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "entity_name": "nebula-service",
+                        "entity_kind": "service",
+                        "predicate": "runbook_fact",
+                        "content_text": "RETRIEVED_MEMORY_CANARY_NEBULA_PORT_9443",
+                        "pinned": false
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        // 2. Create thread, mount a tool, and load a skill
+        let (st, th) = json_response(
+            &app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/threads")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "title": "Live Context Wiring", "harness_kind": "mock" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let thread_id_str = th["thread"]["thread_id"].as_str().unwrap().to_string();
+        let thread_id = ThreadId::from_str(&thread_id_str).unwrap();
+
+        let (st, _) = json_response(
+            &app,
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/threads/{thread_id_str}/mount-tools"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "tool_ids": ["grafana.query_prometheus"] }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, skills_res) = json_response(
+            &app,
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/catalog/skills")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let first_skill_id = skills_res["skills"][0]["skill_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let expected_skill_doc = runtime
+            .atlas()
+            .skills()
+            .render_loaded_skills(&[first_skill_id.clone()]);
+        assert!(!expected_skill_doc.trim().is_empty());
+
+        let (st, _) = json_response(
+            &app,
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/threads/{thread_id_str}/load-skill"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "skill_id": first_skill_id }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // 3. Submit live chat message mentioning k8s pods (Stage-1 pre-mount!) and nebula-service (memory!)
+        let mut rx = runtime.subscribe_stream();
+        let (st, _) = json_response(
+            &app,
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/threads/{thread_id_str}/messages"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "text": "Inspect k8s pod status for nebula-service",
+                        "harness_override": "mock"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED);
+        wait_for_idle_thread(&runtime, thread_id).await;
+
+        let prompts: Vec<String> = captured
+            .lock()
+            .expect("captured lock")
+            .iter()
+            .map(|r| r.compiled_prompt.clone())
+            .collect();
+        assert_eq!(prompts.len(), 1);
+        let prompt = &prompts[0];
+
+        // Assert ALL 4 live context components reached the actual harness prompt!
+        assert!(
+            prompt.contains("Pinned Profile:")
+                && prompt.contains("PINNED_PROFILE_CANARY_TORONTO_TZ"),
+            "live harness prompt missing pinned profile claim:\n{prompt}"
+        );
+        assert!(
+            prompt.contains("Retrieved Bi-Temporal Memory:")
+                && prompt.contains("RETRIEVED_MEMORY_CANARY_NEBULA_PORT_9443"),
+            "live harness prompt missing retrieved bi-temporal memory snippet:\n{prompt}"
+        );
+        assert!(
+            prompt.contains("TOOL grafana.query_prometheus")
+                && prompt.contains("datasourceUid")
+                && prompt.contains("TOOL kubernetes.pods_list"),
+            "live harness prompt missing rendered mounted tool JSON schemas (manual + pre-mounted):\n{prompt}"
+        );
+        assert!(
+            prompt.contains("Loaded Skills:") && prompt.contains(&expected_skill_doc),
+            "live harness prompt missing rendered loaded skill docs:\n{prompt}"
+        );
+
+        // Verify 100% consistency between dispatched prompt, CAS blob, SSE kv_telemetry, and /context API!
+        let prompt_hash = meridian_types::CasHash::from_bytes(prompt.as_bytes());
+        let (cas_bytes, _) = runtime.storage().get_cas_blob(&prompt_hash).unwrap();
+        assert_eq!(
+            cas_bytes,
+            prompt.as_bytes(),
+            "persisted CAS prompt blob must match exact dispatched harness prompt"
+        );
+
+        let (st, ctx_json) = json_response(
+            &app,
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/threads/{thread_id_str}/context"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let api_t0 = ctx_json["telemetry"]["prefix_hash_t0"].as_str().unwrap();
+        let api_t1 = ctx_json["telemetry"]["prefix_hash_t1"].as_str().unwrap();
+        let api_t2 = ctx_json["telemetry"]["prefix_hash_t2"].as_str().unwrap();
+
+        let mut saw_kv_frame = false;
+        while let Ok(frame) = rx.try_recv() {
+            if frame.kind == "kv_telemetry" && frame.thread_id == Some(thread_id) {
+                let msg = frame.message.unwrap();
+                assert_eq!(msg["prefix_hash_t0"].as_str().unwrap(), api_t0);
+                assert_eq!(msg["prefix_hash_t1"].as_str().unwrap(), api_t1);
+                assert_eq!(msg["prefix_hash_t2"].as_str().unwrap(), api_t2);
+                saw_kv_frame = true;
+            }
+        }
+        assert!(
+            saw_kv_frame,
+            "SSE stream must emit matching kv_telemetry frame"
+        );
+
+        // Turn 2 (no new Stage-1 tool keywords) should hit T0, T1, and T2 KV-cache prefixes!
+        let (st, _) = json_response(
+            &app,
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/threads/{thread_id_str}/messages"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "text": "Follow up on nebula-service status",
+                        "harness_override": "mock"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED);
+        wait_for_idle_thread(&runtime, thread_id).await;
+
+        let (st, ctx2) = json_response(
+            &app,
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/threads/{thread_id_str}/context"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(ctx2["telemetry"]["t0_cache_hit"], true);
+        assert_eq!(ctx2["telemetry"]["t1_cache_hit"], true);
+        assert_eq!(ctx2["telemetry"]["t2_cache_hit"], true);
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn live_chat_turns_auto_trigger_lossless_compaction_when_tier2_exceeds_75_percent() {
+        let dir = tempdir().unwrap();
+        let mut cfg = MeridianConfig::default();
+        cfg.data_dir = dir.path().to_path_buf();
+        cfg.harness.primary = HarnessKind::Mock;
+        cfg.mcp.token_path = dir.path().join("missing-token");
+        let storage = Storage::open(&cfg.data_dir).unwrap();
+        let mcp = McpMuxClient::from_config(&cfg.mcp).unwrap();
+        let scrubber = Arc::new(SecretScrubber::new());
+
+        let captured = Arc::new(Mutex::new(Vec::<meridian_harness::StepRequest>::new()));
+        let mut router =
+            meridian_harness::HarnessRouter::from_config(&cfg.harness, scrubber.clone());
+        router.register_backend(
+            HarnessKind::Mock,
+            Arc::new(meridian_harness::MockHarness::recording(captured.clone())),
+        );
+
+        let runtime =
+            RuntimeHandle::spawn_with_harness_router(cfg, storage, mcp, router, scrubber).unwrap();
+        let app = build_router(AppState::new(runtime.clone()));
+
+        let (st, th) = json_response(
+            &app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/threads")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "title": "Auto Compaction Live Test", "harness_kind": "mock" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let thread_id_str = th["thread"]["thread_id"].as_str().unwrap().to_string();
+        let thread_id = ThreadId::from_str(&thread_id_str).unwrap();
+
+        // Default Tier-2 budget = 120,000 tokens; 75% auto-compaction trigger = 90,000 tokens (~360 KB).
+        // Send 9 turns of ~48 KB (~12,000 tokens) each -> after Turn 8, Tier-2 crosses 96,000 tokens (>75%)
+        // with >6 turns so Turn 9 MUST auto-trigger lossless compaction without calling /compact!
+        let filler = "telemetry-diagnostic-payload-block-0123456789\n".repeat(1_050);
+        for round in 1..=9usize {
+            let text = format!("ROUND_{round}_MARKER_AUTO_COMPACT_CANARY\n{filler}");
+            let (st, _) = json_response(
+                &app,
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/threads/{thread_id_str}/messages"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "text": text,
+                            "harness_override": "mock"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::ACCEPTED);
+            wait_for_idle_thread(&runtime, thread_id).await;
+        }
+
+        // Verify lossless compaction auto-triggered WITHOUT any manual /compact call!
+        let compactions = runtime.storage().list_compaction_nodes(thread_id).unwrap();
+        assert!(
+            !compactions.is_empty(),
+            "Tier-2 exceeding 75% of budget must auto-trigger lossless compaction during live turns"
+        );
+        let latest_comp = compactions.last().unwrap();
+        assert!(
+            !latest_comp.pointer_stubs.is_empty(),
+            "auto-triggered compaction node must contain CAS pointer stubs"
+        );
+
+        // Latest live prompt sent to harness must render the lossless compaction summary + CAS stubs
+        let last_prompt = captured
+            .lock()
+            .expect("captured lock")
+            .last()
+            .unwrap()
+            .compiled_prompt
+            .clone();
+        assert!(
+            last_prompt.contains("Lossless Compaction Summary"),
+            "live turn prompt after auto-compaction must include compaction summary"
+        );
+        let first_stub = &latest_comp.pointer_stubs[0];
+        assert!(
+            last_prompt.contains(&first_stub.render_stub_line()),
+            "live turn prompt after auto-compaction must include CAS recall pointer stub"
+        );
+
+        // And the compacted earliest turn must still be verbatim-recallable via meridian.recall_cas!
+        let (st_r, recalled) = json_response(
+            &app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/tools/recall-cas")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "hash": format!("b3_{}", &first_stub.cas_hash.to_hex()[..12]),
+                        "mode": "grep",
+                        "query": "ROUND_1_MARKER_AUTO_COMPACT_CANARY"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_r, StatusCode::OK);
+        assert!(
+            recalled["content"]
+                .as_str()
+                .unwrap()
+                .contains("ROUND_1_MARKER_AUTO_COMPACT_CANARY")
+        );
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sentinel_rejects_mutating_w2_probe_at_creation_and_execution_not_treated_as_offline() {
+        let dir = tempdir().unwrap();
+        let mut cfg = MeridianConfig::default();
+        cfg.data_dir = dir.path().to_path_buf();
+        cfg.harness.primary = HarnessKind::Mock;
+        cfg.mcp.token_path = dir.path().join("missing-token");
+        let storage = Storage::open(&cfg.data_dir).unwrap();
+        let mcp = McpMuxClient::from_config(&cfg.mcp).unwrap();
+        let runtime =
+            RuntimeHandle::spawn(cfg, storage, mcp, Arc::new(SecretScrubber::new())).unwrap();
+        let app = build_router(AppState::new(runtime.clone()));
+
+        // 1. Creation time MUST reject mutating W2 tools with 403 Forbidden
+        let (st, body) = json_response(
+            &app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/proactive/sentinels")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "Mutating Slack Probe",
+                        "poll_interval_secs": 60,
+                        "probe": {
+                            "kind": "mcp_read_query",
+                            "server": "slack",
+                            "tool": "conversations_add_message",
+                            "args_json": "{}"
+                        },
+                        "predicate": {
+                            "op": "json_path_gt",
+                            "path": "value",
+                            "threshold": 1.0
+                        },
+                        "enabled": false
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert!(
+            body["error"].as_str().unwrap_or("").contains("read-only"),
+            "expected read-only policy rejection, got: {body}"
+        );
+
+        // 2. Read-only probe tool MUST succeed at creation time
+        let (st_ok, _) = json_response(
+            &app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/proactive/sentinels")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "Read-Only K8s Probe",
+                        "poll_interval_secs": 60,
+                        "probe": {
+                            "kind": "mcp_read_query",
+                            "server": "kubernetes",
+                            "tool": "pods_list",
+                            "args_json": "{}"
+                        },
+                        "predicate": {
+                            "op": "json_path_gt",
+                            "path": "value",
+                            "threshold": 1.0
+                        },
+                        "enabled": false
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::CREATED);
+
+        // 3. Even if a legacy/tampered W2 sentinel spec exists in storage, execute_sentinel MUST
+        //    return an explicit policy violation error (403) instead of treating it as probe_offline!
+        let legacy_id = SentinelId::new_random();
+        let legacy_spec = SentinelSpec {
+            id: legacy_id,
+            name: "Legacy Mutating Sentinel".to_string(),
+            poll_interval_secs: 60,
+            probe: SentinelProbeKind::McpReadQuery {
+                server: "deployer".to_string(),
+                tool: "provision".to_string(),
+                args_json: "{}".to_string(),
+            },
+            predicate: SentinelPredicate::JsonPathGt {
+                path: "value".to_string(),
+                threshold: 0.5,
+            },
+            dedup_key_path: None,
+            min_consecutive_matches: 1,
+            cooldown_secs: 60,
+            triage_tier: ModelTier::T0Fast,
+            triage_budget: BudgetEnvelope::default(),
+            urgency: NotificationUrgency::P1Action,
+            enabled: false,
+        };
+        runtime
+            .storage()
+            .upsert_sentinel(&legacy_spec, "{}", 0, 0, None, 0, 0, None, None)
+            .unwrap();
+
+        let exec_res = runtime
+            .atlas()
+            .execute_sentinel(&runtime, legacy_id, false, None, runtime::now_ms())
+            .await;
+        let err_msg = exec_res.expect_err("mutating sentinel must fail with policy violation");
+        assert!(
+            err_msg.contains("policy violation"),
+            "expected explicit policy violation, got: {err_msg}"
+        );
+
+        let (st_run, run_body) = json_response(
+            &app,
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/proactive/sentinels/{legacy_id}/run"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "dry_run": false }).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_run, StatusCode::FORBIDDEN);
+        assert!(
+            run_body["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("policy violation")
+        );
 
         runtime.shutdown().await;
     }

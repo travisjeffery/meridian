@@ -49,11 +49,11 @@ use meridian_types::{
     ApprovalState, BudgetEnvelope, BudgetError, BudgetUsage, CallId, CapabilityClass,
     CapabilityMask, CasHash, CasPointerStub, CompactionId, CompactionNode, CriticVerdict,
     DEFAULT_ALLOWED_SERVERS, DeadLetterResolution, EdgeCondition, EventActor, EventEnvelope,
-    EventId, EventPayload, HarnessKind, LeaseId, MAX_CRITIC_REVISIONS, MAX_WORKER_DEPTH, MessageId,
-    ModelFamily, ModelTier, NodeId, NodeKind, NotificationId, NotificationUrgency, OutboxIntentId,
-    OutboxState, ReconcileOutcome, SecurityLayer, ThreadId, TimestampMs, ToolState, TraceId,
-    TurnId, TurnState, WorkerState, canonicalize_json_str, derive_idempotency_key,
-    is_forbidden_server, is_high_risk_action, normalize_server_name,
+    EventId, EventPayload, HarnessKind, KvCacheTelemetry, LeaseId, MAX_CRITIC_REVISIONS,
+    MAX_WORKER_DEPTH, MessageId, ModelFamily, ModelTier, NodeId, NodeKind, NotificationId,
+    NotificationUrgency, OutboxIntentId, OutboxState, ReconcileOutcome, SecurityLayer, ThreadId,
+    TimestampMs, ToolState, TraceId, TurnId, TurnState, WorkerState, canonicalize_json_str,
+    derive_idempotency_key, is_forbidden_server, is_high_risk_action, normalize_server_name,
 };
 use serde::{Deserialize, Serialize};
 use smallvec::{SmallVec, smallvec};
@@ -452,6 +452,28 @@ pub struct WorkGraphEdgeSpec {
     pub condition: EdgeCondition,
 }
 
+/// Pre-fetched deterministic context bundle supplied by the outer I/O shell on a live turn.
+/// Keeps `Kernel::step` 100% Sans-IO deterministic while ensuring pinned profile claims,
+/// bi-temporal memory snippets, mounted tool JSON schemas, and loaded skill docs flow into
+/// the exact prompt dispatched to the harness and recorded in CAS / telemetry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnContextBundle {
+    #[serde(default)]
+    pub pinned_profile_claims: Vec<String>,
+    #[serde(default)]
+    pub mounted_tool_schemas: Option<String>,
+    #[serde(default)]
+    pub loaded_skill_docs: Option<String>,
+    #[serde(default)]
+    pub retrieved_memory_snippets: Vec<String>,
+    #[serde(default)]
+    pub active_work_summary: Option<String>,
+    #[serde(default)]
+    pub context_budget: Option<ContextBudgetConfig>,
+    #[serde(default)]
+    pub prev_prefix_checkpoint: Option<PrefixCacheCheckpoint>,
+}
+
 #[derive(Debug, Clone)]
 pub enum KernelInput {
     CreateThread {
@@ -474,6 +496,7 @@ pub enum KernelInput {
         budget: BudgetEnvelope,
         device_id: String,
         harness_override: Option<HarnessKind>,
+        context: TurnContextBundle,
     },
     SteerTurn {
         thread_id: ThreadId,
@@ -756,6 +779,8 @@ pub enum Effect {
         prefix_hash_t1: CasHash,
         prefix_hash_t2: CasHash,
         prompt_cas_hash: CasHash,
+        telemetry: KvCacheTelemetry,
+        prefix_checkpoint: PrefixCacheCheckpoint,
     },
     CancelScope {
         thread_id: ThreadId,
@@ -940,6 +965,7 @@ impl Kernel {
                 budget,
                 device_id,
                 harness_override,
+                context,
             } => {
                 if text.trim().is_empty() {
                     return Err(KernelError::InvalidInput(
@@ -1028,21 +1054,25 @@ impl Kernel {
 
                 let ctx_req = ContextBuildRequest {
                     allowed_servers: &state.allowed_servers,
-                    pinned_profile_claims: &[],
+                    pinned_profile_claims: &context.pinned_profile_claims,
                     mounted_tools: &thread.mounted_tools,
-                    mounted_tool_schemas: None,
+                    mounted_tool_schemas: context.mounted_tool_schemas.as_deref(),
                     loaded_skills: &thread.mounted_skills,
-                    loaded_skill_docs: None,
+                    loaded_skill_docs: context.loaded_skill_docs.as_deref(),
                     latest_compaction: latest_compaction.as_ref(),
                     history: &history,
-                    retrieved_memory_snippets: &[],
-                    active_work_summary: None,
+                    retrieved_memory_snippets: &context.retrieved_memory_snippets,
+                    active_work_summary: context.active_work_summary.as_deref(),
                     steers: &[],
                     current_user_message: &text,
                     now_ms,
-                    budget: ContextBudgetConfig::default(),
+                    budget: context.context_budget.unwrap_or_default(),
                 };
-                let compiled = MerkleContextBuilder::build_v3(&ctx_req, None);
+                let compiled = MerkleContextBuilder::build_v3(
+                    &ctx_req,
+                    context.prev_prefix_checkpoint.as_ref(),
+                );
+                let prefix_checkpoint = PrefixCacheCheckpoint::from_compiled(&compiled);
 
                 out.effects.push(Effect::PersistCasBlob {
                     hash: compiled.prompt_cas_hash,
@@ -1098,6 +1128,8 @@ impl Kernel {
                     prefix_hash_t1: compiled.prefix_hash_t1,
                     prefix_hash_t2: compiled.prefix_hash_t2,
                     prompt_cas_hash: compiled.prompt_cas_hash,
+                    telemetry: compiled.telemetry,
+                    prefix_checkpoint,
                 });
             }
 
@@ -1610,11 +1642,21 @@ impl Kernel {
                         .get(&thread_id)
                         .ok_or(KernelError::ThreadNotFound(thread_id))?
                         .clone();
+                    let latest_compaction = state
+                        .compaction_nodes
+                        .get(&thread_id)
+                        .and_then(|nodes| nodes.last())
+                        .cloned();
+                    let compacted_up_to = latest_compaction
+                        .as_ref()
+                        .map(|c| c.span_end_seq)
+                        .unwrap_or(0);
                     let history: Vec<HistoryEntry> = state
                         .messages
                         .get(&thread_id)
                         .map(|msgs| {
                             msgs.iter()
+                                .filter(|m| m.stream_seq > compacted_up_to)
                                 .map(|m| HistoryEntry {
                                     role: m.role.clone(),
                                     content: m.content_text.clone(),
@@ -1627,14 +1669,24 @@ impl Kernel {
                          Synthesize the answer for the user based on this tool output.",
                         tc.server, tc.tool_name, output_preview
                     );
-                    let compiled = MerkleContextBuilder::build(
-                        &state.allowed_servers,
-                        &thread.mounted_tools,
-                        &history,
-                        &turn.steering_directives,
-                        &tool_summary,
+                    let ctx_req = ContextBuildRequest {
+                        allowed_servers: &state.allowed_servers,
+                        pinned_profile_claims: &[],
+                        mounted_tools: &thread.mounted_tools,
+                        mounted_tool_schemas: None,
+                        loaded_skills: &thread.mounted_skills,
+                        loaded_skill_docs: None,
+                        latest_compaction: latest_compaction.as_ref(),
+                        history: &history,
+                        retrieved_memory_snippets: &[],
+                        active_work_summary: None,
+                        steers: &turn.steering_directives,
+                        current_user_message: &tool_summary,
                         now_ms,
-                    );
+                        budget: ContextBudgetConfig::default(),
+                    };
+                    let compiled = MerkleContextBuilder::build_v3(&ctx_req, None);
+                    let prefix_checkpoint = PrefixCacheCheckpoint::from_compiled(&compiled);
                     out.effects.push(Effect::RunHarnessStep {
                         thread_id,
                         turn_id,
@@ -1647,6 +1699,8 @@ impl Kernel {
                         prefix_hash_t1: compiled.prefix_hash_t1,
                         prefix_hash_t2: compiled.prefix_hash_t2,
                         prompt_cas_hash: compiled.prompt_cas_hash,
+                        telemetry: compiled.telemetry,
+                        prefix_checkpoint,
                     });
                 }
             }
@@ -4188,15 +4242,6 @@ impl Kernel {
                     })
                     .unwrap_or_default();
 
-                // Persist raw message blobs into CAS so pointer stubs are ALWAYS verbatim-recallable!
-                for item in &msgs {
-                    out.effects.push(Effect::PersistCasBlob {
-                        hash: item.cas_hash,
-                        media_type: "text/plain; charset=utf-8".to_string(),
-                        bytes: item.content.as_bytes().to_vec(),
-                    });
-                }
-
                 // Protect any turn referenced by an active PendingReview Outbox Intent
                 let protected_turns: std::collections::HashSet<TurnId> = state
                     .outbox_intents
@@ -4220,6 +4265,15 @@ impl Kernel {
                     force,
                     now_ms,
                 ) {
+                    // Persist raw message blobs for the compacted span into CAS so pointer stubs
+                    // are ALWAYS verbatim-recallable via meridian.recall_cas!
+                    for item in &msgs[..planned.kept_items_start_index] {
+                        out.effects.push(Effect::PersistCasBlob {
+                            hash: item.cas_hash,
+                            media_type: "text/plain; charset=utf-8".to_string(),
+                            bytes: item.content.as_bytes().to_vec(),
+                        });
+                    }
                     let trace_id = state.rng.next_trace_id(now_ms);
                     let parents: SmallVec<[EventId; 2]> =
                         thread.last_event_id.into_iter().collect();
@@ -6531,6 +6585,7 @@ mod tests {
                 budget: BudgetEnvelope::default(),
                 device_id: "desktop".into(),
                 harness_override: None,
+                context: TurnContextBundle::default(),
             },
             2_000,
         )
@@ -7029,6 +7084,7 @@ mod tests {
                 budget: BudgetEnvelope::default(),
                 device_id: "desktop".into(),
                 harness_override: None,
+                context: TurnContextBundle::default(),
             },
             2_000,
         )
