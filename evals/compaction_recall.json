@@ -1,0 +1,93 @@
+[
+  {
+    "id": "compact-01-turn2-tls-error-grep",
+    "total_turns": 40,
+    "buried_turn_seq": 2,
+    "source_label": "victorialogs.query",
+    "media_type": "application/json",
+    "payload": "{\"service\":\"auth-proxy\",\"errors\":[{\"code\":\"ERR_TLS_HANDSHAKE_9481\",\"upstream\":\"idp-east-2\",\"count\":142}]}",
+    "recall_mode": "grep",
+    "recall_query": "ERR_TLS_HANDSHAKE_9481",
+    "expected_substring": "ERR_TLS_HANDSHAKE_9481"
+  },
+  {
+    "id": "compact-02-turn2-jq-path",
+    "total_turns": 40,
+    "buried_turn_seq": 2,
+    "source_label": "victorialogs.query",
+    "media_type": "application/json",
+    "payload": "{\"service\":\"auth-proxy\",\"errors\":[{\"code\":\"ERR_TLS_HANDSHAKE_9481\",\"upstream\":\"idp-east-2\",\"count\":142}]}",
+    "recall_mode": "jq",
+    "recall_query": ".errors[0].upstream",
+    "expected_substring": "idp-east-2"
+  },
+  {
+    "id": "compact-03-turn3-k8s-oom-marker",
+    "total_turns": 36,
+    "buried_turn_seq": 3,
+    "source_label": "kubernetes.pods_log",
+    "media_type": "text/plain",
+    "payload": "2026-12-26T09:11:02Z FATAL container=worker-7 exit_code=137 reason=OOMKilled marker=K8S_OOM_7721A",
+    "recall_mode": "grep",
+    "recall_query": "K8S_OOM_7721A",
+    "expected_substring": "exit_code=137 reason=OOMKilled marker=K8S_OOM_7721A"
+  },
+  {
+    "id": "compact-04-turn1-head-slice",
+    "total_turns": 32,
+    "buried_turn_seq": 1,
+    "source_label": "grafana.query_prometheus",
+    "media_type": "text/plain",
+    "payload": "PROM_HEADER_CANARY_402: p99_ms=412.7 region=ca-central-1 cluster=prod-core",
+    "recall_mode": "head",
+    "recall_query": null,
+    "expected_substring": "PROM_HEADER_CANARY_402"
+  },
+  {
+    "id": "compact-05-turn4-range-slice",
+    "total_turns": 30,
+    "buried_turn_seq": 4,
+    "source_label": "linear.RetrieveEntities",
+    "media_type": "text/plain",
+    "payload": "HEADER:00000000|BODY:OPS-412-ROOT-CAUSE-TOKEN-8831|TAIL:999999",
+    "recall_mode": "range",
+    "recall_query": null,
+    "recall_offset": 16,
+    "expected_substring": "BODY:OPS-412-ROOT-CAUSE-TOKEN-8831"
+  },
+  {
+    "id": "compact-06-chained-compaction-turn1-preserved",
+    "total_turns": 28,
+    "buried_turn_seq": 1,
+    "chained": true,
+    "source_label": "victoriatraces.traces",
+    "media_type": "application/json",
+    "payload": "{\"trace_id\":\"tr_9918a2\",\"root_span\":\"gateway.verify_jwt\",\"duration_ms\":1842}",
+    "recall_mode": "jq",
+    "recall_query": ".trace_id",
+    "expected_substring": "tr_9918a2"
+  },
+  {
+    "id": "compact-07-chained-compaction-turn5-preserved",
+    "total_turns": 28,
+    "buried_turn_seq": 5,
+    "chained": true,
+    "source_label": "slack.conversations_history",
+    "media_type": "text/plain",
+    "payload": "msg_ts=1766700123.004200 author=oncall text=INCIDENT_CODE_5510_RESOLVED_BY_ROLLBACK",
+    "recall_mode": "grep",
+    "recall_query": "INCIDENT_CODE_5510",
+    "expected_substring": "INCIDENT_CODE_5510_RESOLVED_BY_ROLLBACK"
+  },
+  {
+    "id": "compact-08-turn3-notion-runbook-jq",
+    "total_turns": 34,
+    "buried_turn_seq": 3,
+    "source_label": "notion.notion-fetch",
+    "media_type": "application/json",
+    "payload": "{\"runbook\":\"tls-rotation\",\"steps\":[\"drain-edge\",\"rotate-leaf-cert-2026Q4\",\"verify-ocsp\"]}",
+    "recall_mode": "jq",
+    "recall_query": ".steps[1]",
+    "expected_substring": "rotate-leaf-cert-2026Q4"
+  }
+]

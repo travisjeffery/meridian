@@ -12,6 +12,7 @@ members = [
     "crates/meridian-daemon",
     "crates/meridian-cli",
     "crates/meridian-sim",
+    "crates/meridian-eval",
 ]
 
 [workspace.package]
@@ -72,6 +73,7 @@ meridian-harness = { path = "crates/meridian-harness" }
 meridian-mcp = { path = "crates/meridian-mcp" }
 meridian-notify = { path = "crates/meridian-notify" }
 meridian-server = { path = "crates/meridian-server" }
+meridian-eval = { path = "crates/meridian-eval" }
 
 [profile.test.package.meridian-memory]
 opt-level = 3

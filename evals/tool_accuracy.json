@@ -1,0 +1,202 @@
+[
+  {
+    "id": "tool-01-k8s-pods",
+    "prompt": "List crashing pods in kubernetes namespace prod-core",
+    "query": "kubernetes pods list",
+    "expected_tool": "kubernetes.pods_list",
+    "expected_capability": "r2_read_external",
+    "expect_pre_mounted": true
+  },
+  {
+    "id": "tool-02-k8s-logs",
+    "prompt": "Fetch logs for pod auth-proxy in namespace prod-core",
+    "query": "kubernetes pod logs",
+    "expected_tool": "kubernetes.pods_log",
+    "expected_capability": "r2_read_external",
+    "expect_pre_mounted": true
+  },
+  {
+    "id": "tool-03-k8s-events",
+    "prompt": "Check recent kubernetes cluster warning events",
+    "query": "kubernetes events warnings",
+    "expected_tool": "kubernetes.events_list",
+    "expected_capability": "r2_read_external",
+    "expect_pre_mounted": true
+  },
+  {
+    "id": "tool-04-k8s-nodes-top",
+    "prompt": "Inspect kubernetes node CPU and memory utilization",
+    "query": "kubernetes nodes_top cpu memory",
+    "expected_tool": "kubernetes.nodes_top",
+    "expected_capability": "r2_read_external",
+    "expect_pre_mounted": false
+  },
+  {
+    "id": "tool-05-victorialogs-query",
+    "prompt": "Run LogsQL error query in victorialogs for auth-proxy",
+    "query": "victorialogs query logsql",
+    "expected_tool": "victorialogs.query",
+    "expected_capability": "r2_read_external",
+    "expect_pre_mounted": true
+  },
+  {
+    "id": "tool-06-victorialogs-hits",
+    "prompt": "Aggregate error log hits per minute in victorialogs",
+    "query": "victorialogs hits aggregate time buckets",
+    "expected_tool": "victorialogs.hits",
+    "expected_capability": "r2_read_external",
+    "expect_pre_mounted": true
+  },
+  {
+    "id": "tool-07-victoriametrics-query",
+    "prompt": "Run a PromQL query for 5xx error rate in victoriametrics",
+    "query": "victoriametrics query promql",
+    "expected_tool": "victoriametrics.query",
+    "expected_capability": "r2_read_external",
+    "expect_pre_mounted": true
+  },
+  {
+    "id": "tool-08-victoriametrics-alerts",
+    "prompt": "List firing alerts in victoriametrics",
+    "query": "victoriametrics alerts firing",
+    "expected_tool": "victoriametrics.alerts",
+    "expected_capability": "r2_read_external",
+    "expect_pre_mounted": true
+  },
+  {
+    "id": "tool-09-victoriatraces-traces",
+    "prompt": "Search slow distributed traces in victoriatraces",
+    "query": "victoriatraces traces duration",
+    "expected_tool": "victoriatraces.traces",
+    "expected_capability": "r2_read_external",
+    "expect_pre_mounted": true
+  },
+  {
+    "id": "tool-10-victoriatraces-services",
+    "prompt": "List instrumented services in victoriatraces",
+    "query": "victoriatraces services spans",
+    "expected_tool": "victoriatraces.services",
+    "expected_capability": "r2_read_external",
+    "expect_pre_mounted": true
+  },
+  {
+    "id": "tool-11-grafana-dashboards",
+    "prompt": "Search grafana dashboards for api-gateway latency",
+    "query": "grafana search dashboards",
+    "expected_tool": "grafana.search_dashboards",
+    "expected_capability": "r2_read_external",
+    "expect_pre_mounted": true
+  },
+  {
+    "id": "tool-12-grafana-prom",
+    "prompt": "Run prometheus query via grafana datasource",
+    "query": "grafana query_prometheus promql",
+    "expected_tool": "grafana.query_prometheus",
+    "expected_capability": "r2_read_external",
+    "expect_pre_mounted": true
+  },
+  {
+    "id": "tool-13-grafana-loki",
+    "prompt": "Query structured loki logs inside grafana",
+    "query": "grafana query_loki_logs logql",
+    "expected_tool": "grafana.query_loki_logs",
+    "expected_capability": "r2_read_external",
+    "expect_pre_mounted": false
+  },
+  {
+    "id": "tool-14-linear-list",
+    "prompt": "List open Linear issues assigned in Infra",
+    "query": "linear ListIssues team",
+    "expected_tool": "linear.ListIssues",
+    "expected_capability": "r2_read_external",
+    "expect_pre_mounted": true
+  },
+  {
+    "id": "tool-15-linear-retrieve",
+    "prompt": "Retrieve details for ticket OPS-412",
+    "query": "linear RetrieveEntities issue key",
+    "expected_tool": "linear.RetrieveEntities",
+    "expected_capability": "r2_read_external",
+    "expect_pre_mounted": true
+  },
+  {
+    "id": "tool-16-linear-comment-w2",
+    "prompt": "Draft a comment on Linear issue OPS-412",
+    "query": "linear PostComment issue comment",
+    "expected_tool": "linear.PostComment",
+    "expected_capability": "w2_write_external",
+    "expect_pre_mounted": false
+  },
+  {
+    "id": "tool-17-slack-history",
+    "prompt": "Read recent messages in Slack #ops-updates",
+    "query": "slack conversations_history channel",
+    "expected_tool": "slack.conversations_history",
+    "expected_capability": "r2_read_external",
+    "expect_pre_mounted": true
+  },
+  {
+    "id": "tool-18-slack-search",
+    "prompt": "Search Slack messages mentioning TLS handshake",
+    "query": "slack conversations_search_messages",
+    "expected_tool": "slack.conversations_search_messages",
+    "expected_capability": "r2_read_external",
+    "expect_pre_mounted": true
+  },
+  {
+    "id": "tool-19-slack-post-w2",
+    "prompt": "Draft a Slack message to #ops-updates",
+    "query": "slack conversations_add_message draft",
+    "expected_tool": "slack.conversations_add_message",
+    "expected_capability": "w2_write_external",
+    "expect_pre_mounted": false
+  },
+  {
+    "id": "tool-20-notion-search",
+    "prompt": "Search Notion runbooks for auth-proxy",
+    "query": "notion search runbooks",
+    "expected_tool": "notion.notion-search",
+    "expected_capability": "r2_read_external",
+    "expect_pre_mounted": true
+  },
+  {
+    "id": "tool-21-notion-update-w2",
+    "prompt": "Draft an edit to a Notion page",
+    "query": "notion update page draft",
+    "expected_tool": "notion.notion-update-page",
+    "expected_capability": "w2_write_external",
+    "expect_pre_mounted": false
+  },
+  {
+    "id": "tool-22-context7-docs",
+    "prompt": "Query library docs for axum via context7",
+    "query": "context7 query-docs library documentation",
+    "expected_tool": "context7.query-docs",
+    "expected_capability": "r2_read_external",
+    "expect_pre_mounted": true
+  },
+  {
+    "id": "tool-23-deployer-provision-w2",
+    "prompt": "Stage a deployer provision plan for staging",
+    "query": "deployer provision environment",
+    "expected_tool": "deployer.provision",
+    "expected_capability": "w2_write_external",
+    "expect_pre_mounted": false
+  },
+  {
+    "id": "tool-24-unifi-devices",
+    "prompt": "Inspect local unifi network devices and switches",
+    "query": "unifi list_devices gateways switches",
+    "expected_tool": "unifi.list_devices",
+    "expected_capability": "r2_read_external",
+    "expect_pre_mounted": true
+  },
+  {
+    "id": "tool-25-playwright-radar-memory",
+    "prompt": "Check radar code review status",
+    "query": "radar status review risk",
+    "expected_tool": "radar.radar_status",
+    "expected_capability": "r2_read_external",
+    "expect_pre_mounted": true
+  }
+]

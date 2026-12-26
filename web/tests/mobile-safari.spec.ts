@@ -1207,6 +1207,22 @@ async function mockMeridianApi(page: Page): Promise<MockState> {
     });
   });
 
+  await page.route('**/api/v1/artifacts**', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ artifacts: [] }),
+    });
+  });
+
+  await page.route('**/api/v1/reflector/proposals**', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ proposals: [], pending_count: 0 }),
+    });
+  });
+
   await page.route('**/api/v1/notifications/presence', async (route) => {
     await route.fulfill({
       status: 200,

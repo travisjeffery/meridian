@@ -44,11 +44,20 @@ struct Cli {
     /// Validate configuration and exit without starting server
     #[arg(long)]
     check_config: bool,
+
+    /// Verify a Meridian backup directory (BLAKE3 manifest + isolated SQLite/CAS restore + kernel replay)
+    #[arg(long, value_name = "BACKUP_DIR")]
+    verify_restore: Option<PathBuf>,
+
+    /// Optional target directory for --verify-restore (defaults to an isolated temp directory)
+    #[arg(long, value_name = "TARGET_DIR")]
+    restore_dir: Option<PathBuf>,
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
@@ -56,6 +65,40 @@ async fn main() -> ExitCode {
         .init();
 
     let cli = Cli::parse();
+
+    if let Some(backup_dir) = cli.verify_restore {
+        match meridian_storage::verify_and_restore_backup(&backup_dir, cli.restore_dir.as_deref()) {
+            Ok(report) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+                if report.elapsed_ms >= 5_000 {
+                    error!(
+                        elapsed_ms = report.elapsed_ms,
+                        "restore verification exceeded 5s SLO budget"
+                    );
+                    return ExitCode::FAILURE;
+                }
+                info!(
+                    events_replayed = report.events_replayed,
+                    cas_blobs_verified = report.cas_blobs_verified,
+                    elapsed_ms = report.elapsed_ms,
+                    "backup restore verification PASSED"
+                );
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                error!(
+                    backup_dir = %backup_dir.display(),
+                    error = %e,
+                    "backup restore verification FAILED"
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
     let mut config = match load_config(cli.config.as_deref()) {
         Ok(cfg) => cfg,
         Err(e) => {

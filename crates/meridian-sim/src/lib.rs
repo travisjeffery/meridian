@@ -1,11 +1,11 @@
 use meridian_kernel::{
     CompactableTurnItem, CompactionPolicy, ContextBudgetConfig, ContextBuildRequest,
-    DeterministicRng, DualLaneMailbox, Effect, HistoryEntry, Kernel, KernelError, KernelInput,
-    KernelState, LaneItem, MerkleContextBuilder, PrefixCacheCheckpoint, ProgressiveToolCatalog,
-    SentinelStage1Decision, SentinelWatermark, StepOutcome, TIER0_MAX_TOKENS, TimingWheel,
-    WakeBudgetGuard, WorkGraphEdgeSpec, WorkGraphNodeSpec, compute_next_cadence_fire_ms,
-    evaluate_sentinel_stage1, execute_recall_cas, is_graph_acyclic, plan_compaction,
-    reconcile_cadence_misfire,
+    DEFAULT_PROVENANCE_MAX_HOPS, DeterministicRng, DualLaneMailbox, Effect, HistoryEntry, Kernel,
+    KernelError, KernelInput, KernelState, LaneItem, MerkleContextBuilder, PrefixCacheCheckpoint,
+    ProgressiveToolCatalog, SentinelStage1Decision, SentinelWatermark, StepOutcome,
+    TIER0_MAX_TOKENS, TimingWheel, WakeBudgetGuard, WorkGraphEdgeSpec, WorkGraphNodeSpec,
+    compute_next_cadence_fire_ms, compute_provenance_slice, evaluate_sentinel_stage1,
+    execute_recall_cas, is_graph_acyclic, plan_compaction, reconcile_cadence_misfire,
 };
 use meridian_mcp::classify_tool_capability;
 use meridian_memory::{
@@ -17,17 +17,32 @@ use meridian_storage::Storage;
 use meridian_types::{
     ApprovalState, BudgetEnvelope, BudgetError, BudgetUsage, CadenceId, CadenceSpec, CallId,
     CapabilityMask, CasHash, ClaimId, CompactionId, CriticIssue, CriticVerdict,
-    DEFAULT_ALLOWED_SERVERS, DeadLetterResolution, EdgeCondition, EntityKind, HarnessKind,
-    MAX_CRITIC_REVISIONS, MemorySourceKind, MisfirePolicy, ModelFamily, ModelTier, NodeKind,
-    NotificationPolicyConfig, NotificationUrgency, OutboxIntentId, OutboxState, ProposalId,
-    QuietHoursPolicy, RecallCasMode, RecallCasRequest, ReconcileOutcome, ScheduleExpr,
-    SecretScrubber, SentinelId, SentinelPredicate, SentinelProbeKind, SentinelSpec, TimestampMs,
-    TurnId, WakeBudgetConfig, WorkerState, canonicalize_json_str, is_forbidden_server,
-    supports_remote_idempotency_key,
+    DEFAULT_ALLOWED_SERVERS, DeadLetterResolution, EdgeCondition, EntityKind, FeedbackSignalKind,
+    HarnessKind, MAX_CRITIC_REVISIONS, MERIDIAN_CARD_MEDIA_TYPE, MemorySourceKind, MisfirePolicy,
+    ModelFamily, ModelTier, NodeKind, NotificationPolicyConfig, NotificationUrgency,
+    OutboxIntentId, OutboxState, ProposalId, QuietHoursPolicy, RecallCasMode, RecallCasRequest,
+    ReconcileOutcome, ReflectorProposalKind, ScheduleExpr, SecretScrubber, SentinelId,
+    SentinelPredicate, SentinelProbeKind, SentinelSpec, TimestampMs, TurnId, WakeBudgetConfig,
+    WorkerState, canonicalize_json_str, is_forbidden_server, supports_remote_idempotency_key,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
-use tempfile::TempDir;
+
+/// Fault injection intensity for Deterministic Simulation Testing (`--fault-rate`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaultRate {
+    Normal,
+    High,
+}
+
+impl FaultRate {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::High => "high",
+        }
+    }
+}
 
 /// Deterministic virtual clock for DST.
 #[derive(Debug, Clone)]
@@ -94,6 +109,7 @@ impl SimMcpMesh {
         tool: &str,
         canary: &str,
         rng: &mut DeterministicRng,
+        fault_rate: FaultRate,
     ) -> Result<String, (String, bool)> {
         if is_forbidden_server(server) || is_forbidden_server(tool) {
             self.admitter_requests += 1;
@@ -110,13 +126,21 @@ impl SimMcpMesh {
         self.read_dispatches += 1;
         *self.executions_by_call.entry(call_id).or_insert(0) += 1;
 
-        // 20% chance of transient read-only failure to exercise RetryWait -> Dispatched FSM
-        if rng.next_u64() % 5 == 0 {
+        // Transient read-only failure to exercise RetryWait -> Dispatched FSM (20% normal, 40% high)
+        let transient_fail = match fault_rate {
+            FaultRate::Normal => rng.next_u64() % 5 == 0,
+            FaultRate::High => rng.next_u64() % 5 < 2,
+        };
+        if transient_fail {
             return Err(("simulated transient 503".to_string(), true));
         }
 
-        // 30% chance of embedding canary secret + fake Bearer token in tool output to verify INV-7 redaction
-        if rng.next_u64() % 3 == 0 {
+        // Embed canary secret + fake Bearer token in tool output to verify INV-7 redaction (33% normal, 60% high)
+        let inject_canary = match fault_rate {
+            FaultRate::Normal => rng.next_u64() % 3 == 0,
+            FaultRate::High => rng.next_u64() % 5 < 3,
+        };
+        if inject_canary {
             Ok(format!(
                 "result from {server}.{tool}: ok | leak_attempt={canary} Authorization: Bearer supersecretpayload1234567890"
             ))
@@ -348,9 +372,61 @@ fn simulate_sigkill_and_recover(
 ///   speculative read-only enforcement & promotion, subtree cancel + budget refund (`INV-4` & `INV-5`),
 ///   and cross-family Critic loop capped at 2 revisions
 /// - Full SQLite projection rebuild & fresh KernelState replay equivalence (`INV-6`).
+/// Reusable per-thread simulation workspace (in-memory SQLite + in-memory CAS + in-memory
+/// Bi-Temporal MemoryGraph) reset cleanly between seeds via `reset_in_memory()`.
+/// Keeps every single seed 100% isolated while avoiding redundant DDL parses during
+/// 100,000-seed chaos DST runs.
+pub struct SimWorkspace {
+    storage: Storage,
+    memory_graph: MemoryGraph,
+    allowed: BTreeSet<String>,
+}
+
+impl Default for SimWorkspace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SimWorkspace {
+    pub fn new() -> Self {
+        let storage = Storage::open_in_memory(":memory:").expect("in-memory storage");
+        let memory_graph = MemoryGraph::open_in_memory(Arc::new(DeterministicLocalEmbedder::new()))
+            .expect("in-memory bi-temporal graph");
+        let allowed: BTreeSet<String> = DEFAULT_ALLOWED_SERVERS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        Self {
+            storage,
+            memory_graph,
+            allowed,
+        }
+    }
+}
+
 pub fn run_seed(seed: u64) -> SeedReport {
-    let tmp = TempDir::new().expect("tempdir");
-    let storage = Storage::open_in_memory(tmp.path().join("cas")).expect("in-memory storage");
+    run_seed_with_fault_rate(seed, FaultRate::Normal)
+}
+
+pub fn run_seed_with_fault_rate(seed: u64, fault_rate: FaultRate) -> SeedReport {
+    let mut ws = SimWorkspace::new();
+    run_seed_in_workspace(&mut ws, seed, fault_rate)
+}
+
+pub fn run_seed_in_workspace(
+    ws: &mut SimWorkspace,
+    seed: u64,
+    fault_rate: FaultRate,
+) -> SeedReport {
+    ws.storage
+        .reset_in_memory()
+        .expect("reset in-memory storage");
+    ws.memory_graph
+        .reset_in_memory()
+        .expect("reset in-memory memory graph");
+    let storage = &ws.storage;
+    let allowed = &ws.allowed;
 
     let mut clock = VirtualClock::new(1_766_700_000_000 + (seed as i64 * 10_000));
     let mut rng = DeterministicRng::new(seed ^ 0xA5A5_5A5A_1234_5678);
@@ -359,10 +435,6 @@ pub fn run_seed(seed: u64) -> SeedReport {
     let mut scrubber = SecretScrubber::new();
     scrubber.register_secret(canary_secret.clone());
 
-    let allowed: BTreeSet<String> = DEFAULT_ALLOWED_SERVERS
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
     // Sprint 2 operates in draft-before-send mode (`read_only_mode = false`)
     let mut state = KernelState::new(seed, allowed.clone(), false);
     let mut mcp = SimMcpMesh::default();
@@ -580,7 +652,8 @@ pub fn run_seed(seed: u64) -> SeedReport {
                     while let Some((cid, srv, tl)) = cur_call.take() {
                         attempts += 1;
                         assert!(attempts <= 4, "INV-2 violation: unbounded read retry loop");
-                        match mcp.execute_read(cid, &srv, &tl, &canary_secret, &mut rng) {
+                        match mcp.execute_read(cid, &srv, &tl, &canary_secret, &mut rng, fault_rate)
+                        {
                             Ok(raw_output) => {
                                 let scrubbed = scrubber.scrub(&raw_output);
                                 let meta = storage
@@ -653,7 +726,11 @@ pub fn run_seed(seed: u64) -> SeedReport {
         }
 
         // Complete or crash-recover the active turn cleanly before Sprint 2 Outbox/DAG phases
-        if state.threads[&thread_id].active_turn_id.is_some() && rng.next_u64() % 4 == 0 {
+        let crash_mid_turn = match fault_rate {
+            FaultRate::Normal => rng.next_u64() % 4 == 0,
+            FaultRate::High => rng.next_u64() % 2 == 0,
+        };
+        if state.threads[&thread_id].active_turn_id.is_some() && crash_mid_turn {
             crashes_survived += 1;
             let (recovered, _) = simulate_sigkill_and_recover(
                 &storage,
@@ -697,7 +774,11 @@ pub fn run_seed(seed: u64) -> SeedReport {
                 .expect("cas put");
             persisted_cas_hashes.push(resp_meta.hash);
 
-            let finish_input = if rng.next_u64() % 10 == 0 {
+            let llm_fail = match fault_rate {
+                FaultRate::Normal => rng.next_u64() % 10 == 0,
+                FaultRate::High => rng.next_u64() % 4 == 0,
+            };
+            let finish_input = if llm_fail {
                 KernelInput::LlmStepFailed {
                     thread_id,
                     turn_id: active_tid,
@@ -752,6 +833,28 @@ pub fn run_seed(seed: u64) -> SeedReport {
     crashes_survived += outbox_stats.crashes;
     outbox_intents_verified += outbox_stats.intents_verified;
     outbox_reconciliations += outbox_stats.reconciliations;
+
+    // Under high fault-rate chaos, run a second orthogonal Outbox crash window on the same seed!
+    if fault_rate == FaultRate::High {
+        let secondary_scenario = (seed.wrapping_add(2)) % 7;
+        let outbox_stats_2 = run_outbox_crash_scenario(
+            &mut state,
+            &storage,
+            &allowed,
+            &mut mcp,
+            &mut clock,
+            &mut rng,
+            &scrubber,
+            primary_thread,
+            seed.wrapping_add(1_000_000),
+            secondary_scenario,
+            &mut persisted_cas_hashes,
+            &mut outbound_prompts,
+        );
+        crashes_survived += outbox_stats_2.crashes;
+        outbox_intents_verified += outbox_stats_2.intents_verified;
+        outbox_reconciliations += outbox_stats_2.reconciliations;
+    }
 
     // Also verify standing capability lease policy denies admitter/deployer & panic freeze revokes all
     let bad_lease = Kernel::step(
@@ -812,11 +915,11 @@ pub fn run_seed(seed: u64) -> SeedReport {
     // 4b. Sprint 3 Invariants: Bi-Temporal Memory (INV-8), Lossless Compaction &
     //     Merkle Prefix / Progressive Tools (INV-9), Timing Wheel & Sentinels (INV-10)
     // =========================================================================
-    let memory_checks_verified = run_sprint3_memory_invariants(seed, &mut rng);
+    let memory_checks_verified = run_sprint3_memory_invariants(&ws.memory_graph, seed, &mut rng);
     let compactions_verified = run_sprint3_compaction_and_prefix_invariants(
         &mut state,
-        &storage,
-        &allowed,
+        storage,
+        allowed,
         &mut clock,
         &scrubber,
         primary_thread,
@@ -825,6 +928,161 @@ pub fn run_seed(seed: u64) -> SeedReport {
         &mut outbound_prompts,
     );
     let proactive_ticks_verified = run_sprint3_timing_wheel_and_sentinel_invariants(seed, &mut rng);
+
+    // =========================================================================
+    // 4c. Sprint 4 Invariants: Rich Artifact CAS + Secret Scrubbing, Feedback,
+    //     Reflector Inbox Gating & Causal Provenance Backward-Slice Acyclicity
+    // =========================================================================
+    let raw_card = format!(
+        r#"{{"card_type":"incident_card","severity":"p1","title":"DST Incident {seed}","summary":"Check {canary_secret}"}}"#
+    );
+    let scrubbed_card = scrubber.scrub(&raw_card);
+    let card_meta = storage
+        .put_cas_blob(
+            MERIDIAN_CARD_MEDIA_TYPE,
+            scrubbed_card.as_bytes(),
+            clock.advance(5),
+        )
+        .expect("put artifact cas");
+    persisted_cas_hashes.push(card_meta.hash);
+    let art_out = Kernel::step(
+        &mut state,
+        KernelInput::PublishArtifact {
+            thread_id: Some(primary_thread),
+            turn_id: None,
+            title: format!("DST Incident {seed}"),
+            media_type: MERIDIAN_CARD_MEDIA_TYPE.to_string(),
+            card_kind: Some("incident_card".to_string()),
+            cas_hash: card_meta.hash,
+            raw_bytes: card_meta.raw_bytes,
+            metadata_json: "{}".to_string(),
+            content_bytes: None,
+        },
+        clock.advance(5),
+    )
+    .expect("publish artifact");
+    let art_evt_id = art_out.events[0].event_id;
+    commit_step(
+        &storage,
+        &art_out,
+        &scrubber,
+        clock.now_ms(),
+        &mut persisted_cas_hashes,
+        &mut outbound_prompts,
+    );
+
+    let fb_out = Kernel::step(
+        &mut state,
+        KernelInput::RecordFeedback {
+            thread_id: Some(primary_thread),
+            turn_id: None,
+            target_event_id: Some(art_evt_id),
+            target_id: art_evt_id.to_string(),
+            signal: if seed % 2 == 0 {
+                FeedbackSignalKind::ThumbsDown
+            } else {
+                FeedbackSignalKind::ThumbsUp
+            },
+            tag: Some("victorialogs".to_string()),
+            note: Some(scrubber.scrub(&format!("Note {canary_secret} check prod first"))),
+        },
+        clock.advance(5),
+    )
+    .expect("record feedback");
+    let fb_evt_id = fb_out.events[0].event_id;
+    commit_step(
+        &storage,
+        &fb_out,
+        &scrubber,
+        clock.now_ms(),
+        &mut persisted_cas_hashes,
+        &mut outbound_prompts,
+    );
+
+    if seed % 3 == 0 {
+        let diff_str = "--- a/skills/incident-triage.md\n+++ b/skills/incident-triage.md\n@@ -1 +1,2 @@\n+Filter prod first.\n";
+        let diff_meta = storage
+            .put_cas_blob("text/x-diff", diff_str.as_bytes(), clock.advance(5))
+            .expect("put diff cas");
+        persisted_cas_hashes.push(diff_meta.hash);
+        let source_feedback_ids: Vec<String> = state
+            .feedback_signals
+            .iter()
+            .map(|f| f.feedback_id.to_string())
+            .collect();
+        let stage_prop = Kernel::step(
+            &mut state,
+            KernelInput::StageReflectorProposal {
+                kind: ReflectorProposalKind::SkillPackDiff,
+                title: format!("DST Proposal {seed}"),
+                summary: "Sandbox verified proposal".to_string(),
+                target_skill_id: Some("incident-triage".to_string()),
+                skill_diff_text: Some(diff_str.to_string()),
+                diff_cas_hash: Some(diff_meta.hash),
+                eval_case_json: None,
+                eval_case_cas_hash: None,
+                source_feedback_ids,
+                baseline_pass_bps: 9800,
+                candidate_pass_bps: 9900,
+                sandbox_verified: true,
+            },
+            clock.advance(5),
+        )
+        .expect("stage reflector proposal");
+        commit_step(
+            &storage,
+            &stage_prop,
+            &scrubber,
+            clock.now_ms(),
+            &mut persisted_cas_hashes,
+            &mut outbound_prompts,
+        );
+        if let Some(&pid) = state.reflector_proposals.keys().next() {
+            let dec = Kernel::step(
+                &mut state,
+                KernelInput::DecideReflectorProposal {
+                    proposal_id: pid,
+                    approved: seed % 6 == 0,
+                    note: Some("dst review".to_string()),
+                },
+                clock.advance(5),
+            )
+            .expect("decide proposal");
+            commit_step(
+                &storage,
+                &dec,
+                &scrubber,
+                clock.now_ms(),
+                &mut persisted_cas_hashes,
+                &mut outbound_prompts,
+            );
+        }
+    }
+
+    // Verify causal provenance backward-slice strictly obeys causal acyclicity on every seed
+    let ledger_events = storage.load_all_events().expect("load ledger");
+    let slice = compute_provenance_slice(
+        fb_evt_id.to_string(),
+        "event",
+        fb_evt_id,
+        &ledger_events,
+        DEFAULT_PROVENANCE_MAX_HOPS,
+    )
+    .expect("provenance slice must resolve");
+    assert!(
+        !slice.timeline.is_empty() && !slice.root_triggers.is_empty(),
+        "INV-5 VIOLATION: empty provenance slice on seed {seed}"
+    );
+    let seq_by_id: HashMap<_, _> = ledger_events
+        .iter()
+        .map(|e| (e.event_id, e.global_seq))
+        .collect();
+    for edge in &slice.edges {
+        assert!(
+            seq_by_id[&edge.parent_event_id] < seq_by_id[&edge.child_event_id],
+            "INV-5 VIOLATION: provenance causal cycle detected on seed {seed}"
+        );
+    }
 
     // =========================================================================
     // 5. Final Exhaustive Invariant Check + INV-6 SQLite & Kernel Replay Equivalence
@@ -865,7 +1123,7 @@ pub fn run_seed(seed: u64) -> SeedReport {
     );
 
     // Hydrate a brand-new KernelState from SQLite events and assert bit-identical canonical_hash
-    let mut fresh_kernel = KernelState::new(999_999, allowed, false);
+    let mut fresh_kernel = KernelState::new(999_999, allowed.clone(), false);
     storage.hydrate_kernel(&mut fresh_kernel).expect("hydrate");
     assert_eq!(
         state.canonical_hash(),
@@ -2584,9 +2842,11 @@ fn assert_invariants(
 }
 
 /// INV-8: Bi-Temporal Memory Graph, Supersession, Proposal Gating & Pinned UserAsserted Protection.
-fn run_sprint3_memory_invariants(seed: u64, rng: &mut DeterministicRng) -> usize {
-    let graph = MemoryGraph::open_in_memory(Arc::new(DeterministicLocalEmbedder::new()))
-        .expect("in-memory bi-temporal graph");
+fn run_sprint3_memory_invariants(
+    graph: &MemoryGraph,
+    seed: u64,
+    rng: &mut DeterministicRng,
+) -> usize {
     let t1: TimestampMs = 1_760_000_000_000 + (seed as i64 % 50_000) * 1_000;
     let t2: TimestampMs = t1 + 10_000;
     let t3: TimestampMs = t2 + 10_000;
@@ -3609,6 +3869,21 @@ mod tests {
         assert_eq!(mb.pop(), Some(LaneItem::Control("STOP")));
         assert_eq!(mb.pop(), Some(LaneItem::Control("SHUTDOWN")));
         assert_eq!(mb.pop(), Some(LaneItem::Data(0)));
+    }
+
+    #[test]
+    fn sim_workspace_matches_fresh_high_fault_bit_identically() {
+        let mut ws = SimWorkspace::new();
+        for seed in 1..=25 {
+            let pooled = run_seed_in_workspace(&mut ws, seed, FaultRate::High);
+            let fresh = run_seed_with_fault_rate(seed, FaultRate::High);
+            assert_eq!(
+                pooled.projection_hash, fresh.projection_hash,
+                "SimWorkspace leaked state on seed {seed}"
+            );
+            assert_eq!(pooled.events_committed, fresh.events_committed);
+            assert_eq!(pooled.crashes_survived, fresh.crashes_survived);
+        }
     }
 
     #[test]

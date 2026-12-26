@@ -62,6 +62,9 @@ define_ulid_id!(CompactionId);
 define_ulid_id!(CadenceId);
 define_ulid_id!(SentinelId);
 define_ulid_id!(ProactiveRunId);
+define_ulid_id!(ArtifactId);
+define_ulid_id!(FeedbackId);
+define_ulid_id!(ReflectorProposalId);
 
 /// Content-addressed BLAKE3-256 digest.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

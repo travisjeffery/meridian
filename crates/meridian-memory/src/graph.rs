@@ -378,7 +378,11 @@ impl MemoryGraph {
 
     /// Opens an in-memory SQLite memory graph (ideal for fast unit tests, benchmarks, and DST).
     pub fn open_in_memory(embedder: Arc<dyn Embedder>) -> Result<Self, MemoryError> {
-        let conn = Connection::open_in_memory()?;
+        let conn = Connection::open_in_memory_with_flags(
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
         conn.execute_batch(
             "PRAGMA foreign_keys = ON;
              PRAGMA temp_store = MEMORY;
@@ -390,6 +394,28 @@ impl MemoryGraph {
             embedder,
             index: Arc::new(Mutex::new(InMemoryIndex::default())),
         })
+    }
+
+    /// Clears all memory tables and rebuilds an empty in-memory vector/graph index
+    /// for fast thread-local reuse across sequential DST seeds.
+    pub fn reset_in_memory(&self) -> Result<(), MemoryError> {
+        {
+            let conn = self.conn.lock().expect("memory conn lock");
+            conn.execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 DELETE FROM mem_imports;
+                 DELETE FROM mem_proposals;
+                 DELETE FROM mem_episodes;
+                 DELETE FROM mem_edges;
+                 DELETE FROM mem_claims_fts;
+                 DELETE FROM mem_claims;
+                 DELETE FROM mem_entities;
+                 DELETE FROM events;
+                 PRAGMA foreign_keys = ON;",
+            )?;
+        }
+        *self.index.lock().expect("memory index lock") = InMemoryIndex::default();
+        Ok(())
     }
 
     pub fn embedder_backend(&self) -> &str {

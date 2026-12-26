@@ -1,0 +1,45 @@
+# Meridian Daily Atomic Backup + Restore Verification Oneshot Service (Sprint 4)
+#
+# Manual Installation (user unit):
+#   install -Dm644 deploy/systemd/meridian-backup.service ~/.config/systemd/user/meridian-backup.service
+#   install -Dm644 deploy/systemd/meridian-backup.timer ~/.config/systemd/user/meridian-backup.timer
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now meridian-backup.timer
+
+[Unit]
+Description=Meridian Atomic SQLite+CAS Backup and Restore Verification
+After=meridiand.service
+
+[Service]
+Type=oneshot
+Environment=MERIDIAN_DATA_DIR=%h/.local/share/meridian
+Environment=MERIDIAN_BACKUP_ROOT=%h/.local/share/meridian-backups
+
+# 1. Atomic SQLite VACUUM INTO + CAS blob copy + BLAKE3 manifest.json
+# 2. Immediate isolated restore drill (`meridiand --verify-restore`) asserting <5s & projection match
+# 3. Retain the 14 most recent verified daily snapshots
+ExecStart=/bin/sh -eu -c '\
+  STAMP="$(date -u +%%Y%%m%%dT%%H%%M%%SZ)"; \
+  DEST="${MERIDIAN_BACKUP_ROOT}/${STAMP}"; \
+  mkdir -p "${MERIDIAN_BACKUP_ROOT}"; \
+  "%h/.local/bin/mrd" backup "${DEST}" --data-dir "${MERIDIAN_DATA_DIR}"; \
+  "%h/.local/bin/meridiand" --verify-restore "${DEST}"; \
+  ls -1dt "${MERIDIAN_BACKUP_ROOT}"/20* 2>/dev/null | tail -n +15 | xargs -r rm -rf -- \
+'
+
+# Sandboxing & hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX
+UMask=0077
+ReadOnlyPaths=%h/.local/share/meridian
+ReadWritePaths=%h/.local/share/meridian-backups
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6

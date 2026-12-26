@@ -1,7 +1,9 @@
 use meridian_types::{CasHash, TimestampMs};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use thiserror::Error;
 use ulid::Ulid;
 
@@ -30,27 +32,51 @@ pub struct CasBlobMeta {
     pub created_at_ms: TimestampMs,
 }
 
-/// Content-addressed BLAKE3 filesystem blob store with atomic fsync+rename writes
-/// and automatic zstd compression for compressible media types.
+#[derive(Debug, Clone)]
+enum CasBackend {
+    Disk(PathBuf),
+    Memory {
+        root: PathBuf,
+        blobs: Arc<RwLock<HashMap<CasHash, Vec<u8>>>>,
+    },
+}
+
+/// Content-addressed BLAKE3 blob store with atomic fsync+rename disk persistence
+/// (for production) and an exact-parity in-memory backend (for high-speed DST),
+/// both using identical zstd/raw framing and BLAKE3 integrity verification.
 #[derive(Debug, Clone)]
 pub struct CasStore {
-    root: PathBuf,
+    backend: CasBackend,
 }
 
 impl CasStore {
     pub fn open(root: impl AsRef<Path>) -> Result<Self, CasError> {
         let root = root.as_ref().to_path_buf();
         fs::create_dir_all(root.join(".tmp"))?;
-        Ok(Self { root })
+        Ok(Self {
+            backend: CasBackend::Disk(root),
+        })
+    }
+
+    pub fn open_in_memory() -> Self {
+        Self {
+            backend: CasBackend::Memory {
+                root: PathBuf::from(":memory:/cas"),
+                blobs: Arc::new(RwLock::new(HashMap::new())),
+            },
+        }
     }
 
     pub fn root(&self) -> &Path {
-        &self.root
+        match &self.backend {
+            CasBackend::Disk(p) => p,
+            CasBackend::Memory { root, .. } => root,
+        }
     }
 
     pub fn blob_path(&self, hash: &CasHash) -> PathBuf {
         let hex = hash.to_hex();
-        self.root.join(&hex[0..2]).join(&hex[2..4]).join(&hex)
+        self.root().join(&hex[0..2]).join(&hex[2..4]).join(&hex)
     }
 
     pub fn put(
@@ -60,7 +86,6 @@ impl CasStore {
         now_ms: TimestampMs,
     ) -> Result<CasBlobMeta, CasError> {
         let hash = CasHash::from_bytes(data);
-        let final_path = self.blob_path(&hash);
         let compressible = is_compressible(media_type) && data.len() >= 128;
 
         let (encoding, payload) = if compressible {
@@ -75,36 +100,50 @@ impl CasStore {
         };
 
         let stored_bytes = (4 + payload.len()) as u64;
+        let magic = if encoding == "zstd" {
+            MAGIC_ZSTD
+        } else {
+            MAGIC_RAW
+        };
 
-        // Content-addressed blobs are immutable; skip write if already present.
-        if !final_path.exists() {
-            if let Some(parent) = final_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let tmp_name = format!("{}.tmp", Ulid::new());
-            let tmp_path = self.root.join(".tmp").join(tmp_name);
-            {
-                let mut f = File::create(&tmp_path)?;
-                let magic = if encoding == "zstd" {
-                    MAGIC_ZSTD
-                } else {
-                    MAGIC_RAW
-                };
-                f.write_all(magic)?;
-                f.write_all(&payload)?;
-                f.sync_all()?;
-            }
-            // Atomic rename into sharded final location
-            match fs::rename(&tmp_path, &final_path) {
-                Ok(()) => {}
-                Err(e) if final_path.exists() => {
-                    let _ = fs::remove_file(&tmp_path);
-                    let _ = e;
+        match &self.backend {
+            CasBackend::Disk(root) => {
+                let final_path = self.blob_path(&hash);
+                // Content-addressed blobs are immutable; skip write if already present.
+                if !final_path.exists() {
+                    if let Some(parent) = final_path.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    let tmp_name = format!("{}.tmp", Ulid::new());
+                    let tmp_path = root.join(".tmp").join(tmp_name);
+                    {
+                        let mut f = File::create(&tmp_path)?;
+                        f.write_all(magic)?;
+                        f.write_all(&payload)?;
+                        f.sync_all()?;
+                    }
+                    // Atomic rename into sharded final location
+                    match fs::rename(&tmp_path, &final_path) {
+                        Ok(()) => {}
+                        Err(e) if final_path.exists() => {
+                            let _ = fs::remove_file(&tmp_path);
+                            let _ = e;
+                        }
+                        Err(e) => {
+                            let _ = fs::remove_file(&tmp_path);
+                            return Err(e.into());
+                        }
+                    }
                 }
-                Err(e) => {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(e.into());
-                }
+            }
+            CasBackend::Memory { blobs, .. } => {
+                let mut map = blobs.write().expect("cas mem lock");
+                map.entry(hash).or_insert_with(|| {
+                    let mut framed = Vec::with_capacity(4 + payload.len());
+                    framed.extend_from_slice(magic);
+                    framed.extend_from_slice(&payload);
+                    framed
+                });
             }
         }
 
@@ -119,12 +158,22 @@ impl CasStore {
     }
 
     pub fn get(&self, hash: &CasHash) -> Result<Vec<u8>, CasError> {
-        let path = self.blob_path(hash);
-        if !path.exists() {
-            return Err(CasError::NotFound(*hash));
-        }
-        let mut raw_file = Vec::new();
-        File::open(&path)?.read_to_end(&mut raw_file)?;
+        let raw_file = match &self.backend {
+            CasBackend::Disk(_) => {
+                let path = self.blob_path(hash);
+                if !path.exists() {
+                    return Err(CasError::NotFound(*hash));
+                }
+                let mut buf = Vec::new();
+                File::open(&path)?.read_to_end(&mut buf)?;
+                buf
+            }
+            CasBackend::Memory { blobs, .. } => {
+                let map = blobs.read().expect("cas mem lock");
+                map.get(hash).cloned().ok_or(CasError::NotFound(*hash))?
+            }
+        };
+
         if raw_file.len() < 4 {
             return Err(CasError::CorruptFraming(*hash));
         }
@@ -148,7 +197,18 @@ impl CasStore {
     }
 
     pub fn exists(&self, hash: &CasHash) -> bool {
-        self.blob_path(hash).exists()
+        match &self.backend {
+            CasBackend::Disk(_) => self.blob_path(hash).exists(),
+            CasBackend::Memory { blobs, .. } => {
+                blobs.read().expect("cas mem lock").contains_key(hash)
+            }
+        }
+    }
+
+    pub fn clear_in_memory(&self) {
+        if let CasBackend::Memory { blobs, .. } = &self.backend {
+            blobs.write().expect("cas mem lock").clear();
+        }
     }
 }
 

@@ -13,6 +13,7 @@ ciborium.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 http.workspace = true
+meridian-eval.workspace = true
 meridian-harness.workspace = true
 meridian-kernel.workspace = true
 meridian-mcp.workspace = true

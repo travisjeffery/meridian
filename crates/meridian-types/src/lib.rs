@@ -1,3 +1,4 @@
+pub mod artifacts;
 pub mod budget;
 pub mod canonical;
 pub mod config;
@@ -11,6 +12,15 @@ pub mod notify;
 pub mod proactive;
 pub mod scrub;
 
+pub use artifacts::{
+    ArtifactRecord, BackupCasEntry, BackupManifest, CardAction, DecisionCardData, DecisionOption,
+    DiffCardData, DiffHunk, DiffLine, FeedbackRecord, FeedbackSignalKind, IncidentCardData,
+    IncidentLogExcerpt, MERIDIAN_CARD_MEDIA_TYPE, MeridianCard, ProvenanceArtifactRef,
+    ProvenanceCompactionRef, ProvenanceEdge, ProvenanceEventNode, ProvenanceMcpEvidence,
+    ProvenanceMemoryClaim, ProvenanceOutboxRecord, ProvenanceSlice, ReflectorProposalKind,
+    ReflectorProposalRecord, ReflectorProposalStatus, RestoreVerificationReport, TableCardData,
+    TableColumn,
+};
 pub use budget::{BudgetEnvelope, BudgetError, BudgetUsage};
 pub use canonical::{
     canonical_json_bytes, canonical_json_string, canonicalize_json_str, derive_idempotency_key,
@@ -33,9 +43,10 @@ pub use dag::{
 pub use events::{EventActor, EventEnvelope, EventPayload, SecurityLayer};
 pub use fsm::{ApprovalState, OutboxState, ToolState, TurnState, WorkerState};
 pub use ids::{
-    CadenceId, CallId, CasHash, ClaimId, CompactionId, EdgeId, EntityId, EpisodeId, EventId,
-    LeaseId, MessageId, NodeId, NotificationId, OutboxIntentId, ProactiveRunId, ProposalId,
-    SentinelId, ThreadId, TimestampMs, TraceId, TurnId,
+    ArtifactId, CadenceId, CallId, CasHash, ClaimId, CompactionId, EdgeId, EntityId, EpisodeId,
+    EventId, FeedbackId, LeaseId, MessageId, NodeId, NotificationId, OutboxIntentId,
+    ProactiveRunId, ProposalId, ReflectorProposalId, SentinelId, ThreadId, TimestampMs, TraceId,
+    TurnId,
 };
 pub use memory::{
     ConsolidationReport, EntityKind, MemoryClaim, MemoryEdge, MemoryEntity, MemoryEpisode,

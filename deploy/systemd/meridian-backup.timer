@@ -1,0 +1,14 @@
+# Meridian Daily Backup Timer (Sprint 4)
+# Runs atomic SQLite VACUUM INTO + BLAKE3 CAS backup and immediate restore verification daily.
+
+[Unit]
+Description=Daily Meridian Atomic Backup & Restore Verification Timer
+
+[Timer]
+OnCalendar=*-*-* 04:00:00
+RandomizedDelaySec=15m
+Persistent=true
+Unit=meridian-backup.service
+
+[Install]
+WantedBy=timers.target
