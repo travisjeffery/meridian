@@ -215,3 +215,66 @@ fn systemd_units_preserve_wal_write_access_and_prefix_optional_paths() {
         );
     }
 }
+
+#[test]
+fn meridian_backup_service_escapes_shell_variables_and_passes_systemd_verify() {
+    let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root");
+    let unit_path = workspace_root.join("deploy/systemd/meridian-backup.service");
+    let raw = std::fs::read_to_string(&unit_path).expect("read meridian-backup.service");
+
+    // Verify all expected escaped shell variable references and preserved systemd specifiers.
+    for required in [
+        "$${STAMP}",
+        "$${DEST}",
+        "$${MERIDIAN_BACKUP_ROOT}",
+        "$${MERIDIAN_DATA_DIR}",
+        "%h/.local/bin/mrd",
+        "%h/.local/bin/meridiand",
+        "%%Y%%m%%dT%%H%%M%%SZ",
+    ] {
+        assert!(
+            raw.contains(required),
+            "meridian-backup.service must contain '{required}'"
+        );
+    }
+
+    // Ensure NO unescaped `${...}` exists anywhere in the unit file:
+    // every '$' followed by '{' must be preceded by an escaping '$'.
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'$' {
+                i += 2;
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                let snippet_end = (i + 32).min(bytes.len());
+                let snippet = String::from_utf8_lossy(&bytes[i..snippet_end]);
+                panic!(
+                    "meridian-backup.service contains unescaped shell variable starting at byte {i}: {snippet}"
+                );
+            }
+        }
+        i += 1;
+    }
+
+    // Verify with `systemd-analyze --user verify` when systemd-analyze is installed.
+    if let Ok(ver) = Command::new("systemd-analyze").arg("--version").output() {
+        if ver.status.success() {
+            let out = Command::new("systemd-analyze")
+                .args(["--user", "verify", unit_path.to_str().unwrap()])
+                .output()
+                .expect("run systemd-analyze --user verify");
+            assert!(
+                out.status.success(),
+                "systemd-analyze --user verify failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
