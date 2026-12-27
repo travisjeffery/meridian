@@ -345,6 +345,10 @@ fn build_provenance_node(ev: &EventEnvelope, hop_distance: u32) -> ProvenanceEve
         EventPayload::ThreadCreated { title, .. } => {
             ("root_trigger", format!("Thread created: {title}"))
         }
+        EventPayload::ThreadTitleUpdated { title, source } => (
+            "event",
+            format!("Thread title updated ({}): {title}", source.as_str()),
+        ),
         EventPayload::UserMessageReceived {
             text,
             attachment_hashes,

@@ -136,14 +136,34 @@ enable_dbus = true
 retrieval_token_budget = 3000
 gate_untrusted_proposals = true
 
+[compaction]
+# Optional structured Helium LLM summarization layered on top of Meridian's deterministic
+# lossless CAS pointer compaction. Invoked via `agy_stream_json` using `[proactive]`'s
+# `agy_model` and `agy_effort` under a strict read-only policy with a bounded timeout.
+#
+# Default: false (off) to preserve zero-cost/zero-latency deterministic heuristic compaction
+# out of the box. Whenever disabled, unavailable, timed out, or returning malformed output,
+# Meridian falls back cleanly to heuristic compaction while keeping every verbatim CAS recall
+# pointer (`meridian.recall_cas`) attached.
+llm_summary_enabled = false
+llm_timeout_secs = 25
+max_input_chars = 48000
+
 [proactive]
 timezone = "America/Toronto"
 seed_defaults = true
-# Scheduled Atlas cadences (and proactive Stage-2 triage) can use a lighter model/effort
-# independently of interactive chat's [harness] agy_model / agy_effort (e.g. Helium vs Neon xhigh).
+# Scheduled Atlas cadences, proactive Stage-2 triage, optional structured compaction summaries,
+# and async thread auto-titling can use a lighter model/effort independently of interactive
+# chat's [harness] agy_model / agy_effort (e.g. Helium vs Neon xhigh).
 # Accepted agy_effort values: none | low | medium | high | xhigh | max
 # agy_model = "gemini-helium-medium"
 # agy_effort = "medium"
+#
+# Non-blocking async Helium one-line thread auto-titling (3-7 words) triggered after the first
+# user turn on untitled or default-titled threads. Silently falls back to the truncated 60-char
+# snippet on error/timeout and never overwrites manually renamed titles.
+auto_title_enabled = true
+auto_title_timeout_secs = 15
 
 [proactive.wake_budget]
 max_wakes_per_hour = 30

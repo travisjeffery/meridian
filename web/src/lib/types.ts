@@ -100,9 +100,12 @@ export interface HealthResponse {
   csrf_token: string;
 }
 
+export type ThreadTitleSource = 'default' | 'fallback_snippet' | 'auto_helium' | 'user';
+
 export interface ThreadSummary {
   thread_id: string;
   title: string;
+  title_source?: ThreadTitleSource;
   default_tier: ModelTier;
   harness_kind: HarnessKind;
   active_turn_id: string | null;

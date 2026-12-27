@@ -245,6 +245,8 @@ pub struct HarnessRouter {
     backends: HashMap<HarnessKind, Arc<dyn AgentHarness>>,
     role_backends: HashMap<(HarnessRole, HarnessKind), Arc<dyn AgentHarness>>,
     proactive_backends: HashMap<HarnessKind, Arc<dyn AgentHarness>>,
+    helium_backend: Arc<dyn AgentHarness>,
+    helium_uses_default_live_binary: bool,
     limits: GlobalConcurrencyLimits,
 }
 
@@ -296,6 +298,17 @@ impl HarnessRouter {
             .into_iter()
             .collect();
 
+        // Dedicated strict read-only `agy_stream_json` Helium backend using `[proactive]`'s
+        // model/effort overrides for structured compaction summarization and async auto-titling.
+        let helium_backend: Arc<dyn AgentHarness> = Arc::new(AgyStreamJsonHarness::with_policy(
+            cfg.agy_bin.clone(),
+            proactive_agy_model.agy_model.clone(),
+            proactive_agy_model.agy_effort.clone(),
+            scrubber.clone(),
+            HarnessPolicy::strict(),
+        ));
+        let helium_uses_default_live_binary = cfg.agy_bin.trim() == "agy";
+
         Self {
             primary: cfg.primary,
             fallback: cfg.fallback,
@@ -305,6 +318,8 @@ impl HarnessRouter {
             backends,
             role_backends,
             proactive_backends,
+            helium_backend,
+            helium_uses_default_live_binary,
             limits: GlobalConcurrencyLimits::new(),
         }
     }
@@ -384,13 +399,35 @@ impl HarnessRouter {
             .or_else(|| self.get_for_role(HarnessRole::Background, kind))
     }
 
+    /// Returns the strict, read-only `agy_stream_json` Helium backend configured with `[proactive]`
+    /// `agy_model` / `agy_effort` overrides (used for structured compaction summaries and async
+    /// thread auto-titling).
+    pub fn helium_backend(&self) -> Arc<dyn AgentHarness> {
+        self.helium_backend.clone()
+    }
+
+    /// Returns true when the Helium backend still points to the default unmocked host `agy` binary.
+    pub fn helium_uses_default_live_binary(&self) -> bool {
+        self.helium_uses_default_live_binary
+    }
+
+    /// Registers a custom Helium backend (e.g. a deterministic mock/fake backend in tests).
+    pub fn register_helium_backend(&mut self, backend: Arc<dyn AgentHarness>) {
+        self.helium_backend = backend;
+        self.helium_uses_default_live_binary = false;
+    }
+
     /// Registers or replaces a harness backend implementation for a given `HarnessKind` across all roles.
     pub fn register_backend(&mut self, kind: HarnessKind, backend: Arc<dyn AgentHarness>) {
         self.backends.insert(kind, backend.clone());
         for role in HarnessRole::ALL {
             self.role_backends.insert((role, kind), backend.clone());
         }
-        self.proactive_backends.insert(kind, backend);
+        self.proactive_backends.insert(kind, backend.clone());
+        if kind == HarnessKind::AgyStreamJson {
+            self.helium_backend = backend;
+            self.helium_uses_default_live_binary = false;
+        }
     }
 
     pub fn resolve(

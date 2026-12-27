@@ -5,12 +5,17 @@ use crate::watch::{RegisterWatchRequest, WatchService};
 use crate::web_tools::WebToolsService;
 use meridian_harness::{HarnessAttachment, HarnessEvent, HarnessRouter, LlmPriority, StepRequest};
 use meridian_kernel::{
+    AUTO_TITLE_SYSTEM_PROMPT, AgentRole, COMPACTION_SUMMARIZER_SYSTEM_PROMPT, CompactableTurnItem,
     CompactionPolicy, ContextBudgetConfig, ContextBuildRequest, CriticVerdictRecord,
     DEFAULT_OUTBOX_LEASE_TTL_MS, Effect, HistoryEntry, Kernel, KernelError, KernelInput,
     KernelState, MAX_OUTBOX_ATTEMPTS, MerkleContextBuilder, ModelDirective, NotificationRecord,
-    OutboxIntentRecord, QuartermasterAction, StagedQuartermasterDispatch, StepOutcome,
-    TaskEdgeRecord, TaskNodeRecord, TurnContextBundle, WorkGraphEdgeSpec, WorkGraphNodeSpec,
-    is_qm_slash_command, parse_model_directives, parse_qm_slash_command, strip_model_directives,
+    OutboxIntentRecord, PrecomputedCompactionSummary, QuartermasterAction,
+    StagedQuartermasterDispatch, StepOutcome, TaskEdgeRecord, TaskNodeRecord, ThreadRecord,
+    TurnContextBundle, WorkGraphEdgeSpec, WorkGraphNodeSpec, build_auto_title_prompt,
+    build_compaction_summarization_prompt, compose_critic_prompt, compose_explorer_prompt,
+    compose_planner_prompt, compose_worker_prompt, is_qm_slash_command,
+    parse_and_validate_structured_summary, parse_model_directives, parse_qm_slash_command,
+    plan_compaction, role_system_prompt, sanitize_auto_thread_title, strip_model_directives,
 };
 use meridian_mcp::{
     ApprovedOutboxDispatch, McpMuxClient, McpPolicyError, ReconcileProbeRequest,
@@ -20,9 +25,9 @@ use meridian_notify::{NotificationRequest, NotificationRouter, PushSubscriptionT
 use meridian_storage::Storage;
 use meridian_types::{
     ApprovalState, BudgetEnvelope, BudgetUsage, CallId, CapabilityClass, CapabilityMask, CasHash,
-    CriticVerdict, DeadLetterResolution, EventEnvelope, EventPayload, HarnessKind, HarnessRole,
-    LeaseId, MediaAttachmentDto, MediaId, MediaKind, MeridianConfig, ModelFamily, ModelTier,
-    NodeId, NodeKind, NotificationId, NotificationTriageAction, NotificationTriageState,
+    CompactionId, CriticVerdict, DeadLetterResolution, EventEnvelope, EventPayload, HarnessKind,
+    HarnessRole, LeaseId, MediaAttachmentDto, MediaId, MediaKind, MeridianConfig, ModelFamily,
+    ModelTier, NodeId, NodeKind, NotificationId, NotificationTriageAction, NotificationTriageState,
     OutboxIntentId, OutboxState, ReconcileOutcome, ResolvedAgyModelConfig, SecretScrubber,
     SecurityLayer, ThreadId, TimestampMs, TurnId, TurnState, WatchId, WatchKind, WatchSource,
     WatchStatus, derive_notification_target, is_snooze_expired, supports_remote_idempotency_key,
@@ -38,7 +43,7 @@ use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use ulid::Ulid;
 
 /// Optional structured target & triage metadata attached when emitting a notification.
@@ -276,6 +281,7 @@ pub struct RuntimeHandle {
     harness_router: HarnessRouter,
     notifier: NotificationRouter,
     atlas: AtlasServices,
+    scrubber: Arc<SecretScrubber>,
     config: Arc<MeridianConfig>,
 }
 
@@ -365,6 +371,7 @@ impl RuntimeHandle {
             harness_router: harness_router.clone(),
             notifier: notifier.clone(),
             atlas: atlas.clone(),
+            scrubber: scrubber.clone(),
             config: config_arc.clone(),
         };
 
@@ -390,6 +397,7 @@ impl RuntimeHandle {
             scopes: HashMap::new(),
             turn_attachments: HashMap::new(),
             pending_standalone_tools: HashMap::new(),
+            auto_title_attempted: HashSet::new(),
             boot_effects: rec.effects,
         };
 
@@ -501,6 +509,20 @@ impl RuntimeHandle {
         self.send_data(KernelInput::ArchiveThread { thread_id })
             .await?;
         Ok(())
+    }
+
+    pub async fn rename_thread(
+        &self,
+        thread_id: ThreadId,
+        title: String,
+    ) -> Result<ThreadRecord, RuntimeError> {
+        self.send_data(KernelInput::RenameThread { thread_id, title })
+            .await?;
+        self.storage
+            .list_threads(true)?
+            .into_iter()
+            .find(|t| t.thread_id == thread_id)
+            .ok_or_else(|| RuntimeError::Kernel(KernelError::ThreadNotFound(thread_id)))
     }
 
     pub async fn submit_user_message(
@@ -633,11 +655,7 @@ impl RuntimeHandle {
                 .should_auto_compact(&self.storage, thread_id, compaction_policy)
             {
                 let _ = self
-                    .send_data(KernelInput::CompactThreadContext {
-                        thread_id,
-                        force: false,
-                        policy: Some(compaction_policy),
-                    })
+                    .compact_thread_with_policy(thread_id, false, Some(compaction_policy))
                     .await;
             }
 
@@ -1093,13 +1111,251 @@ impl RuntimeHandle {
         thread_id: ThreadId,
         force: bool,
     ) -> Result<Vec<meridian_types::CompactionNode>, RuntimeError> {
+        self.compact_thread_with_policy(thread_id, force, None)
+            .await
+    }
+
+    pub async fn compact_thread_with_policy(
+        &self,
+        thread_id: ThreadId,
+        force: bool,
+        policy: Option<CompactionPolicy>,
+    ) -> Result<Vec<meridian_types::CompactionNode>, RuntimeError> {
+        let precomputed_summary = self
+            .prepare_helium_compaction_summary(thread_id, force, policy)
+            .await;
         self.send_data(KernelInput::CompactThreadContext {
             thread_id,
             force,
-            policy: None,
+            policy,
+            precomputed_summary,
         })
         .await?;
         Ok(self.storage.list_compaction_nodes(thread_id)?)
+    }
+
+    async fn prepare_helium_compaction_summary(
+        &self,
+        thread_id: ThreadId,
+        force: bool,
+        policy: Option<CompactionPolicy>,
+    ) -> Option<PrecomputedCompactionSummary> {
+        if !self.config.compaction.llm_summary_enabled {
+            return None;
+        }
+        let thread = self
+            .storage
+            .list_threads(true)
+            .ok()?
+            .into_iter()
+            .find(|t| t.thread_id == thread_id)?;
+        if thread.harness_kind == HarnessKind::Mock
+            && self.harness_router.helium_uses_default_live_binary()
+        {
+            debug!(
+                %thread_id,
+                "skipping live host agy compaction summary for mock-harness thread; falling back to heuristic compaction"
+            );
+            return None;
+        }
+
+        let compactions = self
+            .storage
+            .list_compaction_nodes(thread_id)
+            .unwrap_or_default();
+        let parent_comp = compactions.last();
+        let compacted_up_to = parent_comp.map(|c| c.span_end_seq).unwrap_or(0);
+        let msgs: Vec<CompactableTurnItem> = self
+            .storage
+            .list_messages(thread_id)
+            .ok()?
+            .into_iter()
+            .filter(|m| m.stream_seq > compacted_up_to)
+            .map(|m| CompactableTurnItem {
+                turn_id: m.turn_id,
+                stream_seq: m.stream_seq,
+                role: m.role.clone(),
+                source_label: m.model.unwrap_or(m.role),
+                cas_hash: m
+                    .content_cas_hash
+                    .unwrap_or_else(|| CasHash::from_bytes(m.content_text.as_bytes())),
+                content: m.content_text,
+            })
+            .collect();
+        let protected_turns: HashSet<TurnId> = self
+            .storage
+            .list_outbox_intents(Some(ApprovalState::PendingReview))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|i| i.thread_id == Some(thread_id))
+            .filter_map(|i| i.turn_id)
+            .collect();
+
+        let pol = policy.unwrap_or_default();
+        let now = now_ms();
+        let dry_run = plan_compaction(
+            thread_id,
+            CompactionId::from_parts(now.max(0) as u64, 0),
+            parent_comp,
+            &msgs,
+            &protected_turns,
+            &pol,
+            force,
+            now,
+        )?;
+
+        let span = &msgs[..dry_run.kept_items_start_index];
+        let prompt = build_compaction_summarization_prompt(
+            parent_comp,
+            span,
+            self.config.compaction.max_input_chars,
+        );
+        let timeout = Duration::from_secs(self.config.compaction.llm_timeout_secs);
+        let synthetic_turn = TurnId::from_parts(now.max(0) as u64, 0);
+
+        match self
+            .invoke_helium_step(
+                thread_id,
+                synthetic_turn,
+                COMPACTION_SUMMARIZER_SYSTEM_PROMPT,
+                prompt.clone(),
+                prompt,
+                timeout,
+                CancellationToken::new(),
+            )
+            .await
+        {
+            Ok(raw_text) => match parse_and_validate_structured_summary(&raw_text) {
+                Ok(summary) => Some(PrecomputedCompactionSummary {
+                    expected_span_start_seq: dry_run.node.span_start_seq,
+                    expected_span_end_seq: dry_run.node.span_end_seq,
+                    summary,
+                }),
+                Err(reason) => {
+                    warn!(
+                        %thread_id,
+                        error = %reason,
+                        "helium compaction returned malformed output; falling back to heuristic compaction"
+                    );
+                    None
+                }
+            },
+            Err(err) => {
+                warn!(
+                    %thread_id,
+                    error = %err,
+                    "helium compaction pass failed or timed out; falling back to heuristic compaction"
+                );
+                None
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn invoke_helium_step(
+        &self,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        system_prompt: &str,
+        compiled_prompt: String,
+        user_message: String,
+        timeout: Duration,
+        parent_cancel: CancellationToken,
+    ) -> Result<String, String> {
+        let backend = self.harness_router.helium_backend();
+        let child_cancel = parent_cancel.child_token();
+        let started = tokio::time::Instant::now();
+
+        let llm_permit_fut = self
+            .harness_router
+            .limits()
+            .acquire_llm(LlmPriority::Background, &child_cancel);
+        let _llm_permit = match tokio::time::timeout(timeout, llm_permit_fut).await {
+            Ok(Ok(p)) => p,
+            Ok(Err(_)) => return Err("cancelled while waiting for LLM permit".to_string()),
+            Err(_) => {
+                child_cancel.cancel();
+                return Err(format!(
+                    "timed out waiting for LLM permit after {}s",
+                    timeout.as_secs()
+                ));
+            }
+        };
+
+        let remaining_after_llm = timeout.saturating_sub(started.elapsed());
+        if remaining_after_llm.is_zero() {
+            child_cancel.cancel();
+            return Err(format!("timed out after {}s", timeout.as_secs()));
+        }
+
+        let _sub_permit = if HarnessRouter::is_subprocess_harness(backend.kind()) {
+            let sub_fut = self
+                .harness_router
+                .limits()
+                .acquire_subprocess(&child_cancel);
+            match tokio::time::timeout(remaining_after_llm, sub_fut).await {
+                Ok(Ok(p)) => Some(p),
+                Ok(Err(_)) => {
+                    return Err("cancelled while waiting for subprocess permit".to_string());
+                }
+                Err(_) => {
+                    child_cancel.cancel();
+                    return Err(format!(
+                        "timed out waiting for subprocess permit after {}s",
+                        timeout.as_secs()
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            child_cancel.cancel();
+            return Err(format!("timed out after {}s", timeout.as_secs()));
+        }
+
+        let scratch_cwd = self.config.data_dir.join("scratch");
+        let _ = std::fs::create_dir_all(&scratch_cwd);
+        let mut req = StepRequest {
+            thread_id,
+            turn_id,
+            tier: ModelTier::T0Fast,
+            system_prompt: system_prompt.to_string(),
+            compiled_prompt,
+            user_message,
+            attachments: Vec::new(),
+            external_conversation_id: None,
+            model_override: None,
+            effort_override: None,
+            timeout_secs: timeout.as_secs().max(1),
+            scratch_cwd,
+            capability_mask: CapabilityMask::READ_ONLY,
+        };
+        self.harness_router.apply_proactive_overrides(&mut req);
+
+        let (ev_tx, mut ev_rx) = mpsc::channel::<HarnessEvent>(32);
+        let drain_task = tokio::spawn(async move { while ev_rx.recv().await.is_some() {} });
+
+        let exec_res = tokio::time::timeout(
+            remaining,
+            backend.execute_step(req, ev_tx, child_cancel.clone()),
+        )
+        .await;
+        if exec_res.is_err() {
+            child_cancel.cancel();
+        }
+        let _ = drain_task.await;
+
+        match exec_res {
+            Ok(Ok(usage)) => Ok(self.scrubber.scrub(&usage.full_text)),
+            Ok(Err(err)) => Err(self.scrubber.scrub(&err.to_string())),
+            Err(_) => Err(format!(
+                "helium step timed out after {}s",
+                timeout.as_secs()
+            )),
+        }
     }
 
     pub async fn record_sprint3_event(
@@ -1915,6 +2171,7 @@ struct RuntimeActor {
     turn_attachments: HashMap<TurnId, Vec<HarnessAttachment>>,
     pending_standalone_tools:
         HashMap<CallId, oneshot::Sender<Result<StandaloneToolOutcome, RuntimeError>>>,
+    auto_title_attempted: HashSet<ThreadId>,
     boot_effects: Vec<Effect>,
 }
 
@@ -2460,6 +2717,11 @@ impl RuntimeActor {
                     if let Some(scope) = self.scopes.remove(turn_id) {
                         tokio::spawn(scope.cancel_and_reap());
                     }
+                    if *to == TurnState::Completed
+                        && let Some(thread_id) = ev.thread_id
+                    {
+                        self.maybe_spawn_auto_title(thread_id, *turn_id);
+                    }
                 }
             }
         }
@@ -2468,6 +2730,110 @@ impl RuntimeActor {
             self.dispatch_effect(eff, false).await;
         }
         Ok(outcome.events)
+    }
+
+    fn maybe_spawn_auto_title(&mut self, thread_id: ThreadId, turn_id: TurnId) {
+        if !self.config.proactive.auto_title_enabled {
+            return;
+        }
+        let Some(thread) = self.kernel_state.threads.get(&thread_id) else {
+            return;
+        };
+        if thread.archived || !thread.title_source.allows_auto_title() {
+            return;
+        }
+        if thread.harness_kind == HarnessKind::Mock
+            && self.harness_router.helium_uses_default_live_binary()
+        {
+            return;
+        }
+        // Trigger strictly after the first completed user turn on this thread.
+        let completed_turns = self
+            .kernel_state
+            .turns
+            .values()
+            .filter(|t| t.thread_id == thread_id && t.state == TurnState::Completed)
+            .count();
+        if completed_turns != 1 {
+            return;
+        }
+        if !self.auto_title_attempted.insert(thread_id) {
+            return;
+        }
+
+        let msgs = self.kernel_state.messages.get(&thread_id);
+        let first_user_text = msgs
+            .and_then(|list| list.iter().find(|m| m.role == "user"))
+            .map(|m| m.content_text.clone())
+            .unwrap_or_default();
+        let first_assistant_text = msgs
+            .and_then(|list| {
+                list.iter()
+                    .find(|m| m.role == "assistant" && m.turn_id == turn_id)
+                    .or_else(|| list.iter().find(|m| m.role == "assistant"))
+            })
+            .map(|m| m.content_text.clone());
+
+        if first_user_text.trim().is_empty()
+            && first_assistant_text
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+        {
+            return;
+        }
+
+        let expected_title = thread.title.clone();
+        let runtime = self.runtime_self.clone();
+        let data_tx = self.data_tx.clone();
+        let cancel = self.root_cancel.child_token();
+        let timeout = Duration::from_secs(self.config.proactive.auto_title_timeout_secs);
+
+        // Non-blocking detached task outside TurnScope: never delays or fails the user's turn.
+        tokio::spawn(async move {
+            let prompt = build_auto_title_prompt(&first_user_text, first_assistant_text.as_deref());
+            match runtime
+                .invoke_helium_step(
+                    thread_id,
+                    turn_id,
+                    AUTO_TITLE_SYSTEM_PROMPT,
+                    prompt,
+                    first_user_text,
+                    timeout,
+                    cancel,
+                )
+                .await
+            {
+                Ok(raw_text) => {
+                    if let Some(clean_title) = sanitize_auto_thread_title(&raw_text) {
+                        let _ = data_tx
+                            .send(DataCommand::Step {
+                                input: KernelInput::ApplyAutoThreadTitle {
+                                    thread_id,
+                                    title: clean_title,
+                                    expected_title,
+                                },
+                                tool_error_kind: None,
+                                reply: None,
+                            })
+                            .await;
+                    } else {
+                        debug!(
+                            %thread_id,
+                            "helium auto-title output failed 3-7 word sanitization; keeping fallback title"
+                        );
+                    }
+                }
+                Err(err) => {
+                    debug!(
+                        %thread_id,
+                        error = %err,
+                        "helium auto-title failed or timed out; keeping fallback title"
+                    );
+                }
+            }
+        });
     }
 
     async fn dispatch_effect(&mut self, effect: Effect, finish_turn_on_tool_done: bool) {
@@ -2783,8 +3149,8 @@ impl RuntimeActor {
                 let default_timeout = self.config.harness.turn_timeout_secs;
 
                 scope.tasks.spawn(async move {
-                    let timeout_secs = (budget_lease.max_wall_clock_ms / 1_000)
-                        .clamp(5, default_timeout.max(30));
+                    let timeout_secs =
+                        (budget_lease.max_wall_clock_ms / 1_000).clamp(5, default_timeout.max(30));
 
                     match node_kind {
                         NodeKind::ToolBatch { calls } => {
@@ -2876,9 +3242,9 @@ impl RuntimeActor {
                             } else {
                                 None
                             };
-                            let backend =
-                                match router.resolve_for_role(HarnessRole::Subagent, Some(harness))
-                                {
+                            let backend = match router
+                                .resolve_for_role(HarnessRole::Subagent, Some(harness))
+                            {
                                 Ok(b) => b,
                                 Err(e) => {
                                     let _ = data_tx
@@ -2898,15 +3264,17 @@ impl RuntimeActor {
                                     return;
                                 }
                             };
-                            let mut prompt = objective.clone();
-                            if !steering_directives.is_empty() {
-                                prompt.push_str("\n\nSteering directives:\n");
-                                for s in &steering_directives {
-                                    prompt.push_str("- ");
-                                    prompt.push_str(s);
-                                    prompt.push('\n');
+                            let role = if caps.is_read_only() {
+                                AgentRole::Explorer
+                            } else {
+                                AgentRole::Worker
+                            };
+                            let prompt = match role {
+                                AgentRole::Explorer => {
+                                    compose_explorer_prompt(&objective, &steering_directives)
                                 }
-                            }
+                                _ => compose_worker_prompt(&objective, &steering_directives),
+                            };
                             let (ev_tx, mut ev_rx) = mpsc::channel::<HarnessEvent>(64);
                             let data_tx_pgid = data_tx.clone();
                             let epoch_clone = boot_epoch.clone();
@@ -2933,10 +3301,8 @@ impl RuntimeActor {
                                 thread_id,
                                 turn_id,
                                 tier: ModelTier::T1Balanced,
-                                system_prompt:
-                                    "You are an isolated Meridian worker. Never perform W2 external writes."
-                                        .to_string(),
-                                compiled_prompt: prompt.clone(),
+                                system_prompt: role_system_prompt(role).to_string(),
+                                compiled_prompt: prompt,
                                 user_message: objective,
                                 attachments: Vec::new(),
                                 external_conversation_id: None,
@@ -3038,7 +3404,8 @@ impl RuntimeActor {
                             else {
                                 return;
                             };
-                            let backend = match router.resolve_for_role(HarnessRole::LlmStep, None) {
+                            let backend = match router.resolve_for_role(HarnessRole::LlmStep, None)
+                            {
                                 Ok(b) => b,
                                 Err(_) => return,
                             };
@@ -3052,12 +3419,14 @@ impl RuntimeActor {
                                     None
                                 };
                             let (ev_tx, _ev_rx) = mpsc::channel(32);
+                            let compiled_prompt =
+                                compose_planner_prompt(&prompt, &steering_directives);
                             let req = StepRequest {
                                 thread_id,
                                 turn_id,
                                 tier,
-                                system_prompt: "Meridian DAG step".to_string(),
-                                compiled_prompt: prompt.clone(),
+                                system_prompt: role_system_prompt(AgentRole::Planner).to_string(),
+                                compiled_prompt,
                                 user_message: prompt,
                                 attachments: Vec::new(),
                                 external_conversation_id: None,
@@ -3209,26 +3578,24 @@ impl RuntimeActor {
                             CriticVerdict::Pass {
                                 confidence_bps: 9200,
                                 notes: format!(
-                                    "Cross-family critic ({:?} verifying {:?}, round {revision_round}) passed",
+                                    "SAFE TO MERGE: Cross-family critic ({:?} verifying {:?}, round {revision_round}) passed",
                                     critic_family, generator_family
                                 ),
                             }
                         } else {
-                            let critic_prompt = format!(
-                                "You are an independent cross-family Critic ({:?} verifying {:?}).\n\
-                                 Original objective:\n{}\n\n\
-                                 Proposed output:\n{}\n\n\
-                                 Return JSON matching {{\"verdict\":\"pass\",\"confidence_bps\":9000,\"notes\":\"...\"}} \
-                                 or {{\"verdict\":\"revise\",\"issues\":[...],\"retry_budget_ok\":true}} \
-                                 or {{\"verdict\":\"escalate_to_user\",\"reason\":\"...\",\"risk_summary\":\"...\"}}.",
-                                critic_family, generator_family, objective, output_preview
+                            let critic_prompt = compose_critic_prompt(
+                                critic_family,
+                                generator_family,
+                                revision_round,
+                                &objective,
+                                &output_preview,
                             );
                             let (ev_tx, _ev_rx) = mpsc::channel(16);
                             let req = StepRequest {
                                 thread_id,
                                 turn_id,
                                 tier: ModelTier::T3Verifier,
-                                system_prompt: "Independent adversarial verifier".to_string(),
+                                system_prompt: role_system_prompt(AgentRole::Critic).to_string(),
                                 compiled_prompt: critic_prompt.clone(),
                                 user_message: critic_prompt,
                                 attachments: Vec::new(),
@@ -4590,7 +4957,9 @@ async fn send_bridge_tool_record(
 
 pub fn event_to_stream_frame(state: &KernelState, ev: &EventEnvelope) -> Option<StreamFrame> {
     match &ev.payload {
-        EventPayload::ThreadCreated { .. } | EventPayload::ThreadArchived { .. } => {
+        EventPayload::ThreadCreated { .. }
+        | EventPayload::ThreadTitleUpdated { .. }
+        | EventPayload::ThreadArchived { .. } => {
             let mut f = StreamFrame::empty("thread_updated");
             f.global_seq = Some(ev.global_seq);
             f.thread_id = ev.thread_id;
@@ -4797,7 +5166,9 @@ pub fn event_to_stream_frame(state: &KernelState, ev: &EventEnvelope) -> Option<
 
 pub fn event_to_replay_frame(ev: &EventEnvelope) -> Option<StreamFrame> {
     match &ev.payload {
-        EventPayload::ThreadCreated { .. } | EventPayload::ThreadArchived { .. } => {
+        EventPayload::ThreadCreated { .. }
+        | EventPayload::ThreadTitleUpdated { .. }
+        | EventPayload::ThreadArchived { .. } => {
             let mut f = StreamFrame::empty("thread_updated");
             f.global_seq = Some(ev.global_seq);
             f.thread_id = ev.thread_id;
@@ -4952,13 +5323,17 @@ pub fn event_to_replay_frame(ev: &EventEnvelope) -> Option<StreamFrame> {
 
 /// Extracts and parses a `CriticVerdict` JSON object from raw critic model output,
 /// supporting plain JSON, markdown code fences (e.g. ```json ... ```), and prose-wrapped JSON.
+/// Also accepts the compatible optional `merge_verdict` field (`"SAFE TO MERGE"` / `"NEEDS CHANGES"`)
+/// and fails closed if a `"pass"` verdict contradicts `"merge_verdict": "NEEDS CHANGES"`.
 pub(crate) fn extract_critic_verdict(raw: &str) -> Result<CriticVerdict, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("critic returned empty output".to_string());
     }
-    if let Ok(verdict) = serde_json::from_str::<CriticVerdict>(trimmed) {
-        return Ok(verdict);
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+        && val.get("verdict").is_some()
+    {
+        return validate_critic_verdict_value(val);
     }
 
     // 1. Inspect markdown fenced code blocks first (```json ... ``` or ``` ... ```)
@@ -4973,18 +5348,21 @@ pub(crate) fn extract_critic_verdict(raw: &str) -> Result<CriticVerdict, String>
             break;
         };
         let block = body_start[..end].trim();
-        if let Ok(verdict) = serde_json::from_str::<CriticVerdict>(block) {
-            return Ok(verdict);
+        if let Ok(val) = serde_json::from_str::<Value>(block)
+            && val.get("verdict").is_some()
+        {
+            return validate_critic_verdict_value(val);
         }
         rest = &body_start[end + 3..];
     }
 
     // 2. Scan for a JSON object embedded in surrounding prose
     for (idx, _) in trimmed.match_indices('{') {
-        let mut stream =
-            serde_json::Deserializer::from_str(&trimmed[idx..]).into_iter::<CriticVerdict>();
-        if let Some(Ok(verdict)) = stream.next() {
-            return Ok(verdict);
+        let mut stream = serde_json::Deserializer::from_str(&trimmed[idx..]).into_iter::<Value>();
+        if let Some(Ok(val)) = stream.next()
+            && val.get("verdict").is_some()
+        {
+            return validate_critic_verdict_value(val);
         }
     }
 
@@ -4992,6 +5370,24 @@ pub(crate) fn extract_critic_verdict(raw: &str) -> Result<CriticVerdict, String>
         "failed to parse CriticVerdict JSON from output: {}",
         trimmed.chars().take(240).collect::<String>()
     ))
+}
+
+fn validate_critic_verdict_value(val: Value) -> Result<CriticVerdict, String> {
+    let merge_verdict = val
+        .get("merge_verdict")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_uppercase());
+    let verdict: CriticVerdict = serde_json::from_value(val).map_err(|e| e.to_string())?;
+    if let CriticVerdict::Pass { .. } = &verdict
+        && let Some(ref mv) = merge_verdict
+        && mv.contains("NEEDS CHANGES")
+    {
+        return Err(
+            "contradictory critic verdict: verdict=\"pass\" with merge_verdict=\"NEEDS CHANGES\""
+                .to_string(),
+        );
+    }
+    Ok(verdict)
 }
 
 /// Resolves the final `CriticVerdict` from a cross-family critic execution result.
@@ -5434,6 +5830,38 @@ mod tests {
                 notes: "handles {braces} safely".to_string(),
             }
         );
+
+        // Compatible extended format with explicit merge_verdict ("SAFE TO MERGE" / "NEEDS CHANGES")
+        let extended_pass = r#"{"verdict":"pass","merge_verdict":"SAFE TO MERGE","confidence_bps":9500,"notes":"SAFE TO MERGE: verified tests and diffs"}"#;
+        assert_eq!(
+            resolve_critic_verdict(Ok(extended_pass)),
+            CriticVerdict::Pass {
+                confidence_bps: 9500,
+                notes: "SAFE TO MERGE: verified tests and diffs".to_string(),
+            }
+        );
+
+        let extended_revise = r#"{"verdict":"revise","merge_verdict":"NEEDS CHANGES","issues":[{"severity":"High","summary":"Missing fallback test","suggestion":"Add timeout test"}],"retry_budget_ok":true}"#;
+        match resolve_critic_verdict(Ok(extended_revise)) {
+            CriticVerdict::Revise {
+                issues,
+                retry_budget_ok,
+            } => {
+                assert!(retry_budget_ok);
+                assert_eq!(issues.len(), 1);
+                assert_eq!(issues[0].severity, "High");
+            }
+            other => panic!("expected Revise verdict, got {other:?}"),
+        }
+
+        // Contradictory pass + NEEDS CHANGES must fail closed!
+        let contradictory = r#"{"verdict":"pass","merge_verdict":"NEEDS CHANGES","confidence_bps":9000,"notes":"contradictory"}"#;
+        match resolve_critic_verdict(Ok(contradictory)) {
+            CriticVerdict::EscalateToUser { reason, .. } => {
+                assert_eq!(reason, "critic_output_unparseable");
+            }
+            other => panic!("contradictory verdict must fail closed, got {other:?}"),
+        }
     }
 
     #[test]
