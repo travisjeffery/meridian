@@ -445,6 +445,11 @@ impl RuntimeHandle {
         self.config.resolve_proactive_agy_model()
     }
 
+    /// Unconditionally reloads `system_prompt_file` atomically between turns (used on SIGHUP).
+    pub fn reload_system_prompt(&self) -> meridian_kernel::LoadedSystemPrompt {
+        self.atlas.reload_system_prompt()
+    }
+
     pub fn subscribe_stream(&self) -> broadcast::Receiver<StreamFrame> {
         self.stream_tx.subscribe()
     }
@@ -636,10 +641,12 @@ impl RuntimeHandle {
                     .await;
             }
 
-            // 4. Gather deterministic TurnContextBundle (Tier-0 skill catalog, auto-matched skills,
-            //    pinned profile claims, bi-temporal memory snippets, mounted tool JSON schemas,
-            //    loaded skill docs, prior prefix checkpoint) so Kernel::step compiles the exact
-            //    prompt dispatched to the harness and telemetry.
+            // 4. Refresh custom system prompt file atomically between turns if changed on disk,
+            //    then gather deterministic TurnContextBundle (Tier-0 operator instructions & skill
+            //    catalog, auto-matched skills, pinned profile claims, bi-temporal memory snippets,
+            //    mounted tool JSON schemas, loaded skill docs, prior prefix checkpoint) so
+            //    Kernel::step compiles the exact prompt dispatched to the harness and telemetry.
+            let _ = self.atlas.refresh_system_prompt_if_changed();
             self.atlas
                 .prepare_turn_context(&self.storage, thread_id, &text, &auto_skills, now_ms())
         } else {
@@ -3381,6 +3388,13 @@ impl RuntimeActor {
                 let timeout_secs = self.config.harness.turn_timeout_secs;
                 let scratch_cwd = self.scratch_dir.clone();
                 let step_attachments = self.turn_attachments.remove(&turn_id).unwrap_or_default();
+                // Snapshot the turn's exact operator instructions so any directive continuation
+                // keeps a byte-identical Tier-0 prefix even if system_prompt_file changes mid-turn.
+                let turn_operator_instructions = self
+                    .kernel_state
+                    .active_turn_contexts
+                    .get(&turn_id)
+                    .and_then(|c| c.operator_instructions.clone());
 
                 scope.tasks.spawn(async move {
                     let Ok(_llm_permit) = router
@@ -3938,6 +3952,7 @@ impl RuntimeActor {
                     let cont_compiled = MerkleContextBuilder::build_v3(
                         &ContextBuildRequest {
                             allowed_servers: &allowed_servers,
+                            operator_instructions: turn_operator_instructions.as_deref(),
                             skill_catalog_block: fresh_bundle.skill_catalog_block.as_deref(),
                             pinned_profile_claims: &fresh_bundle.pinned_profile_claims,
                             mounted_tools: &mounted_tools,

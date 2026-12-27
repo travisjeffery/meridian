@@ -3347,6 +3347,7 @@ fn run_sprint3_compaction_and_prefix_invariants(
     let c1 = MerkleContextBuilder::build_v3(
         &ContextBuildRequest {
             allowed_servers: allowed,
+            operator_instructions: None,
             skill_catalog_block: None,
             pinned_profile_claims: &[],
             mounted_tools: &thread.mounted_tools,
@@ -3375,6 +3376,7 @@ fn run_sprint3_compaction_and_prefix_invariants(
     let c2 = MerkleContextBuilder::build_v3(
         &ContextBuildRequest {
             allowed_servers: allowed,
+            operator_instructions: None,
             skill_catalog_block: None,
             pinned_profile_claims: &[],
             mounted_tools: &thread.mounted_tools,

@@ -9,6 +9,11 @@ use thiserror::Error;
 /// Accepted effort values for `agy --effort`.
 pub const VALID_AGY_EFFORTS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
 
+/// Default maximum byte size for `system_prompt_file` (64 KiB).
+pub const DEFAULT_SYSTEM_PROMPT_MAX_BYTES: usize = 64 * 1024;
+/// Hard upper bound for `system_prompt_max_bytes` (1 MiB).
+pub const MAX_SYSTEM_PROMPT_MAX_BYTES: usize = 1024 * 1024;
+
 /// Resolved `agy` model and effort pair for either interactive chat or scheduled proactive runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedAgyModelConfig {
@@ -387,6 +392,15 @@ pub struct MeridianConfig {
     pub media: MediaConfig,
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
+    /// Optional path to a Markdown/text file of custom operator instructions folded into Tier 0.
+    /// Supports leading `~/` expansion. When unset (or missing/empty/unreadable/over-cap at
+    /// runtime), Meridian falls back to the built-in default Tier-0 prompt byte-for-byte.
+    #[serde(default)]
+    pub system_prompt_file: Option<PathBuf>,
+    /// Maximum allowed byte size for `system_prompt_file` (default 64 KiB = 65,536 bytes).
+    /// Files exceeding this cap are rejected with a warning and fall back to the built-in default.
+    #[serde(default = "default_system_prompt_max_bytes")]
+    pub system_prompt_max_bytes: usize,
 }
 
 impl Default for MeridianConfig {
@@ -405,6 +419,8 @@ impl Default for MeridianConfig {
             watches: WatchesConfig::default(),
             media: MediaConfig::default(),
             data_dir: default_data_dir(),
+            system_prompt_file: None,
+            system_prompt_max_bytes: default_system_prompt_max_bytes(),
         }
     }
 }
@@ -429,6 +445,22 @@ impl MeridianConfig {
                 "listen_addr '{}' must bind loopback only (127.0.0.1, [::1], or localhost)",
                 self.server.listen_addr
             )));
+        }
+        if self.system_prompt_max_bytes == 0
+            || self.system_prompt_max_bytes > MAX_SYSTEM_PROMPT_MAX_BYTES
+        {
+            return Err(ConfigError::Invalid(format!(
+                "system_prompt_max_bytes '{}' must be in 1..={MAX_SYSTEM_PROMPT_MAX_BYTES}",
+                self.system_prompt_max_bytes
+            )));
+        }
+        if let Some(ref p) = self.system_prompt_file {
+            let s = p.to_string_lossy();
+            if s.trim().is_empty() || s.chars().any(|c| c.is_control()) {
+                return Err(ConfigError::Invalid(format!(
+                    "system_prompt_file '{s}' must be a non-empty path without control characters"
+                )));
+            }
         }
         Ok(())
     }
@@ -488,6 +520,9 @@ impl MeridianConfig {
         }
         if let Some(ref p) = self.media.tts.piper_model_path {
             self.media.tts.piper_model_path = Some(expand_tilde_path(p));
+        }
+        if let Some(ref p) = self.system_prompt_file {
+            self.system_prompt_file = Some(expand_tilde_path(p));
         }
     }
 }
@@ -964,6 +999,10 @@ fn default_data_dir() -> PathBuf {
     } else {
         PathBuf::from("./data")
     }
+}
+
+fn default_system_prompt_max_bytes() -> usize {
+    DEFAULT_SYSTEM_PROMPT_MAX_BYTES
 }
 
 fn default_allowed_servers() -> BTreeSet<String> {
@@ -2344,5 +2383,62 @@ mod tests {
                 "invalid model '{bad_model}' must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn system_prompt_config_defaults_tilde_expansion_and_validation() {
+        let home = std::env::var("HOME").expect("HOME must be set in test environment");
+
+        // 1. Defaults: unset file and 64 KiB byte cap
+        let cfg_default = MeridianConfig::default();
+        assert_eq!(cfg_default.system_prompt_file, None);
+        assert_eq!(
+            cfg_default.system_prompt_max_bytes,
+            DEFAULT_SYSTEM_PROMPT_MAX_BYTES
+        );
+        assert_eq!(cfg_default.system_prompt_max_bytes, 65_536);
+        assert!(cfg_default.validate().is_ok());
+
+        // 2. Tilde expansion for system_prompt_file matches skills_dir
+        let mut cfg_tilde: MeridianConfig = serde_json::from_str(
+            r#"{
+                "system_prompt_file": "~/.config/meridian/system-prompt.md",
+                "system_prompt_max_bytes": 16384
+            }"#,
+        )
+        .expect("parse system_prompt config");
+        cfg_tilde.expand_home_paths();
+        assert_eq!(
+            cfg_tilde.system_prompt_file,
+            Some(PathBuf::from(&home).join(".config/meridian/system-prompt.md"))
+        );
+        assert_eq!(cfg_tilde.system_prompt_max_bytes, 16_384);
+        assert!(cfg_tilde.validate().is_ok());
+
+        // 3. Invalid max_bytes (0 or > 1 MiB) rejected
+        let cfg_zero = MeridianConfig {
+            system_prompt_max_bytes: 0,
+            ..Default::default()
+        };
+        assert!(cfg_zero.validate().is_err());
+
+        let cfg_huge = MeridianConfig {
+            system_prompt_max_bytes: MAX_SYSTEM_PROMPT_MAX_BYTES + 1,
+            ..Default::default()
+        };
+        assert!(cfg_huge.validate().is_err());
+
+        // 4. Empty or control-char path rejected
+        let cfg_empty = MeridianConfig {
+            system_prompt_file: Some(PathBuf::from("   ")),
+            ..Default::default()
+        };
+        assert!(cfg_empty.validate().is_err());
+
+        let cfg_ctrl = MeridianConfig {
+            system_prompt_file: Some(PathBuf::from("/tmp/prompt\n.md")),
+            ..Default::default()
+        };
+        assert!(cfg_ctrl.validate().is_err());
     }
 }

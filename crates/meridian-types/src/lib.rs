@@ -29,13 +29,13 @@ pub use canonical::{
     is_high_risk_action, supports_remote_idempotency_key,
 };
 pub use config::{
-    AuthConfig, ConfigError, DEFAULT_ALLOWED_SERVERS, FORBIDDEN_SERVERS, HarnessConfig,
-    HarnessExecutionMode, HarnessPolicyOverride, HarnessRole, McpConfig, MediaConfig,
-    MediaEngineMode, MemoryConfig, MeridianConfig, ProactiveConfig, QuartermasterConfig,
-    QuartermasterWatchOverride, ResolvedAgyModelConfig, ResolvedHarnessPolicyConfig, ServerConfig,
-    SkillsConfig, SttConfig, TtsConfig, VALID_AGY_EFFORTS, WatchesConfig, WebConfig,
-    WebSearchBackend, is_forbidden_server, is_forbidden_subprocess_env_var,
-    is_harness_mcp_tool_pattern, normalize_server_name,
+    AuthConfig, ConfigError, DEFAULT_ALLOWED_SERVERS, DEFAULT_SYSTEM_PROMPT_MAX_BYTES,
+    FORBIDDEN_SERVERS, HarnessConfig, HarnessExecutionMode, HarnessPolicyOverride, HarnessRole,
+    MAX_SYSTEM_PROMPT_MAX_BYTES, McpConfig, MediaConfig, MediaEngineMode, MemoryConfig,
+    MeridianConfig, ProactiveConfig, QuartermasterConfig, QuartermasterWatchOverride,
+    ResolvedAgyModelConfig, ResolvedHarnessPolicyConfig, ServerConfig, SkillsConfig, SttConfig,
+    TtsConfig, VALID_AGY_EFFORTS, WatchesConfig, WebConfig, WebSearchBackend, is_forbidden_server,
+    is_forbidden_subprocess_env_var, is_harness_mcp_tool_pattern, normalize_server_name,
 };
 pub use context::{
     CasPointerStub, CompactionNode, KvCacheTelemetry, RecallCasMode, RecallCasRequest,

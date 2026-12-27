@@ -4,6 +4,19 @@
 
 data_dir = "~/.local/share/meridian"
 
+# Optional file of custom operator instructions folded into Meridian's Tier-0 Merkle KV-cached
+# prefix (strictly after the non-negotiable Safety Contract, which can never be removed or
+# weakened). Supports leading `~/` expansion.
+# Copy config/system-prompt.example.md to ~/.config/meridian/system-prompt.md to customize.
+#
+# Runtime safety & reload semantics:
+# - Missing, empty, unreadable, over-cap, or over-Tier-0-budget files are rejected (not truncated),
+#   log a warning, and fall back cleanly to the built-in default Tier-0 prompt.
+# - Edits on disk are detected atomically between turns (and on SIGHUP), keeping every in-flight
+#   turn's Tier-0 prefix byte-identical.
+# system_prompt_file = "~/.config/meridian/system-prompt.md"
+# system_prompt_max_bytes = 65536
+
 [server]
 # Loopback-only binding (proxied privately via `tailscale serve` when ready)
 listen_addr = "127.0.0.1:8787"

@@ -4,7 +4,9 @@ pub mod pi;
 pub mod policy;
 pub mod process;
 
-pub use agy::{AGY_READ_ONLY_SETTINGS_JSON, AgyAcpHarness, AgyStreamJsonHarness};
+pub use agy::{
+    AGY_READ_ONLY_SETTINGS_JSON, AgyAcpHarness, AgyStreamJsonHarness, has_forbidden_cli_flag,
+};
 pub use limits::{
     GLOBAL_LLM_SLOTS, GLOBAL_SUBPROCESS_SLOTS, GlobalConcurrencyLimits,
     INTERACTIVE_RESERVED_LLM_SLOTS, LlmPriority, LlmSlotPermit, SHARED_LLM_SLOTS,

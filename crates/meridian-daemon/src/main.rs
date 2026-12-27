@@ -1,4 +1,5 @@
 use clap::Parser;
+use meridian_kernel::{SkillRegistry, TIER0_MAX_TOKENS, load_system_prompt};
 use meridian_mcp::McpMuxClient;
 use meridian_server::{AppState, RuntimeHandle, build_router};
 use meridian_storage::Storage;
@@ -7,7 +8,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use tokio::net::TcpListener;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -153,6 +154,45 @@ async fn main() -> ExitCode {
     }
 
     if cli.check_config {
+        let skill_catalog =
+            SkillRegistry::load(Some(&config.skills.skills_dir)).render_tier0_catalog_block();
+        let prompt = load_system_prompt(
+            config.system_prompt_file.as_deref(),
+            config.system_prompt_max_bytes,
+            &config.mcp.allowed_servers,
+            Some(&skill_catalog),
+            TIER0_MAX_TOKENS,
+        );
+        if prompt.state.is_check_failure() {
+            error!(
+                state = prompt.state.as_str(),
+                system_prompt_file = prompt
+                    .configured_path
+                    .as_ref()
+                    .map(|p| p.display().to_string()),
+                reason = prompt
+                    .warning
+                    .as_deref()
+                    .unwrap_or("invalid system_prompt_file"),
+                "system_prompt_file check failed"
+            );
+            return ExitCode::from(78);
+        }
+        if prompt.state.is_check_warning() {
+            warn!(
+                state = prompt.state.as_str(),
+                system_prompt_file = prompt
+                    .configured_path
+                    .as_ref()
+                    .map(|p| p.display().to_string()),
+                reason = prompt
+                    .warning
+                    .as_deref()
+                    .unwrap_or("system_prompt_file missing or empty"),
+                "system_prompt_file warning (runtime will fall back to built-in default)"
+            );
+        }
+
         let proactive_model = config.resolve_proactive_agy_model();
         info!(
             listen = %config.server.listen_addr,
@@ -161,7 +201,18 @@ async fn main() -> ExitCode {
             background_execution_mode = config.harness.background_execution_mode().map(|m| m.as_str()),
             proactive_agy_model = proactive_model.agy_model.as_deref(),
             proactive_agy_effort = proactive_model.agy_effort.as_deref(),
+            system_prompt_file = prompt
+                .configured_path
+                .as_ref()
+                .map(|p| p.display().to_string()),
+            system_prompt_loaded = prompt.is_loaded(),
+            system_prompt_bytes = prompt.bytes,
+            system_prompt_estimated_tokens = prompt.estimated_tokens,
+            tier0_tokens = prompt.tier0_tokens,
+            tier0_max_tokens = prompt.tier0_max_tokens,
             allowed_mcp_servers = config.mcp.allowed_servers.len(),
+            admitter_excluded = true,
+            safety_contract_enforced = true,
             "configuration valid"
         );
         return ExitCode::SUCCESS;
@@ -224,6 +275,21 @@ async fn main() -> ExitCode {
         "meridiand listening on loopback"
     );
 
+    #[cfg(unix)]
+    let sighup_task = {
+        let sighup_runtime = runtime.clone();
+        tokio::spawn(async move {
+            if let Ok(mut sig) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+            {
+                while sig.recv().await.is_some() {
+                    info!("SIGHUP received; reloading system_prompt_file between turns");
+                    let _ = sighup_runtime.reload_system_prompt();
+                }
+            }
+        })
+    };
+
     let shutdown_runtime = runtime.clone();
     let server = axum::serve(
         listener,
@@ -235,7 +301,11 @@ async fn main() -> ExitCode {
         shutdown_runtime.shutdown().await;
     });
 
-    if let Err(e) = server.await {
+    let server_res = server.await;
+    #[cfg(unix)]
+    sighup_task.abort();
+
+    if let Err(e) = server_res {
         error!("HTTP server error: {e}");
         return ExitCode::FAILURE;
     }
@@ -324,6 +394,8 @@ mod tests {
             &cfg_path,
             r#"
 data_dir = "~/.local/share/meridian"
+system_prompt_file = "~/.config/meridian/system-prompt.md"
+system_prompt_max_bytes = 32768
 
 [mcp]
 token_path = "~/.local/state/mcp-mux/token"
@@ -347,6 +419,11 @@ skills_dir = "~/.config/meridian/skills"
             cfg.mcp.token_path,
             PathBuf::from(&home).join(".local/state/mcp-mux/token")
         );
+        assert_eq!(
+            cfg.system_prompt_file,
+            Some(PathBuf::from(&home).join(".config/meridian/system-prompt.md"))
+        );
+        assert_eq!(cfg.system_prompt_max_bytes, 32_768);
     }
 
     #[test]
