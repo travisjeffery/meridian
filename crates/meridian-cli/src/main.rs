@@ -152,6 +152,11 @@ enum Commands {
         #[command(subcommand)]
         action: QmCommands,
     },
+    /// Inspect and triage Inbox notifications & watch alerts
+    Notifications {
+        #[command(subcommand)]
+        action: NotificationsCommands,
+    },
     /// Verify deterministic event-log replay equivalence on a Meridian data directory
     ReplayVerify {
         /// Path to Meridian data directory containing meridian.db
@@ -282,6 +287,93 @@ enum QmCommands {
     Unwatch {
         /// Quartermaster task ID (or watch ID)
         task_id: String,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum NotificationsCommands {
+    /// List notifications & watch alerts filtered by triage state
+    List {
+        /// Triage state filter: active | snoozed | resolved | dismissed | all
+        #[arg(long, default_value = "active")]
+        state: String,
+        /// Maximum number of notifications to return (1..=500)
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Acknowledge a notification
+    Acknowledge {
+        /// Notification ID (ULID)
+        notification_id: String,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Dismiss a notification
+    Dismiss {
+        /// Notification ID (ULID)
+        notification_id: String,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Snooze a notification (--minutes, --until RFC3339, or --tomorrow)
+    Snooze {
+        /// Notification ID (ULID)
+        notification_id: String,
+        /// Duration in minutes (e.g. 60)
+        #[arg(long, conflicts_with_all = ["until", "tomorrow"])]
+        minutes: Option<u64>,
+        /// Explicit RFC3339 timestamp (e.g. 2026-12-27T14:00:00Z)
+        #[arg(long, conflicts_with_all = ["minutes", "tomorrow"])]
+        until: Option<String>,
+        /// Snooze until tomorrow 09:00 in server local time
+        #[arg(long, conflicts_with_all = ["minutes", "until"])]
+        tomorrow: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Resolve a notification
+    Resolve {
+        /// Notification ID (ULID)
+        notification_id: String,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reopen a snoozed, resolved, or dismissed notification
+    Reopen {
+        /// Notification ID (ULID)
+        notification_id: String,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Open a notification in a pre-hydrated read-only Chat triage thread
+    OpenInChat {
+        /// Notification ID (ULID)
+        notification_id: String,
+        /// Optional prompt text
+        #[arg(long)]
+        prompt: Option<String>,
+        /// Submit --prompt immediately as a user turn
+        #[arg(long)]
+        auto_send: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cancel the watch linked to a notification and resolve the alert
+    Unwatch {
+        /// Notification ID (ULID)
+        notification_id: String,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -635,6 +727,111 @@ async fn main() -> ExitCode {
                 task_id,
                 json: as_json,
             } => run_qm_unwatch(&http, &base, &task_id, as_json).await,
+        },
+
+        Commands::Notifications { action } => match action {
+            NotificationsCommands::List {
+                state,
+                limit,
+                json: as_json,
+            } => run_notifications_list(&http, &base, &state, limit, as_json).await,
+            NotificationsCommands::Acknowledge {
+                notification_id,
+                json: as_json,
+            } => {
+                run_notification_triage(
+                    &http,
+                    &base,
+                    &notification_id,
+                    json!({ "action": "acknowledge" }),
+                    as_json,
+                )
+                .await
+            }
+            NotificationsCommands::Dismiss {
+                notification_id,
+                json: as_json,
+            } => {
+                run_notification_triage(
+                    &http,
+                    &base,
+                    &notification_id,
+                    json!({ "action": "dismiss" }),
+                    as_json,
+                )
+                .await
+            }
+            NotificationsCommands::Snooze {
+                notification_id,
+                minutes,
+                until,
+                tomorrow,
+                json: as_json,
+            } => {
+                let mut payload = serde_json::Map::new();
+                payload.insert("action".into(), json!("snooze"));
+                if tomorrow {
+                    payload.insert("preset".into(), json!("tomorrow"));
+                } else if let Some(u) = until {
+                    payload.insert("snooze_until".into(), json!(u));
+                } else {
+                    payload.insert("duration_minutes".into(), json!(minutes.unwrap_or(60)));
+                }
+                run_notification_triage(
+                    &http,
+                    &base,
+                    &notification_id,
+                    Value::Object(payload),
+                    as_json,
+                )
+                .await
+            }
+            NotificationsCommands::Resolve {
+                notification_id,
+                json: as_json,
+            } => {
+                run_notification_triage(
+                    &http,
+                    &base,
+                    &notification_id,
+                    json!({ "action": "resolve" }),
+                    as_json,
+                )
+                .await
+            }
+            NotificationsCommands::Reopen {
+                notification_id,
+                json: as_json,
+            } => {
+                run_notification_triage(
+                    &http,
+                    &base,
+                    &notification_id,
+                    json!({ "action": "reopen" }),
+                    as_json,
+                )
+                .await
+            }
+            NotificationsCommands::OpenInChat {
+                notification_id,
+                prompt,
+                auto_send,
+                json: as_json,
+            } => {
+                run_notification_open_in_chat(
+                    &http,
+                    &base,
+                    &notification_id,
+                    prompt,
+                    auto_send,
+                    as_json,
+                )
+                .await
+            }
+            NotificationsCommands::Unwatch {
+                notification_id,
+                json: as_json,
+            } => run_notification_unwatch(&http, &base, &notification_id, as_json).await,
         },
 
         Commands::ReplayVerify { data_dir } => match Storage::open(&data_dir) {
@@ -2639,6 +2836,230 @@ async fn run_qm_unwatch(
     }
 }
 
+async fn run_notifications_list(
+    http: &reqwest::Client,
+    base: &str,
+    state_filter: &str,
+    limit: Option<usize>,
+    as_json: bool,
+) -> ExitCode {
+    let mut query: Vec<(&str, String)> = vec![("state", state_filter.to_string())];
+    if let Some(l) = limit {
+        query.push(("limit", l.to_string()));
+    }
+    match http
+        .get(format!("{base}/api/v1/notifications"))
+        .query(&query)
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status = resp.status();
+            let val: Value = resp.json().await.unwrap_or(Value::Null);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+            } else if status.is_success() {
+                let counts = &val["counts"];
+                println!(
+                    "Notifications (state={state_filter}): active={} snoozed={} resolved={}",
+                    counts["active"].as_u64().unwrap_or(0),
+                    counts["snoozed"].as_u64().unwrap_or(0),
+                    counts["resolved"].as_u64().unwrap_or(0),
+                );
+                let items = val
+                    .get("notifications")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if items.is_empty() {
+                    println!("No notifications found.");
+                } else {
+                    for n in items {
+                        let id = n["notification_id"].as_str().unwrap_or("");
+                        let urg = n["urgency"].as_str().unwrap_or("");
+                        let st = n["effective_triage_state"]
+                            .as_str()
+                            .or_else(|| n["triage_state"].as_str())
+                            .unwrap_or("open");
+                        let occ = n["occurrence_count"].as_u64().unwrap_or(1);
+                        let occ_str = if occ > 1 {
+                            format!(" x{occ}")
+                        } else {
+                            String::new()
+                        };
+                        let target = n["target_key"]
+                            .as_str()
+                            .map(|t| format!(" [{t}]"))
+                            .unwrap_or_default();
+                        let title = n["title"].as_str().unwrap_or("");
+                        println!("{id}  ({urg}/{st}{occ_str}){target}  {title}");
+                    }
+                }
+            } else {
+                let err = val
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("failed to list notifications");
+                eprintln!("error (HTTP {}): {err}", status.as_u16());
+            }
+            if status.is_success() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(e) => {
+            eprintln!("meridiand unreachable at {base}: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_notification_triage(
+    http: &reqwest::Client,
+    base: &str,
+    notification_id: &str,
+    payload: Value,
+    as_json: bool,
+) -> ExitCode {
+    match http
+        .post(format!(
+            "{base}/api/v1/notifications/{notification_id}/triage"
+        ))
+        .json(&payload)
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status = resp.status();
+            let val: Value = resp.json().await.unwrap_or(Value::Null);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+            } else if status.is_success() {
+                let st = val["notification"]["triage_state"]
+                    .as_str()
+                    .unwrap_or("updated");
+                if let Some(until) = val["notification"]["snoozed_until"].as_str() {
+                    println!("Notification {notification_id} -> {st} (until {until}).");
+                } else {
+                    println!("Notification {notification_id} -> {st}.");
+                }
+            } else {
+                let err = val
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("failed to triage notification");
+                eprintln!("error (HTTP {}): {err}", status.as_u16());
+            }
+            if status.is_success() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(e) => {
+            eprintln!("meridiand unreachable at {base}: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_notification_open_in_chat(
+    http: &reqwest::Client,
+    base: &str,
+    notification_id: &str,
+    prompt: Option<String>,
+    auto_send: bool,
+    as_json: bool,
+) -> ExitCode {
+    let mut payload = serde_json::Map::new();
+    if let Some(p) = prompt {
+        payload.insert("prompt".into(), json!(p));
+    }
+    if auto_send {
+        payload.insert("auto_send".into(), json!(true));
+    }
+    match http
+        .post(format!(
+            "{base}/api/v1/notifications/{notification_id}/open-in-chat"
+        ))
+        .json(&Value::Object(payload))
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status = resp.status();
+            let val: Value = resp.json().await.unwrap_or(Value::Null);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+            } else if status.is_success() {
+                let tid = val["thread_id"].as_str().unwrap_or("");
+                let msg = val["initial_message"].as_str().unwrap_or("");
+                println!("Opened notification {notification_id} in thread {tid}");
+                if !msg.is_empty() {
+                    println!("Suggested prompt: {msg}");
+                }
+            } else {
+                let err = val
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("failed to open notification in chat");
+                eprintln!("error (HTTP {}): {err}", status.as_u16());
+            }
+            if status.is_success() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(e) => {
+            eprintln!("meridiand unreachable at {base}: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_notification_unwatch(
+    http: &reqwest::Client,
+    base: &str,
+    notification_id: &str,
+    as_json: bool,
+) -> ExitCode {
+    match http
+        .post(format!(
+            "{base}/api/v1/notifications/{notification_id}/unwatch"
+        ))
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status = resp.status();
+            let val: Value = resp.json().await.unwrap_or(Value::Null);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+            } else if status.is_success() {
+                let wid = val["watch"]["watch_id"].as_str().unwrap_or("");
+                println!("Unwatched {wid} and resolved notification {notification_id}.");
+            } else {
+                let err = val
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("failed to unwatch notification");
+                eprintln!("error (HTTP {}): {err}", status.as_u16());
+            }
+            if status.is_success() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(e) => {
+            eprintln!("meridiand unreachable at {base}: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2981,5 +3402,140 @@ skills_dir = "~/.config/meridian/skills"
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn cli_clap_command_tree_has_no_arg_id_collisions_and_parses_notifications() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+
+        let cli = Cli::try_parse_from([
+            "mrd",
+            "notifications",
+            "list",
+            "--state",
+            "snoozed",
+            "--limit",
+            "25",
+            "--json",
+        ])
+        .expect("parse notifications list");
+        assert!(matches!(
+            cli.command,
+            Commands::Notifications {
+                action: NotificationsCommands::List {
+                    ref state,
+                    limit: Some(25),
+                    json: true,
+                }
+            } if state == "snoozed"
+        ));
+
+        let cli = Cli::try_parse_from([
+            "mrd",
+            "notifications",
+            "snooze",
+            "01JH000000000000000000N001",
+            "--minutes",
+            "60",
+            "--json",
+        ])
+        .expect("parse notifications snooze --minutes");
+        assert!(matches!(
+            cli.command,
+            Commands::Notifications {
+                action: NotificationsCommands::Snooze {
+                    minutes: Some(60),
+                    until: None,
+                    tomorrow: false,
+                    json: true,
+                    ..
+                }
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "mrd",
+            "notifications",
+            "snooze",
+            "01JH000000000000000000N001",
+            "--until",
+            "2026-12-27T14:00:00Z",
+        ])
+        .expect("parse notifications snooze --until");
+        assert!(matches!(
+            cli.command,
+            Commands::Notifications {
+                action: NotificationsCommands::Snooze {
+                    until: Some(_),
+                    minutes: None,
+                    tomorrow: false,
+                    ..
+                }
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "mrd",
+            "notifications",
+            "dismiss",
+            "01JH000000000000000000N001",
+        ])
+        .expect("parse notifications dismiss");
+        assert!(matches!(
+            cli.command,
+            Commands::Notifications {
+                action: NotificationsCommands::Dismiss { .. }
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "mrd",
+            "notifications",
+            "resolve",
+            "01JH000000000000000000N001",
+        ])
+        .expect("parse notifications resolve");
+        assert!(matches!(
+            cli.command,
+            Commands::Notifications {
+                action: NotificationsCommands::Resolve { .. }
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "mrd",
+            "notifications",
+            "open-in-chat",
+            "01JH000000000000000000N001",
+            "--prompt",
+            "Investigate blocker",
+            "--auto-send",
+        ])
+        .expect("parse notifications open-in-chat");
+        assert!(matches!(
+            cli.command,
+            Commands::Notifications {
+                action: NotificationsCommands::OpenInChat {
+                    prompt: Some(_),
+                    auto_send: true,
+                    ..
+                }
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "mrd",
+            "notifications",
+            "unwatch",
+            "01JH000000000000000000N001",
+        ])
+        .expect("parse notifications unwatch");
+        assert!(matches!(
+            cli.command,
+            Commands::Notifications {
+                action: NotificationsCommands::Unwatch { .. }
+            }
+        ));
     }
 }

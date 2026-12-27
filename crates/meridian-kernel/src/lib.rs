@@ -64,11 +64,13 @@ use meridian_types::{
     CriticVerdict, DEFAULT_ALLOWED_SERVERS, DeadLetterResolution, EdgeCondition, EventActor,
     EventEnvelope, EventId, EventPayload, FeedbackId, FeedbackRecord, FeedbackSignalKind,
     HarnessKind, KvCacheTelemetry, LeaseId, MAX_CRITIC_REVISIONS, MAX_WORKER_DEPTH, MessageId,
-    ModelFamily, ModelTier, NodeId, NodeKind, NotificationId, NotificationUrgency, OutboxIntentId,
-    OutboxState, ReconcileOutcome, ReflectorProposalId, ReflectorProposalKind,
-    ReflectorProposalRecord, ReflectorProposalStatus, SecurityLayer, ThreadId, TimestampMs,
-    ToolState, TraceId, TurnId, TurnState, WorkerState, canonicalize_json_str,
-    derive_idempotency_key, is_forbidden_server, is_high_risk_action, normalize_server_name,
+    ModelFamily, ModelTier, NodeId, NodeKind, NotificationId, NotificationTriageAction,
+    NotificationTriageState, NotificationUrgency, OutboxIntentId, OutboxState, ReconcileOutcome,
+    ReflectorProposalId, ReflectorProposalKind, ReflectorProposalRecord, ReflectorProposalStatus,
+    SecurityLayer, ThreadId, TimestampMs, ToolState, TraceId, TurnId, TurnState, WorkerState,
+    canonicalize_json_str, derive_idempotency_key, derive_notification_target,
+    format_rfc3339_utc_ms, is_forbidden_server, is_high_risk_action, is_snooze_expired,
+    normalize_server_name, parse_target_key,
 };
 use serde::{Deserialize, Serialize};
 use smallvec::{SmallVec, smallvec};
@@ -180,6 +182,8 @@ pub enum KernelError {
     LeaseNotFound(LeaseId),
     #[error("reflector proposal not found: {0}")]
     ReflectorProposalNotFound(ReflectorProposalId),
+    #[error("notification not found: {0}")]
+    NotificationNotFound(NotificationId),
     #[error("thread {thread_id} already has active turn {active_turn_id}")]
     ThreadBusy {
         thread_id: ThreadId,
@@ -341,6 +345,14 @@ pub struct CriticVerdictRecord {
     pub occurred_at_ms: TimestampMs,
 }
 
+fn default_occurrence_count() -> u32 {
+    1
+}
+
+fn default_metadata_json() -> String {
+    "{}".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotificationRecord {
     pub notification_id: NotificationId,
@@ -352,6 +364,28 @@ pub struct NotificationRecord {
     pub dedup_key: String,
     pub status: String,
     pub created_at_ms: TimestampMs,
+    #[serde(default)]
+    pub triage_state: NotificationTriageState,
+    #[serde(default)]
+    pub snoozed_until: Option<String>,
+    #[serde(default)]
+    pub resolved_at: Option<String>,
+    #[serde(default)]
+    pub target_key: Option<String>,
+    #[serde(default)]
+    pub target_kind: Option<String>,
+    #[serde(default)]
+    pub target_id: Option<String>,
+    #[serde(default)]
+    pub watch_id: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<ThreadId>,
+    #[serde(default = "default_occurrence_count")]
+    pub occurrence_count: u32,
+    #[serde(default)]
+    pub last_seen_at: Option<String>,
+    #[serde(default = "default_metadata_json")]
+    pub metadata_json: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -806,6 +840,25 @@ pub enum KernelInput {
         route: Option<String>,
         dedup_key: String,
         status: String,
+        target_key: Option<String>,
+        target_kind: Option<String>,
+        target_id: Option<String>,
+        watch_id: Option<String>,
+        metadata_json: Option<String>,
+        initial_triage_state: Option<NotificationTriageState>,
+    },
+    TriageNotification {
+        notification_id: NotificationId,
+        action: NotificationTriageAction,
+        snoozed_until: Option<String>,
+    },
+    LinkNotificationThread {
+        notification_id: NotificationId,
+        thread_id: ThreadId,
+    },
+    ReconcileNotifications {
+        target_key: Option<String>,
+        watch_id: Option<String>,
     },
     AppendThreadNotice {
         thread_id: ThreadId,
@@ -4424,8 +4477,36 @@ impl Kernel {
                 route,
                 dedup_key,
                 status,
+                target_key,
+                target_kind,
+                target_id,
+                watch_id,
+                metadata_json,
+                initial_triage_state,
             } => {
-                let notification_id = state.rng.next_notification_id(now_ms);
+                let eff_initial_state =
+                    initial_triage_state.unwrap_or(NotificationTriageState::Open);
+                let existing_id = if eff_initial_state != NotificationTriageState::Resolved {
+                    target_key.as_deref().and_then(|tk| {
+                        state
+                            .notifications
+                            .iter()
+                            .filter(|n| {
+                                n.target_key.as_deref() == Some(tk)
+                                    && n.triage_state.is_collapsible()
+                            })
+                            .max_by(|a, b| {
+                                a.created_at_ms
+                                    .cmp(&b.created_at_ms)
+                                    .then_with(|| a.notification_id.cmp(&b.notification_id))
+                            })
+                            .map(|n| n.notification_id)
+                    })
+                } else {
+                    None
+                };
+                let notification_id =
+                    existing_id.unwrap_or_else(|| state.rng.next_notification_id(now_ms));
                 let trace_id = state.rng.next_trace_id(now_ms);
                 emit(
                     state,
@@ -4444,8 +4525,128 @@ impl Kernel {
                         route,
                         dedup_key,
                         status,
+                        target_key,
+                        target_kind,
+                        target_id,
+                        watch_id,
+                        metadata_json,
+                        initial_triage_state,
                     },
                 )?;
+            }
+
+            KernelInput::TriageNotification {
+                notification_id,
+                action,
+                snoozed_until,
+            } => {
+                if !state
+                    .notifications
+                    .iter()
+                    .any(|n| n.notification_id == notification_id)
+                {
+                    return Err(KernelError::NotificationNotFound(notification_id));
+                }
+                let now_rfc = format_rfc3339_utc_ms(now_ms);
+                let (triage_state, next_snoozed_until, resolved_at) = match action {
+                    NotificationTriageAction::Acknowledge => {
+                        (NotificationTriageState::Acknowledged, None, None)
+                    }
+                    NotificationTriageAction::Dismiss => {
+                        (NotificationTriageState::Dismissed, None, None)
+                    }
+                    NotificationTriageAction::Reopen => (NotificationTriageState::Open, None, None),
+                    NotificationTriageAction::Resolve => {
+                        (NotificationTriageState::Resolved, None, Some(now_rfc))
+                    }
+                    NotificationTriageAction::Snooze => {
+                        let until = snoozed_until.ok_or_else(|| {
+                            KernelError::InvalidInput(
+                                "snooze action requires snoozed_until".to_string(),
+                            )
+                        })?;
+                        (NotificationTriageState::Snoozed, Some(until), None)
+                    }
+                };
+                let trace_id = state.rng.next_trace_id(now_ms);
+                emit(
+                    state,
+                    &mut out,
+                    None,
+                    trace_id,
+                    SmallVec::new(),
+                    now_ms,
+                    EventActor::User {
+                        device_id: "triage".to_string(),
+                    },
+                    EventPayload::NotificationTriaged {
+                        notification_id,
+                        triage_state,
+                        snoozed_until: next_snoozed_until,
+                        resolved_at,
+                    },
+                )?;
+            }
+
+            KernelInput::LinkNotificationThread {
+                notification_id,
+                thread_id,
+            } => {
+                if !state
+                    .notifications
+                    .iter()
+                    .any(|n| n.notification_id == notification_id)
+                {
+                    return Err(KernelError::NotificationNotFound(notification_id));
+                }
+                if !state.threads.contains_key(&thread_id) {
+                    return Err(KernelError::ThreadNotFound(thread_id));
+                }
+                let trace_id = state.rng.next_trace_id(now_ms);
+                emit(
+                    state,
+                    &mut out,
+                    Some(thread_id),
+                    trace_id,
+                    SmallVec::new(),
+                    now_ms,
+                    EventActor::User {
+                        device_id: "triage".to_string(),
+                    },
+                    EventPayload::NotificationThreadLinked {
+                        notification_id,
+                        thread_id,
+                    },
+                )?;
+            }
+
+            KernelInput::ReconcileNotifications {
+                target_key,
+                watch_id,
+            } => {
+                let any_match = state.notifications.iter().any(|n| {
+                    n.triage_state.is_reconcilable()
+                        && ((target_key.is_some() && n.target_key == target_key)
+                            || (watch_id.is_some() && n.watch_id == watch_id))
+                });
+                if any_match {
+                    let trace_id = state.rng.next_trace_id(now_ms);
+                    let resolved_at = format_rfc3339_utc_ms(now_ms);
+                    emit(
+                        state,
+                        &mut out,
+                        None,
+                        trace_id,
+                        SmallVec::new(),
+                        now_ms,
+                        EventActor::System,
+                        EventPayload::NotificationsReconciled {
+                            target_key,
+                            watch_id,
+                            resolved_at,
+                        },
+                    )?;
+                }
             }
 
             KernelInput::AppendThreadNotice {
@@ -4479,6 +4680,11 @@ impl Kernel {
                     let turn_id = state.rng.next_turn_id(now_ms);
                     let trace_id = state.rng.next_trace_id(now_ms);
                     let user_msg_id = state.rng.next_message_id(now_ms);
+                    let (notice_label, notice_reason) = if model.starts_with("triage:") {
+                        ("[triage context]", "triage_context")
+                    } else {
+                        ("[watch update]", "watch_notice")
+                    };
                     let u_evt = emit(
                         state,
                         &mut out,
@@ -4490,7 +4696,7 @@ impl Kernel {
                         EventPayload::UserMessageReceived {
                             turn_id,
                             message_id: user_msg_id,
-                            text: "[watch update]".to_string(),
+                            text: notice_label.to_string(),
                             attachment_hashes: Vec::new(),
                             budget: BudgetEnvelope::default(),
                         },
@@ -4507,7 +4713,7 @@ impl Kernel {
                             turn_id,
                             from: TurnState::Queued,
                             to: TurnState::Planning,
-                            reason: Some("watch_notice".to_string()),
+                            reason: Some(notice_reason.to_string()),
                         },
                     )?;
                     let run_evt = emit(
@@ -4522,7 +4728,7 @@ impl Kernel {
                             turn_id,
                             from: TurnState::Planning,
                             to: TurnState::Running,
-                            reason: Some("watch_notice".to_string()),
+                            reason: Some(notice_reason.to_string()),
                         },
                     )?;
                     let done_evt = emit(
@@ -4537,7 +4743,7 @@ impl Kernel {
                             turn_id,
                             from: TurnState::Running,
                             to: TurnState::Completed,
-                            reason: Some("watch_notice".to_string()),
+                            reason: Some(notice_reason.to_string()),
                         },
                     )?;
                     (turn_id, trace_id, Some(done_evt))
@@ -6072,18 +6278,179 @@ impl Kernel {
                 route,
                 dedup_key,
                 status,
+                target_key,
+                target_kind,
+                target_id,
+                watch_id,
+                metadata_json,
+                initial_triage_state,
             } => {
-                state.notifications.push(NotificationRecord {
-                    notification_id: *notification_id,
-                    urgency: *urgency,
-                    channel: channel.clone(),
-                    title: title.clone(),
-                    body: body.clone(),
-                    route: route.clone(),
-                    dedup_key: dedup_key.clone(),
-                    status: status.clone(),
-                    created_at_ms: event.occurred_at_ms,
-                });
+                let now_rfc = format_rfc3339_utc_ms(event.occurred_at_ms);
+                let (resolved_kind, resolved_id, resolved_key) = if let Some(tk) = target_key {
+                    if let Some(parsed) = parse_target_key(tk) {
+                        (
+                            target_kind.clone().or(Some(parsed.kind)),
+                            target_id.clone().or(Some(parsed.id)),
+                            Some(tk.clone()),
+                        )
+                    } else {
+                        (target_kind.clone(), target_id.clone(), Some(tk.clone()))
+                    }
+                } else if let Some(parsed) = derive_notification_target(title, dedup_key) {
+                    (
+                        target_kind.clone().or(Some(parsed.kind)),
+                        target_id.clone().or(Some(parsed.id)),
+                        Some(parsed.key),
+                    )
+                } else {
+                    (target_kind.clone(), target_id.clone(), None)
+                };
+
+                let eff_initial = initial_triage_state.unwrap_or(NotificationTriageState::Open);
+                let existing_idx = state
+                    .notifications
+                    .iter()
+                    .position(|n| n.notification_id == *notification_id)
+                    .or_else(|| {
+                        if target_key.is_some() && eff_initial != NotificationTriageState::Resolved
+                        {
+                            let tk = target_key.as_deref();
+                            state
+                                .notifications
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, n)| {
+                                    n.target_key.as_deref() == tk && n.triage_state.is_collapsible()
+                                })
+                                .max_by(|(_, a), (_, b)| {
+                                    a.created_at_ms
+                                        .cmp(&b.created_at_ms)
+                                        .then_with(|| a.notification_id.cmp(&b.notification_id))
+                                })
+                                .map(|(idx, _)| idx)
+                        } else {
+                            None
+                        }
+                    });
+
+                if let Some(idx) = existing_idx {
+                    let existing = &mut state.notifications[idx];
+                    let severity_escalated = *urgency < existing.urgency;
+                    let state_changed = dedup_key != &existing.dedup_key;
+                    let snooze_expired = existing.triage_state == NotificationTriageState::Snoozed
+                        && is_snooze_expired(
+                            existing.snoozed_until.as_deref(),
+                            event.occurred_at_ms,
+                        );
+                    if (existing.triage_state == NotificationTriageState::Snoozed
+                        && (severity_escalated || state_changed || snooze_expired))
+                        || (existing.triage_state == NotificationTriageState::Acknowledged
+                            && (severity_escalated || state_changed))
+                    {
+                        existing.triage_state = NotificationTriageState::Open;
+                        existing.snoozed_until = None;
+                    }
+                    existing.urgency = *urgency;
+                    existing.channel = channel.clone();
+                    existing.title = title.clone();
+                    existing.body = body.clone();
+                    existing.route = route.clone();
+                    existing.dedup_key = dedup_key.clone();
+                    existing.status = status.clone();
+                    existing.resolved_at = None;
+                    if let Some(tk) = resolved_key {
+                        existing.target_key = Some(tk);
+                    }
+                    if let Some(tkind) = resolved_kind {
+                        existing.target_kind = Some(tkind);
+                    }
+                    if let Some(tid) = resolved_id {
+                        existing.target_id = Some(tid);
+                    }
+                    if let Some(wid) = watch_id {
+                        existing.watch_id = Some(wid.clone());
+                    }
+                    existing.occurrence_count = existing.occurrence_count.saturating_add(1);
+                    existing.last_seen_at = Some(now_rfc);
+                    if let Some(meta) = metadata_json {
+                        existing.metadata_json = meta.clone();
+                    }
+                } else {
+                    let resolved_at = if eff_initial == NotificationTriageState::Resolved {
+                        Some(now_rfc.clone())
+                    } else {
+                        None
+                    };
+                    state.notifications.push(NotificationRecord {
+                        notification_id: *notification_id,
+                        urgency: *urgency,
+                        channel: channel.clone(),
+                        title: title.clone(),
+                        body: body.clone(),
+                        route: route.clone(),
+                        dedup_key: dedup_key.clone(),
+                        status: status.clone(),
+                        created_at_ms: event.occurred_at_ms,
+                        triage_state: eff_initial,
+                        snoozed_until: None,
+                        resolved_at,
+                        target_key: resolved_key,
+                        target_kind: resolved_kind,
+                        target_id: resolved_id,
+                        watch_id: watch_id.clone(),
+                        thread_id: None,
+                        occurrence_count: 1,
+                        last_seen_at: Some(now_rfc),
+                        metadata_json: metadata_json.clone().unwrap_or_else(|| "{}".to_string()),
+                    });
+                }
+            }
+
+            EventPayload::NotificationTriaged {
+                notification_id,
+                triage_state,
+                snoozed_until,
+                resolved_at,
+            } => {
+                if let Some(n) = state
+                    .notifications
+                    .iter_mut()
+                    .find(|n| n.notification_id == *notification_id)
+                {
+                    n.triage_state = *triage_state;
+                    n.snoozed_until = snoozed_until.clone();
+                    n.resolved_at = resolved_at.clone();
+                }
+            }
+
+            EventPayload::NotificationThreadLinked {
+                notification_id,
+                thread_id,
+            } => {
+                if let Some(n) = state
+                    .notifications
+                    .iter_mut()
+                    .find(|n| n.notification_id == *notification_id)
+                {
+                    n.thread_id = Some(*thread_id);
+                }
+            }
+
+            EventPayload::NotificationsReconciled {
+                target_key,
+                watch_id,
+                resolved_at,
+            } => {
+                for n in &mut state.notifications {
+                    if n.triage_state.is_reconcilable()
+                        && ((target_key.is_some() && n.target_key == *target_key)
+                            || (watch_id.is_some() && n.watch_id == *watch_id))
+                    {
+                        n.triage_state = NotificationTriageState::Resolved;
+                        n.snoozed_until = None;
+                        n.resolved_at = Some(resolved_at.clone());
+                    }
+                }
             }
 
             EventPayload::SecurityPolicyViolation {

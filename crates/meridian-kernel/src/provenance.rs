@@ -606,6 +606,38 @@ fn build_provenance_node(ev: &EventEnvelope, hop_distance: u32) -> ProvenanceEve
             }
             ("event", format!("Worker node -> {}", to.as_str()))
         }
+        EventPayload::NotificationTriaged {
+            notification_id,
+            triage_state,
+            ..
+        } => (
+            "event",
+            format!(
+                "Notification {notification_id} triaged -> {}",
+                triage_state.as_str()
+            ),
+        ),
+        EventPayload::NotificationThreadLinked {
+            notification_id,
+            thread_id,
+        } => (
+            "event",
+            format!("Notification {notification_id} linked to thread {thread_id}"),
+        ),
+        EventPayload::NotificationsReconciled {
+            target_key,
+            watch_id,
+            ..
+        } => (
+            "event",
+            format!(
+                "Notifications auto-reconciled ({})",
+                target_key
+                    .as_deref()
+                    .or(watch_id.as_deref())
+                    .unwrap_or("target")
+            ),
+        ),
         _ => ("event", format!("Event {}", ev.payload.kind_name())),
     };
 

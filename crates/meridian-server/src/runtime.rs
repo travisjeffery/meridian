@@ -7,10 +7,10 @@ use meridian_harness::{HarnessAttachment, HarnessEvent, HarnessRouter, LlmPriori
 use meridian_kernel::{
     CompactionPolicy, ContextBudgetConfig, ContextBuildRequest, CriticVerdictRecord,
     DEFAULT_OUTBOX_LEASE_TTL_MS, Effect, HistoryEntry, Kernel, KernelError, KernelInput,
-    KernelState, MAX_OUTBOX_ATTEMPTS, MerkleContextBuilder, ModelDirective, OutboxIntentRecord,
-    QuartermasterAction, StagedQuartermasterDispatch, StepOutcome, TaskEdgeRecord, TaskNodeRecord,
-    TurnContextBundle, WorkGraphEdgeSpec, WorkGraphNodeSpec, is_qm_slash_command,
-    parse_model_directives, parse_qm_slash_command, strip_model_directives,
+    KernelState, MAX_OUTBOX_ATTEMPTS, MerkleContextBuilder, ModelDirective, NotificationRecord,
+    OutboxIntentRecord, QuartermasterAction, StagedQuartermasterDispatch, StepOutcome,
+    TaskEdgeRecord, TaskNodeRecord, TurnContextBundle, WorkGraphEdgeSpec, WorkGraphNodeSpec,
+    is_qm_slash_command, parse_model_directives, parse_qm_slash_command, strip_model_directives,
 };
 use meridian_mcp::{
     ApprovedOutboxDispatch, McpMuxClient, McpPolicyError, ReconcileProbeRequest,
@@ -22,9 +22,10 @@ use meridian_types::{
     ApprovalState, BudgetEnvelope, BudgetUsage, CallId, CapabilityClass, CapabilityMask, CasHash,
     CriticVerdict, DeadLetterResolution, EventEnvelope, EventPayload, HarnessKind, HarnessRole,
     LeaseId, MediaAttachmentDto, MediaId, MediaKind, MeridianConfig, ModelFamily, ModelTier,
-    NodeId, NodeKind, OutboxIntentId, OutboxState, ReconcileOutcome, ResolvedAgyModelConfig,
-    SecretScrubber, SecurityLayer, ThreadId, TimestampMs, TurnId, TurnState, WatchId, WatchKind,
-    WatchSource, WatchStatus, supports_remote_idempotency_key,
+    NodeId, NodeKind, NotificationId, NotificationTriageAction, NotificationTriageState,
+    OutboxIntentId, OutboxState, ReconcileOutcome, ResolvedAgyModelConfig, SecretScrubber,
+    SecurityLayer, ThreadId, TimestampMs, TurnId, TurnState, WatchId, WatchKind, WatchSource,
+    WatchStatus, derive_notification_target, is_snooze_expired, supports_remote_idempotency_key,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -39,6 +40,17 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use ulid::Ulid;
+
+/// Optional structured target & triage metadata attached when emitting a notification.
+#[derive(Debug, Clone, Default)]
+pub struct NotificationMeta {
+    pub target_key: Option<String>,
+    pub target_kind: Option<String>,
+    pub target_id: Option<String>,
+    pub watch_id: Option<String>,
+    pub metadata_json: Option<String>,
+    pub initial_triage_state: Option<NotificationTriageState>,
+}
 
 /// Typed SSE frame broadcast to connected Desktop & iPhone Safari PWA clients.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1108,17 +1120,73 @@ impl RuntimeHandle {
         dedup_key: String,
         status: String,
     ) -> Result<(), RuntimeError> {
-        self.send_data(KernelInput::RecordNotification {
-            urgency,
-            channel,
-            title,
-            body,
-            route,
-            dedup_key,
-            status,
-        })
-        .await?;
+        let _ = self
+            .record_notification_with_meta(
+                urgency,
+                channel,
+                title,
+                body,
+                route,
+                dedup_key,
+                status,
+                NotificationMeta::default(),
+            )
+            .await?;
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_notification_with_meta(
+        &self,
+        urgency: meridian_types::NotificationUrgency,
+        channel: String,
+        title: String,
+        body: String,
+        route: Option<String>,
+        dedup_key: String,
+        status: String,
+        meta: NotificationMeta,
+    ) -> Result<Option<NotificationId>, RuntimeError> {
+        let derived = if meta.target_key.is_none() {
+            derive_notification_target(&title, &dedup_key)
+        } else {
+            None
+        };
+        let target_key = meta
+            .target_key
+            .or_else(|| derived.as_ref().map(|d| d.key.clone()));
+        let target_kind = meta
+            .target_kind
+            .or_else(|| derived.as_ref().map(|d| d.kind.clone()));
+        let target_id = meta
+            .target_id
+            .or_else(|| derived.as_ref().map(|d| d.id.clone()));
+
+        let outcome = self
+            .send_data(KernelInput::RecordNotification {
+                urgency,
+                channel,
+                title,
+                body,
+                route,
+                dedup_key,
+                status,
+                target_key,
+                target_kind,
+                target_id,
+                watch_id: meta.watch_id,
+                metadata_json: meta.metadata_json,
+                initial_triage_state: meta.initial_triage_state,
+            })
+            .await?;
+
+        let persisted_id = outcome.iter().find_map(|ev| match &ev.payload {
+            EventPayload::NotificationDispatched {
+                notification_id, ..
+            } => Some(*notification_id),
+            _ => None,
+        });
+        Ok(persisted_id)
     }
 
     /// Unified notification emitter used by both Sentinel alerts and Watch alerts:
@@ -1136,6 +1204,86 @@ impl RuntimeHandle {
         urgent: bool,
         now_ms: TimestampMs,
     ) {
+        self.emit_notification_with_meta(
+            urgency,
+            source_id,
+            title,
+            body,
+            route,
+            dedup_key,
+            urgent,
+            now_ms,
+            NotificationMeta::default(),
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn emit_notification_with_meta(
+        &self,
+        urgency: meridian_types::NotificationUrgency,
+        source_id: &str,
+        title: &str,
+        body: &str,
+        route: Option<String>,
+        dedup_key: &str,
+        urgent: bool,
+        now_ms: TimestampMs,
+        mut meta: NotificationMeta,
+    ) {
+        if meta.target_key.is_none()
+            && let Some(derived) = derive_notification_target(title, dedup_key)
+        {
+            meta.target_key = Some(derived.key);
+            if meta.target_kind.is_none() {
+                meta.target_kind = Some(derived.kind);
+            }
+            if meta.target_id.is_none() {
+                meta.target_id = Some(derived.id);
+            }
+        }
+
+        // Check whether this alert collapses into an existing open/snoozed/acknowledged card
+        // for the same target_key without a genuinely new state change or severity escalation.
+        let suppress_external_push = if meta.initial_triage_state
+            != Some(NotificationTriageState::Resolved)
+            && let Some(ref tk) = meta.target_key
+            && let Ok(Some(existing)) = self.storage.find_collapsible_notification_by_target(tk)
+        {
+            let severity_escalated = urgency < existing.urgency;
+            let state_changed = dedup_key != existing.dedup_key;
+            let snooze_active = existing.triage_state == NotificationTriageState::Snoozed
+                && !is_snooze_expired(existing.snoozed_until.as_deref(), now_ms);
+            (!severity_escalated && !state_changed)
+                || (snooze_active && !severity_escalated && !state_changed)
+        } else {
+            false
+        };
+
+        if suppress_external_push {
+            let persisted_id = match self
+                .record_notification_with_meta(
+                    urgency,
+                    "inline".to_string(),
+                    title.to_string(),
+                    body.to_string(),
+                    route.clone(),
+                    dedup_key.to_string(),
+                    "collapsed".to_string(),
+                    meta,
+                )
+                .await
+            {
+                Ok(id) => id,
+                Err(err) => {
+                    warn!(%err, "failed to collapse notification audit event");
+                    None
+                }
+            };
+            self.broadcast_notification_updated(persisted_id);
+            return;
+        }
+
         let subs: Vec<PushSubscriptionTarget> = self
             .storage
             .list_push_subscriptions()
@@ -1169,9 +1317,30 @@ impl RuntimeHandle {
         }
         .to_string();
 
+        let persisted_id = match self
+            .record_notification_with_meta(
+                urgency,
+                channel.clone(),
+                req.title,
+                req.body,
+                req.route,
+                req.dedup_key,
+                report.status.clone(),
+                meta,
+            )
+            .await
+        {
+            Ok(id) => id,
+            Err(err) => {
+                warn!(%err, "failed to persist notification audit event");
+                None
+            }
+        };
+
         if report.plan.send_inline {
             let mut frame = StreamFrame::empty("notification");
             frame.notification = Some(serde_json::json!({
+                "notification_id": persisted_id.map(|id| id.to_string()),
                 "urgency": urgency.as_str(),
                 "channel": channel,
                 "title": title,
@@ -1181,22 +1350,75 @@ impl RuntimeHandle {
                 "status": report.status,
             }));
             let _ = self.stream_tx.send(frame);
+        } else {
+            self.broadcast_notification_updated(persisted_id);
         }
+    }
 
-        if let Err(err) = self
-            .record_notification(
-                urgency,
-                channel,
-                req.title,
-                req.body,
-                req.route,
-                req.dedup_key,
-                report.status,
-            )
-            .await
-        {
-            warn!(%err, "failed to persist notification audit event");
+    pub fn broadcast_notification_updated(&self, notification_id: Option<NotificationId>) {
+        let mut frame = StreamFrame::empty("notification_updated");
+        frame.notification = Some(serde_json::json!({
+            "notification_id": notification_id.map(|id| id.to_string()),
+        }));
+        let _ = self.stream_tx.send(frame);
+    }
+
+    pub async fn triage_notification(
+        &self,
+        notification_id: NotificationId,
+        action: NotificationTriageAction,
+        snoozed_until: Option<String>,
+    ) -> Result<NotificationRecord, RuntimeError> {
+        self.send_data(KernelInput::TriageNotification {
+            notification_id,
+            action,
+            snoozed_until,
+        })
+        .await?;
+        let updated =
+            self.storage
+                .get_notification(notification_id)?
+                .ok_or(RuntimeError::Kernel(KernelError::NotificationNotFound(
+                    notification_id,
+                )))?;
+        if action != NotificationTriageAction::Reopen {
+            self.notifier.acknowledge_escalation(&updated.dedup_key);
         }
+        Ok(updated)
+    }
+
+    pub async fn link_notification_thread(
+        &self,
+        notification_id: NotificationId,
+        thread_id: ThreadId,
+    ) -> Result<NotificationRecord, RuntimeError> {
+        self.send_data(KernelInput::LinkNotificationThread {
+            notification_id,
+            thread_id,
+        })
+        .await?;
+        self.storage
+            .get_notification(notification_id)?
+            .ok_or(RuntimeError::Kernel(KernelError::NotificationNotFound(
+                notification_id,
+            )))
+    }
+
+    pub async fn reconcile_notifications(
+        &self,
+        target_key: Option<String>,
+        watch_id: Option<String>,
+    ) -> Result<bool, RuntimeError> {
+        if target_key.is_none() && watch_id.is_none() {
+            return Ok(false);
+        }
+        let outcome = self
+            .send_data(KernelInput::ReconcileNotifications {
+                target_key,
+                watch_id,
+            })
+            .await?;
+        Ok(!outcome.is_empty())
     }
 
     pub async fn append_thread_notice(
@@ -1226,7 +1448,7 @@ impl RuntimeHandle {
         let runtime = self.clone();
 
         tokio::spawn(async move {
-            let reply_md = execute_watch_slash_command(&runtime, thread_id, &text);
+            let reply_md = execute_watch_slash_command(&runtime, thread_id, &text).await;
             let _ = runtime
                 .finish_direct_turn(thread_id, turn_id, "watch:slash".to_string(), reply_md)
                 .await;
@@ -3094,6 +3316,7 @@ impl RuntimeActor {
                         }));
                         let _ = stream_tx.send(frame);
                     }
+                    let derived = derive_notification_target(&title, &dedup_key);
                     let _ = data_tx
                         .send(DataCommand::Step {
                             input: KernelInput::RecordNotification {
@@ -3104,6 +3327,12 @@ impl RuntimeActor {
                                 route,
                                 dedup_key,
                                 status: report.status,
+                                target_key: derived.as_ref().map(|d| d.key.clone()),
+                                target_kind: derived.as_ref().map(|d| d.kind.clone()),
+                                target_id: derived.as_ref().map(|d| d.id.clone()),
+                                watch_id: None,
+                                metadata_json: None,
+                                initial_triage_state: None,
                             },
                             tool_error_kind: None,
                             reply: None,
@@ -4507,6 +4736,32 @@ pub fn event_to_stream_frame(state: &KernelState, ev: &EventEnvelope) -> Option<
                 .and_then(|rec| serde_json::to_value(rec).ok());
             Some(f)
         }
+        EventPayload::NotificationTriaged {
+            notification_id, ..
+        }
+        | EventPayload::NotificationThreadLinked {
+            notification_id, ..
+        } => {
+            let mut f = StreamFrame::empty("notification_updated");
+            f.global_seq = Some(ev.global_seq);
+            f.notification = Some(serde_json::json!({
+                "notification_id": notification_id.to_string(),
+            }));
+            Some(f)
+        }
+        EventPayload::NotificationsReconciled {
+            target_key,
+            watch_id,
+            ..
+        } => {
+            let mut f = StreamFrame::empty("notification_updated");
+            f.global_seq = Some(ev.global_seq);
+            f.notification = Some(serde_json::json!({
+                "target_key": target_key,
+                "watch_id": watch_id,
+            }));
+            Some(f)
+        }
         EventPayload::SecurityPolicyViolation {
             attempted_server,
             attempted_tool,
@@ -4634,6 +4889,32 @@ pub fn event_to_replay_frame(ev: &EventEnvelope) -> Option<StreamFrame> {
             let mut f = StreamFrame::empty("reflector_proposal_updated");
             f.global_seq = Some(ev.global_seq);
             f.reflector_proposal = Some(serde_json::json!({ "proposal_id": proposal_id }));
+            Some(f)
+        }
+        EventPayload::NotificationTriaged {
+            notification_id, ..
+        }
+        | EventPayload::NotificationThreadLinked {
+            notification_id, ..
+        } => {
+            let mut f = StreamFrame::empty("notification_updated");
+            f.global_seq = Some(ev.global_seq);
+            f.notification = Some(serde_json::json!({
+                "notification_id": notification_id.to_string(),
+            }));
+            Some(f)
+        }
+        EventPayload::NotificationsReconciled {
+            target_key,
+            watch_id,
+            ..
+        } => {
+            let mut f = StreamFrame::empty("notification_updated");
+            f.global_seq = Some(ev.global_seq);
+            f.notification = Some(serde_json::json!({
+                "target_key": target_key,
+                "watch_id": watch_id,
+            }));
             Some(f)
         }
         EventPayload::SecurityPolicyViolation {
@@ -4767,7 +5048,11 @@ fn tokenize_slash_args(input: &str) -> Result<Vec<String>, String> {
     Ok(tokens)
 }
 
-fn execute_watch_slash_command(runtime: &RuntimeHandle, thread_id: ThreadId, text: &str) -> String {
+async fn execute_watch_slash_command(
+    runtime: &RuntimeHandle,
+    thread_id: ThreadId,
+    text: &str,
+) -> String {
     use std::str::FromStr;
 
     let parts = match tokenize_slash_args(text) {
@@ -4941,7 +5226,7 @@ fn execute_watch_slash_command(runtime: &RuntimeHandle, thread_id: ThreadId, tex
         let Ok(wid) = WatchId::from_str(id_raw) else {
             return format!("**Watch Error:** invalid watch_id `{id_raw}`");
         };
-        match runtime.watches().cancel_watch(runtime, wid, now_ms()) {
+        match runtime.watches().cancel_watch(runtime, wid, now_ms()).await {
             Ok(Some(w)) => format!("Canceled watch `{}` (`{}`).", w.watch_id, w.target),
             Ok(None) => format!("Watch `{id_raw}` not found."),
             Err(e) => format!("**Watch Error:** `{e}`"),
