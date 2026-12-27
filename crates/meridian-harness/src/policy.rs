@@ -1107,6 +1107,7 @@ mod tests {
             attachments: Vec::new(),
             external_conversation_id: None,
             model_override: None,
+            effort_override: None,
             timeout_secs: 30,
             scratch_cwd: PathBuf::from("/tmp/meridian-scratch"),
             capability_mask: mask,

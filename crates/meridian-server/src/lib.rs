@@ -21,7 +21,7 @@ pub use webauthn::{
     StepUpFinishResponse, StepUpStartResponse, WebAuthnError, WebAuthnManager,
 };
 
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
@@ -44,6 +44,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::convert::Infallible;
+use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -238,6 +239,45 @@ fn format_session_cookie(value: &str, is_https: bool, clear: bool) -> String {
     cookie
 }
 
+/// Headers injected by Tailscale Serve or reverse proxies. If ANY of these is present on a
+/// request arriving from a loopback peer, the request MUST be treated as proxied (never exempt).
+const PROXY_OR_TAILSCALE_HEADERS: &[&str] = &[
+    "tailscale-user-login",
+    "tailscale-user-name",
+    "tailscale-user-profile-pic",
+    "tailscale-headers-info",
+    "x-forwarded-for",
+    "x-forwarded-proto",
+    "x-forwarded-host",
+    "x-real-ip",
+    "forwarded",
+];
+
+fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || matches!(v6.to_ipv4_mapped(), Some(v4) if v4.is_loopback())
+        }
+    }
+}
+
+fn has_proxy_or_tailscale_headers(headers: &HeaderMap) -> bool {
+    PROXY_OR_TAILSCALE_HEADERS
+        .iter()
+        .any(|name| headers.contains_key(*name))
+}
+
+/// Returns true ONLY when the TCP peer address is available (`ConnectInfo<SocketAddr>`),
+/// is a loopback address (`127.0.0.0/8`, `::1`, or IPv4-mapped loopback), AND no Tailscale
+/// or forwarding header is present. Fail-closed when peer address is unavailable.
+fn is_direct_loopback_request(req: &Request) -> bool {
+    let Some(ConnectInfo(peer)) = req.extensions().get::<ConnectInfo<SocketAddr>>() else {
+        return false;
+    };
+    is_loopback_ip(peer.ip()) && !has_proxy_or_tailscale_headers(req.headers())
+}
+
 async fn auth_and_security_headers(
     State(state): State<AppState>,
     req: Request,
@@ -246,9 +286,14 @@ async fn auth_and_security_headers(
     let auth_cfg = &state.runtime.config().auth;
     let path = req.uri().path().to_string();
     let method = req.method().clone();
+    let direct_loopback = is_direct_loopback_request(&req);
+    let enforce_tailscale_auth = auth_cfg.allowed_tailscale_login.is_some() && !direct_loopback;
 
-    // 1. Optional Tailscale identity enforcement when proxied via `tailscale serve`
-    if let Some(ref expected_login) = auth_cfg.allowed_tailscale_login {
+    // 1. Optional Tailscale identity enforcement when proxied via `tailscale serve`.
+    //    Direct local loopback clients (without proxy or Tailscale headers) are exempt so
+    //    local `mrd` / `curl` invocations succeed while Tailscale-proxied traffic is strictly
+    //    checked against `Tailscale-User-Login`.
+    if enforce_tailscale_auth && let Some(ref expected_login) = auth_cfg.allowed_tailscale_login {
         let got = req
             .headers()
             .get("tailscale-user-login")
@@ -272,7 +317,8 @@ async fn auth_and_security_headers(
     // - On `/api/v1/*` (except `GET`/`HEAD /api/v1/health` which issues/rotates the cookie),
     //   browser-originated requests (`Origin` / `Sec-Fetch-Site`), Tailscale-proxied requests,
     //   or configs with `require_session_cookie = true` MUST present a valid `meridian_session`
-    //   cookie.
+    //   cookie. Direct local loopback CLI calls skip the Tailscale-only cookie requirement unless
+    //   `require_session_cookie = true` is explicitly configured.
     let is_api = path == "/api/v1" || path.starts_with("/api/v1/");
     let is_safe_method = matches!(method, Method::GET | Method::HEAD);
     let is_health_get = path == "/api/v1/health" && is_safe_method;
@@ -292,9 +338,7 @@ async fn auth_and_security_headers(
         }
     } else if is_api
         && !is_health_get
-        && (is_browser_req
-            || auth_cfg.require_session_cookie
-            || auth_cfg.allowed_tailscale_login.is_some())
+        && (is_browser_req || auth_cfg.require_session_cookie || enforce_tailscale_auth)
     {
         return (
             StatusCode::UNAUTHORIZED,
@@ -373,6 +417,10 @@ struct HealthResponse {
     background_execution_mode: Option<HarnessExecutionMode>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     role_execution_modes: BTreeMap<String, HarnessExecutionMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proactive_agy_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proactive_agy_effort: Option<String>,
     mcp_read_only: bool,
     mcp_server_count: usize,
     pending_approvals: usize,
@@ -414,6 +462,7 @@ async fn get_health(State(state): State<AppState>, req_headers: HeaderMap) -> im
         .unwrap_or_default()
         .is_empty();
 
+    let proactive_model = state.runtime.resolve_proactive_agy_model();
     let body = HealthResponse {
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
@@ -422,6 +471,16 @@ async fn get_health(State(state): State<AppState>, req_headers: HeaderMap) -> im
         execution_mode: state.runtime.harness_router().execution_mode(),
         background_execution_mode: state.runtime.harness_router().background_execution_mode(),
         role_execution_modes: state.runtime.harness_router().role_execution_modes(),
+        proactive_agy_model: if proactive_model.override_active {
+            proactive_model.agy_model
+        } else {
+            None
+        },
+        proactive_agy_effort: if proactive_model.override_active {
+            proactive_model.agy_effort
+        } else {
+            None
+        },
         mcp_read_only: state.runtime.config().mcp.read_only_mode,
         mcp_server_count: state.runtime.mcp().allowed_servers().len(),
         pending_approvals,
@@ -2035,6 +2094,316 @@ mod tests {
         assert_eq!(ok_after_mint.status(), StatusCode::OK);
 
         runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn direct_loopback_exempts_tailscale_login_while_proxied_and_non_loopback_still_enforce()
+    {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+
+        let dir = tempdir().unwrap();
+        let mut cfg = MeridianConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        cfg.harness.primary = HarnessKind::Mock;
+        cfg.mcp.token_path = dir.path().join("no-token");
+        cfg.auth.require_session_cookie = false;
+        cfg.auth.allowed_tailscale_login = Some("owner@example.com".to_string());
+
+        let storage = Storage::open(&cfg.data_dir).unwrap();
+        let mcp = McpMuxClient::from_config(&cfg.mcp).unwrap();
+        let runtime =
+            RuntimeHandle::spawn(cfg.clone(), storage, mcp, Arc::new(SecretScrubber::new()))
+                .unwrap();
+        let app = build_router(AppState::new(runtime.clone()));
+
+        let v4_loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41234);
+        let v6_loopback = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 41235);
+        let v4_mapped_loopback =
+            SocketAddr::new(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()), 41236);
+        let remote_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)), 41237);
+
+        let req_with_peer = |uri: &str, peer: Option<SocketAddr>| {
+            let mut b = Request::builder().uri(uri);
+            if let Some(addr) = peer {
+                b = b.extension(ConnectInfo(addr));
+            }
+            b
+        };
+
+        // 1. Direct loopback (IPv4, IPv6, IPv4-mapped) without proxy/Tailscale headers passes
+        //    both GET /api/v1/health and authenticated API route GET /api/v1/threads.
+        for peer in [v4_loopback, v6_loopback, v4_mapped_loopback] {
+            let health = app
+                .clone()
+                .oneshot(
+                    req_with_peer("/api/v1/health", Some(peer))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(health.status(), StatusCode::OK, "health failed for {peer}");
+
+            let threads = app
+                .clone()
+                .oneshot(
+                    req_with_peer("/api/v1/threads", Some(peer))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                threads.status(),
+                StatusCode::OK,
+                "threads failed for {peer}"
+            );
+        }
+
+        // 2. Real TCP loopback listener served with `into_make_service_with_connect_info`
+        //    verifies actual Axum ConnectInfo injection for `mrd`/local `curl`.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serve_app = app.clone();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                serve_app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+        let http = reqwest::Client::new();
+        let live_health = http
+            .get(format!("http://{addr}/api/v1/health"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(live_health.status(), reqwest::StatusCode::OK);
+        let live_threads = http
+            .get(format!("http://{addr}/api/v1/threads"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(live_threads.status(), reqwest::StatusCode::OK);
+        // Proxied request over real loopback TCP with X-Forwarded-For and no login -> 401!
+        let live_proxied_no_login = http
+            .get(format!("http://{addr}/api/v1/health"))
+            .header("X-Forwarded-For", "100.64.0.12")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            live_proxied_no_login.status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        server_task.abort();
+
+        // 3. Loopback with correct Tailscale-User-Login passes health, issues cookie, and enforces
+        //    session cookie on /api/v1/threads (proxied behavior unchanged).
+        let ts_health = app
+            .clone()
+            .oneshot(
+                req_with_peer("/api/v1/health", Some(v4_loopback))
+                    .header("Tailscale-User-Login", "owner@example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ts_health.status(), StatusCode::OK);
+        let cookie_pair = ts_health
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        let ts_threads_no_cookie = app
+            .clone()
+            .oneshot(
+                req_with_peer("/api/v1/threads", Some(v4_loopback))
+                    .header("Tailscale-User-Login", "owner@example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ts_threads_no_cookie.status(), StatusCode::UNAUTHORIZED);
+
+        let ts_threads_with_cookie = app
+            .clone()
+            .oneshot(
+                req_with_peer("/api/v1/threads", Some(v4_loopback))
+                    .header("Tailscale-User-Login", "owner@example.com")
+                    .header(header::COOKIE, &cookie_pair)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ts_threads_with_cookie.status(), StatusCode::OK);
+
+        // 4. Loopback with WRONG Tailscale-User-Login fails with 401.
+        let wrong_login = app
+            .clone()
+            .oneshot(
+                req_with_peer("/api/v1/health", Some(v4_loopback))
+                    .header("Tailscale-User-Login", "intruder@example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_login.status(), StatusCode::UNAUTHORIZED);
+
+        // 5. Loopback with ANY forwarding or Tailscale header and no login MUST fail with 401.
+        for (hdr, val) in [
+            ("X-Forwarded-For", "100.64.0.9"),
+            ("X-Forwarded-Proto", "https"),
+            ("X-Forwarded-Host", "desktop.shire-mizar.ts.net"),
+            ("X-Real-IP", "100.64.0.9"),
+            ("Forwarded", "for=100.64.0.9;proto=https"),
+            ("Tailscale-User-Name", "Owner"),
+            ("Tailscale-User-Profile-Pic", "https://example.com/pic.png"),
+            ("Tailscale-Headers-Info", "https://tailscale.com"),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    req_with_peer("/api/v1/health", Some(v4_loopback))
+                        .header(hdr, val)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "loopback request with proxy/Tailscale header '{hdr}' must NOT be exempt"
+            );
+        }
+
+        // 6. Non-loopback peer without headers MUST fail with 401.
+        let remote = app
+            .clone()
+            .oneshot(
+                req_with_peer("/api/v1/health", Some(remote_peer))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(remote.status(), StatusCode::UNAUTHORIZED);
+
+        // 7. Missing ConnectInfo (peer address unavailable) without headers MUST fail with 401.
+        let unknown_peer = app
+            .clone()
+            .oneshot(
+                req_with_peer("/api/v1/health", None)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unknown_peer.status(), StatusCode::UNAUTHORIZED);
+
+        // 8. Direct loopback with stale cookie STILL fails with 401; CSRF on browser POST STILL enforced.
+        let stale_direct = app
+            .clone()
+            .oneshot(
+                req_with_peer("/api/v1/threads", Some(v4_loopback))
+                    .header(header::COOKIE, "meridian_session=stale-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale_direct.status(), StatusCode::UNAUTHORIZED);
+
+        let browser_no_csrf = app
+            .clone()
+            .oneshot(
+                req_with_peer("/api/v1/threads", Some(v4_loopback))
+                    .method(Method::POST)
+                    .header("Sec-Fetch-Site", "same-origin")
+                    .header(header::COOKIE, &cookie_pair)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"title":"No CSRF"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(browser_no_csrf.status(), StatusCode::FORBIDDEN);
+
+        runtime.shutdown().await;
+
+        // 9. Explicit `require_session_cookie = true` is still enforced on direct loopback API routes.
+        let dir_req_cookie = tempdir().unwrap();
+        let mut cfg_rc = cfg.clone();
+        cfg_rc.data_dir = dir_req_cookie.path().to_path_buf();
+        cfg_rc.auth.require_session_cookie = true;
+        let storage_rc = Storage::open(&cfg_rc.data_dir).unwrap();
+        let mcp_rc = McpMuxClient::from_config(&cfg_rc.mcp).unwrap();
+        let rt_rc =
+            RuntimeHandle::spawn(cfg_rc, storage_rc, mcp_rc, Arc::new(SecretScrubber::new()))
+                .unwrap();
+        let app_rc = build_router(AppState::new(rt_rc.clone()));
+        let rc_health = app_rc
+            .clone()
+            .oneshot(
+                req_with_peer("/api/v1/health", Some(v4_loopback))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rc_health.status(), StatusCode::OK);
+        let rc_threads = app_rc
+            .clone()
+            .oneshot(
+                req_with_peer("/api/v1/threads", Some(v4_loopback))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rc_threads.status(), StatusCode::UNAUTHORIZED);
+        rt_rc.shutdown().await;
+
+        // 10. When `allowed_tailscale_login` is None, existing behavior is unchanged (even with proxy headers).
+        let dir_none = tempdir().unwrap();
+        let mut cfg_none = cfg;
+        cfg_none.data_dir = dir_none.path().to_path_buf();
+        cfg_none.auth.allowed_tailscale_login = None;
+        cfg_none.auth.require_session_cookie = false;
+        let storage_none = Storage::open(&cfg_none.data_dir).unwrap();
+        let mcp_none = McpMuxClient::from_config(&cfg_none.mcp).unwrap();
+        let rt_none = RuntimeHandle::spawn(
+            cfg_none,
+            storage_none,
+            mcp_none,
+            Arc::new(SecretScrubber::new()),
+        )
+        .unwrap();
+        let app_none = build_router(AppState::new(rt_none.clone()));
+        let none_resp = app_none
+            .oneshot(
+                req_with_peer("/api/v1/threads", Some(v4_loopback))
+                    .header("X-Forwarded-For", "100.64.0.9")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(none_resp.status(), StatusCode::OK);
+        rt_none.shutdown().await;
     }
 
     #[tokio::test]

@@ -32,9 +32,10 @@ pub use config::{
     AuthConfig, ConfigError, DEFAULT_ALLOWED_SERVERS, FORBIDDEN_SERVERS, HarnessConfig,
     HarnessExecutionMode, HarnessPolicyOverride, HarnessRole, McpConfig, MediaConfig,
     MediaEngineMode, MemoryConfig, MeridianConfig, ProactiveConfig, QuartermasterConfig,
-    QuartermasterWatchOverride, ResolvedHarnessPolicyConfig, ServerConfig, SkillsConfig, SttConfig,
-    TtsConfig, WatchesConfig, WebConfig, WebSearchBackend, is_forbidden_server,
-    is_forbidden_subprocess_env_var, is_harness_mcp_tool_pattern, normalize_server_name,
+    QuartermasterWatchOverride, ResolvedAgyModelConfig, ResolvedHarnessPolicyConfig, ServerConfig,
+    SkillsConfig, SttConfig, TtsConfig, VALID_AGY_EFFORTS, WatchesConfig, WebConfig,
+    WebSearchBackend, is_forbidden_server, is_forbidden_subprocess_env_var,
+    is_harness_mcp_tool_pattern, normalize_server_name,
 };
 pub use context::{
     CasPointerStub, CompactionNode, KvCacheTelemetry, RecallCasMode, RecallCasRequest,
@@ -65,7 +66,13 @@ pub use proactive::{
     WakeBudgetConfig,
 };
 pub use scrub::SecretScrubber;
-pub use watch::{WatchKind, WatchObservation, WatchRecord, WatchSource, WatchState, WatchStatus};
+pub use watch::{
+    WATCH_FOLLOW_UP_ALLOWED_TRIGGERS, WATCH_FOLLOW_UP_DEFAULT_MAX_RUNS,
+    WATCH_FOLLOW_UP_DEFAULT_TRIGGERS, WATCH_FOLLOW_UP_HARD_MAX_RUNS,
+    WATCH_FOLLOW_UP_MAX_PROMPT_BYTES, WatchKind, WatchObservation, WatchRecord, WatchSource,
+    WatchState, WatchStatus, normalize_watch_follow_up_trigger, validate_watch_follow_up_config,
+    watch_observation_matches_triggers,
+};
 
 use serde::{Deserialize, Serialize};
 

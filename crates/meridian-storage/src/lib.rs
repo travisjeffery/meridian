@@ -39,9 +39,21 @@ const SPRINT2_SCHEMA_SQL: &str = include_str!("../../../migrations/0002_sprint2.
 const SPRINT3_SCHEMA_SQL: &str = include_str!("../../../migrations/0003_sprint3.sql");
 const SPRINT4_SCHEMA_SQL: &str = include_str!("../../../migrations/0004_sprint4.sql");
 const WATCHES_SCHEMA_SQL: &str = include_str!("../../../migrations/0005_watches.sql");
+const WATCH_FOLLOWUPS_SCHEMA_SQL: &str =
+    include_str!("../../../migrations/0006_watch_followups.sql");
 const MEDIA_ATTACHMENTS_SCHEMA_SQL: &str =
     include_str!("../../../migrations/0007_media_attachments.sql");
 const READER_POOL_SIZE: usize = 8;
+
+const WATCH_SELECT_SQL: &str =
+    "SELECT watch_id, kind, target, thread_id, source, label, title, created_at_ms,
+            expires_at_ms, poll_interval_secs, last_polled_at_ms, last_state,
+            last_notified_state, status, options_json, last_summary, last_error,
+            consecutive_errors, error_notified, updated_at_ms,
+            follow_up_prompt, follow_up_on_json, follow_up_thread_id,
+            follow_up_max_runs, follow_up_runs_count,
+            follow_up_last_triggered_at_ms, follow_up_last_run_id
+     FROM watches";
 
 #[derive(Debug, Clone)]
 pub struct CreateWatchInput {
@@ -55,6 +67,31 @@ pub struct CreateWatchInput {
     pub expires_at_ms: TimestampMs,
     pub options_json: String,
     pub now_ms: TimestampMs,
+    pub follow_up_prompt: Option<String>,
+    pub follow_up_on: Vec<String>,
+    pub follow_up_thread_id: Option<ThreadId>,
+    pub follow_up_max_runs: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct WatchPollObservationUpdate {
+    pub watch_id: WatchId,
+    pub last_polled_at_ms: TimestampMs,
+    pub state_key: String,
+    pub should_notify_observation: bool,
+    pub is_terminal: bool,
+    pub title: Option<String>,
+    pub last_summary: Option<String>,
+    pub matches_follow_up_trigger: bool,
+    pub updated_at_ms: TimestampMs,
+}
+
+#[derive(Debug, Clone)]
+pub struct WatchPollApplyResult {
+    pub watch: WatchRecord,
+    pub prev_state: String,
+    pub should_notify: bool,
+    pub follow_up_claimed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1810,8 +1847,21 @@ impl Storage {
         })
     }
 
+    pub fn thread_exists(&self, thread_id: ThreadId) -> Result<bool, StorageError> {
+        self.with_reader(|conn| {
+            let found: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM threads WHERE thread_id = ?1 LIMIT 1",
+                    params![thread_id.to_string()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(found.is_some())
+        })
+    }
+
     // =========================================================================
-    // Generic Watch / Task Watcher Registry (Migration 0005)
+    // Generic Watch / Task Watcher Registry (Migrations 0005 + 0006)
     // =========================================================================
 
     pub fn create_or_get_active_watch(
@@ -1819,8 +1869,42 @@ impl Storage {
         input: &CreateWatchInput,
     ) -> Result<(WatchRecord, bool), StorageError> {
         let conn = self.writer.lock().expect("writer mutex poisoned");
+        let follow_up_on_json = serde_json::to_string(&input.follow_up_on)?;
+        let follow_up_max_runs = input.follow_up_max_runs.clamp(1, 3);
+
         if let Some(existing) = query_active_watch_by_target_conn(&conn, input.kind, &input.target)?
         {
+            // If an existing active watch (e.g. auto-registered on dispatch) has no follow-up
+            // configured yet and the caller attaches one, persist it without resetting runs.
+            if existing.follow_up_prompt.is_none()
+                && input.follow_up_prompt.is_some()
+                && existing.follow_up_runs_count == 0
+            {
+                let effective_fu_thread = input.follow_up_thread_id.or(existing.thread_id);
+                conn.execute(
+                    "UPDATE watches
+                     SET follow_up_prompt = ?1,
+                         follow_up_on_json = ?2,
+                         follow_up_thread_id = ?3,
+                         follow_up_max_runs = ?4,
+                         updated_at_ms = ?5
+                     WHERE watch_id = ?6
+                       AND status = 'active'
+                       AND follow_up_prompt IS NULL
+                       AND follow_up_runs_count = 0",
+                    params![
+                        input.follow_up_prompt,
+                        follow_up_on_json,
+                        effective_fu_thread.map(|t| t.to_string()),
+                        follow_up_max_runs as i64,
+                        input.now_ms,
+                        existing.watch_id.to_string(),
+                    ],
+                )?;
+                if let Some(updated) = query_watch_by_id_conn(&conn, existing.watch_id)? {
+                    return Ok((updated, false));
+                }
+            }
             return Ok((existing, false));
         }
 
@@ -1850,6 +1934,13 @@ impl Storage {
             consecutive_errors: 0,
             error_notified: false,
             updated_at_ms: input.now_ms,
+            follow_up_prompt: input.follow_up_prompt.clone(),
+            follow_up_on: input.follow_up_on.clone(),
+            follow_up_thread_id: input.follow_up_thread_id,
+            follow_up_max_runs,
+            follow_up_runs_count: 0,
+            follow_up_last_triggered_at_ms: None,
+            follow_up_last_run_id: None,
         };
 
         conn.execute(
@@ -1857,8 +1948,11 @@ impl Storage {
              (watch_id, kind, target, thread_id, source, label, title, created_at_ms,
               expires_at_ms, poll_interval_secs, last_polled_at_ms, last_state,
               last_notified_state, status, options_json, last_summary, last_error,
-              consecutive_errors, error_notified, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, NULL, ?12, ?13, NULL, NULL, 0, 0, ?14)",
+              consecutive_errors, error_notified, updated_at_ms,
+              follow_up_prompt, follow_up_on_json, follow_up_thread_id,
+              follow_up_max_runs, follow_up_runs_count,
+              follow_up_last_triggered_at_ms, follow_up_last_run_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, NULL, ?12, ?13, NULL, NULL, 0, 0, ?14, ?15, ?16, ?17, ?18, 0, NULL, NULL)",
             params![
                 record.watch_id.to_string(),
                 record.kind.as_str(),
@@ -1874,25 +1968,17 @@ impl Storage {
                 record.status.as_str(),
                 record.options_json,
                 record.updated_at_ms,
+                record.follow_up_prompt,
+                follow_up_on_json,
+                record.follow_up_thread_id.map(|t| t.to_string()),
+                record.follow_up_max_runs as i64,
             ],
         )?;
         Ok((record, true))
     }
 
     pub fn get_watch(&self, watch_id: WatchId) -> Result<Option<WatchRecord>, StorageError> {
-        self.with_reader(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT watch_id, kind, target, thread_id, source, label, title, created_at_ms,
-                        expires_at_ms, poll_interval_secs, last_polled_at_ms, last_state,
-                        last_notified_state, status, options_json, last_summary, last_error,
-                        consecutive_errors, error_notified, updated_at_ms
-                 FROM watches WHERE watch_id = ?1",
-            )?;
-            let row = stmt
-                .query_row(params![watch_id.to_string()], map_watch_row)
-                .optional()?;
-            row.map(parse_watch_row).transpose()
-        })
+        self.with_reader(|conn| query_watch_by_id_conn(conn, watch_id))
     }
 
     pub fn get_active_watch_by_target(
@@ -1931,50 +2017,34 @@ impl Storage {
         self.with_reader(|conn| {
             let rows = match (kind, status) {
                 (Some(k), Some(s)) => {
-                    let mut stmt = conn.prepare(
-                        "SELECT watch_id, kind, target, thread_id, source, label, title, created_at_ms,
-                                expires_at_ms, poll_interval_secs, last_polled_at_ms, last_state,
-                                last_notified_state, status, options_json, last_summary, last_error,
-                                consecutive_errors, error_notified, updated_at_ms
-                         FROM watches WHERE kind = ?1 AND status = ?2
-                         ORDER BY created_at_ms DESC",
-                    )?;
+                    let sql = format!(
+                        "{WATCH_SELECT_SQL} WHERE kind = ?1 AND status = ?2 ORDER BY created_at_ms DESC"
+                    );
+                    let mut stmt = conn.prepare(&sql)?;
                     stmt.query_map(params![k.as_str(), s.as_str()], map_watch_row)?
                         .collect::<Result<Vec<_>, _>>()?
                 }
                 (Some(k), None) => {
-                    let mut stmt = conn.prepare(
-                        "SELECT watch_id, kind, target, thread_id, source, label, title, created_at_ms,
-                                expires_at_ms, poll_interval_secs, last_polled_at_ms, last_state,
-                                last_notified_state, status, options_json, last_summary, last_error,
-                                consecutive_errors, error_notified, updated_at_ms
-                         FROM watches WHERE kind = ?1
-                         ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, created_at_ms DESC",
-                    )?;
+                    let sql = format!(
+                        "{WATCH_SELECT_SQL} WHERE kind = ?1 ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, created_at_ms DESC"
+                    );
+                    let mut stmt = conn.prepare(&sql)?;
                     stmt.query_map(params![k.as_str()], map_watch_row)?
                         .collect::<Result<Vec<_>, _>>()?
                 }
                 (None, Some(s)) => {
-                    let mut stmt = conn.prepare(
-                        "SELECT watch_id, kind, target, thread_id, source, label, title, created_at_ms,
-                                expires_at_ms, poll_interval_secs, last_polled_at_ms, last_state,
-                                last_notified_state, status, options_json, last_summary, last_error,
-                                consecutive_errors, error_notified, updated_at_ms
-                         FROM watches WHERE status = ?1
-                         ORDER BY created_at_ms DESC",
-                    )?;
+                    let sql = format!(
+                        "{WATCH_SELECT_SQL} WHERE status = ?1 ORDER BY created_at_ms DESC"
+                    );
+                    let mut stmt = conn.prepare(&sql)?;
                     stmt.query_map(params![s.as_str()], map_watch_row)?
                         .collect::<Result<Vec<_>, _>>()?
                 }
                 (None, None) => {
-                    let mut stmt = conn.prepare(
-                        "SELECT watch_id, kind, target, thread_id, source, label, title, created_at_ms,
-                                expires_at_ms, poll_interval_secs, last_polled_at_ms, last_state,
-                                last_notified_state, status, options_json, last_summary, last_error,
-                                consecutive_errors, error_notified, updated_at_ms
-                         FROM watches
-                         ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, created_at_ms DESC",
-                    )?;
+                    let sql = format!(
+                        "{WATCH_SELECT_SQL} ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, created_at_ms DESC"
+                    );
+                    let mut stmt = conn.prepare(&sql)?;
                     stmt.query_map([], map_watch_row)?
                         .collect::<Result<Vec<_>, _>>()?
                 }
@@ -2000,7 +2070,7 @@ impl Storage {
                  consecutive_errors = ?8,
                  error_notified = ?9,
                  updated_at_ms = ?10
-             WHERE watch_id = ?11",
+             WHERE watch_id = ?11 AND status = 'active'",
             params![
                 update.last_polled_at_ms,
                 update.last_state,
@@ -2018,17 +2088,222 @@ impl Storage {
         if affected == 0 {
             return Ok(None);
         }
-        let mut stmt = conn.prepare(
-            "SELECT watch_id, kind, target, thread_id, source, label, title, created_at_ms,
-                    expires_at_ms, poll_interval_secs, last_polled_at_ms, last_state,
-                    last_notified_state, status, options_json, last_summary, last_error,
-                    consecutive_errors, error_notified, updated_at_ms
-             FROM watches WHERE watch_id = ?1",
+        query_watch_by_id_conn(&conn, update.watch_id)
+    }
+
+    /// Atomically applies a successful watch poll observation and, if the state transitioned into
+    /// a matching follow-up trigger with remaining quota, claims the follow-up slot in a single
+    /// conditional SQLite `UPDATE` before any turn is dispatched.
+    pub fn record_watch_poll_and_claim_follow_up(
+        &self,
+        update: &WatchPollObservationUpdate,
+    ) -> Result<Option<WatchPollApplyResult>, StorageError> {
+        let mut conn = self.writer.lock().expect("writer mutex poisoned");
+        let tx = conn.transaction()?;
+        let Some(current) = query_watch_by_id_conn(&tx, update.watch_id)? else {
+            return Ok(None);
+        };
+        if current.status != WatchStatus::Active {
+            return Ok(None);
+        }
+
+        let prev_state = current.last_state.clone();
+        let should_notify = update.should_notify_observation
+            && current.last_notified_state.as_deref() != Some(update.state_key.as_str());
+        let next_notified = if should_notify {
+            Some(update.state_key.clone())
+        } else {
+            current.last_notified_state.clone()
+        };
+        let next_status = if update.is_terminal {
+            WatchStatus::Completed
+        } else {
+            WatchStatus::Active
+        };
+
+        let wants_claim = update.matches_follow_up_trigger
+            && current.follow_up_prompt.is_some()
+            && current.last_state != update.state_key
+            && current.follow_up_runs_count < current.follow_up_max_runs;
+
+        let mut follow_up_claimed = false;
+        if wants_claim {
+            let affected = tx.execute(
+                "UPDATE watches
+                 SET last_polled_at_ms = ?1,
+                     last_state = ?2,
+                     last_notified_state = ?3,
+                     status = ?4,
+                     title = COALESCE(?5, title),
+                     last_summary = ?6,
+                     last_error = NULL,
+                     consecutive_errors = 0,
+                     error_notified = ?7,
+                     follow_up_runs_count = follow_up_runs_count + 1,
+                     follow_up_last_triggered_at_ms = ?8,
+                     updated_at_ms = ?8
+                 WHERE watch_id = ?9
+                   AND status = 'active'
+                   AND follow_up_prompt IS NOT NULL
+                   AND follow_up_runs_count < follow_up_max_runs
+                   AND last_state != ?2",
+                params![
+                    update.last_polled_at_ms,
+                    update.state_key,
+                    next_notified,
+                    next_status.as_str(),
+                    update.title,
+                    update.last_summary,
+                    if current.error_notified { 1i64 } else { 0i64 },
+                    update.updated_at_ms,
+                    update.watch_id.to_string(),
+                ],
+            )?;
+            follow_up_claimed = affected == 1;
+        }
+
+        if !follow_up_claimed {
+            let affected = tx.execute(
+                "UPDATE watches
+                 SET last_polled_at_ms = ?1,
+                     last_state = ?2,
+                     last_notified_state = ?3,
+                     status = ?4,
+                     title = COALESCE(?5, title),
+                     last_summary = ?6,
+                     last_error = NULL,
+                     consecutive_errors = 0,
+                     error_notified = ?7,
+                     updated_at_ms = ?8
+                 WHERE watch_id = ?9 AND status = 'active'",
+                params![
+                    update.last_polled_at_ms,
+                    update.state_key,
+                    next_notified,
+                    next_status.as_str(),
+                    update.title,
+                    update.last_summary,
+                    if current.error_notified { 1i64 } else { 0i64 },
+                    update.updated_at_ms,
+                    update.watch_id.to_string(),
+                ],
+            )?;
+            if affected == 0 {
+                return Ok(None);
+            }
+        }
+
+        let updated = query_watch_by_id_conn(&tx, update.watch_id)?.unwrap_or(current);
+        tx.commit()?;
+        Ok(Some(WatchPollApplyResult {
+            watch: updated,
+            prev_state,
+            should_notify,
+            follow_up_claimed,
+        }))
+    }
+
+    /// Standalone atomic follow-up claim guard (single conditional SQLite `UPDATE`).
+    pub fn claim_watch_follow_up(
+        &self,
+        watch_id: WatchId,
+        expected_prev_state: &str,
+        new_state_key: &str,
+        now_ms: TimestampMs,
+    ) -> Result<Option<WatchRecord>, StorageError> {
+        let conn = self.writer.lock().expect("writer mutex poisoned");
+        let affected = conn.execute(
+            "UPDATE watches
+             SET follow_up_runs_count = follow_up_runs_count + 1,
+                 follow_up_last_triggered_at_ms = ?1,
+                 updated_at_ms = ?1
+             WHERE watch_id = ?2
+               AND status = 'active'
+               AND follow_up_prompt IS NOT NULL
+               AND follow_up_runs_count < follow_up_max_runs
+               AND last_state = ?3
+               AND last_state != ?4",
+            params![
+                now_ms,
+                watch_id.to_string(),
+                expected_prev_state,
+                new_state_key,
+            ],
         )?;
-        let row = stmt
-            .query_row(params![update.watch_id.to_string()], map_watch_row)
-            .optional()?;
-        row.map(parse_watch_row).transpose()
+        if affected != 1 {
+            return Ok(None);
+        }
+        query_watch_by_id_conn(&conn, watch_id)
+    }
+
+    /// Persists the follow-up thread ID (e.g., when a dedicated thread is created on first trigger).
+    pub fn set_watch_follow_up_thread(
+        &self,
+        watch_id: WatchId,
+        thread_id: ThreadId,
+        now_ms: TimestampMs,
+    ) -> Result<Option<WatchRecord>, StorageError> {
+        let conn = self.writer.lock().expect("writer mutex poisoned");
+        let affected = conn.execute(
+            "UPDATE watches
+             SET follow_up_thread_id = ?1,
+                 updated_at_ms = ?2
+             WHERE watch_id = ?3",
+            params![thread_id.to_string(), now_ms, watch_id.to_string()],
+        )?;
+        if affected == 0 {
+            return Ok(None);
+        }
+        query_watch_by_id_conn(&conn, watch_id)
+    }
+
+    /// Persists the resulting run/turn ID (and optional thread ID) after a follow-up turn is submitted.
+    pub fn set_watch_follow_up_run(
+        &self,
+        watch_id: WatchId,
+        thread_id: Option<ThreadId>,
+        run_id: &str,
+        now_ms: TimestampMs,
+    ) -> Result<Option<WatchRecord>, StorageError> {
+        let conn = self.writer.lock().expect("writer mutex poisoned");
+        let affected = conn.execute(
+            "UPDATE watches
+             SET follow_up_thread_id = COALESCE(?1, follow_up_thread_id),
+                 follow_up_last_run_id = ?2,
+                 updated_at_ms = ?3
+             WHERE watch_id = ?4",
+            params![
+                thread_id.map(|t| t.to_string()),
+                run_id,
+                now_ms,
+                watch_id.to_string()
+            ],
+        )?;
+        if affected == 0 {
+            return Ok(None);
+        }
+        query_watch_by_id_conn(&conn, watch_id)
+    }
+
+    /// Records a watch-level error (for example, follow-up dispatch failure) without mutating status.
+    pub fn set_watch_last_error(
+        &self,
+        watch_id: WatchId,
+        error: &str,
+        now_ms: TimestampMs,
+    ) -> Result<Option<WatchRecord>, StorageError> {
+        let conn = self.writer.lock().expect("writer mutex poisoned");
+        let affected = conn.execute(
+            "UPDATE watches
+             SET last_error = ?1,
+                 updated_at_ms = ?2
+             WHERE watch_id = ?3",
+            params![error, now_ms, watch_id.to_string()],
+        )?;
+        if affected == 0 {
+            return Ok(None);
+        }
+        query_watch_by_id_conn(&conn, watch_id)
     }
 
     pub fn cancel_watch(
@@ -2037,36 +2312,13 @@ impl Storage {
         now_ms: TimestampMs,
     ) -> Result<Option<WatchRecord>, StorageError> {
         let conn = self.writer.lock().expect("writer mutex poisoned");
-        let affected = conn.execute(
+        let _ = conn.execute(
             "UPDATE watches
              SET status = 'canceled', updated_at_ms = ?1
              WHERE watch_id = ?2 AND status = 'active'",
             params![now_ms, watch_id.to_string()],
         )?;
-        if affected == 0 {
-            let mut stmt = conn.prepare(
-                "SELECT watch_id, kind, target, thread_id, source, label, title, created_at_ms,
-                        expires_at_ms, poll_interval_secs, last_polled_at_ms, last_state,
-                        last_notified_state, status, options_json, last_summary, last_error,
-                        consecutive_errors, error_notified, updated_at_ms
-                 FROM watches WHERE watch_id = ?1",
-            )?;
-            let row = stmt
-                .query_row(params![watch_id.to_string()], map_watch_row)
-                .optional()?;
-            return row.map(parse_watch_row).transpose();
-        }
-        let mut stmt = conn.prepare(
-            "SELECT watch_id, kind, target, thread_id, source, label, title, created_at_ms,
-                    expires_at_ms, poll_interval_secs, last_polled_at_ms, last_state,
-                    last_notified_state, status, options_json, last_summary, last_error,
-                    consecutive_errors, error_notified, updated_at_ms
-             FROM watches WHERE watch_id = ?1",
-        )?;
-        let row = stmt
-            .query_row(params![watch_id.to_string()], map_watch_row)
-            .optional()?;
-        row.map(parse_watch_row).transpose()
+        query_watch_by_id_conn(&conn, watch_id)
     }
 
     pub fn cancel_active_watch_by_target(
@@ -3097,7 +3349,21 @@ fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
             [],
         )?;
     }
-    // Version 7 (media attachments) is applied independently without requiring version 6.
+    let has_v6: bool = conn
+        .query_row(
+            "SELECT 1 FROM schema_migrations WHERE version = 6",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if !has_v6 {
+        conn.execute_batch(WATCH_FOLLOWUPS_SCHEMA_SQL)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (6, 0)",
+            [],
+        )?;
+    }
     let has_v7: bool = conn
         .query_row(
             "SELECT 1 FROM schema_migrations WHERE version = 7",
@@ -3204,92 +3470,137 @@ fn parse_media_row(raw: MediaRawRow) -> Result<MediaAttachmentRecord, StorageErr
     })
 }
 
-type WatchRawRow = (
-    String,
-    String,
-    String,
-    Option<String>,
-    String,
-    Option<String>,
-    Option<String>,
-    i64,
-    i64,
-    i64,
-    Option<i64>,
-    String,
-    Option<String>,
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-    i64,
-    i64,
-    i64,
-);
+struct WatchRawRow {
+    watch_id: String,
+    kind: String,
+    target: String,
+    thread_id: Option<String>,
+    source: String,
+    label: Option<String>,
+    title: Option<String>,
+    created_at_ms: i64,
+    expires_at_ms: i64,
+    poll_interval_secs: i64,
+    last_polled_at_ms: Option<i64>,
+    last_state: String,
+    last_notified_state: Option<String>,
+    status: String,
+    options_json: String,
+    last_summary: Option<String>,
+    last_error: Option<String>,
+    consecutive_errors: i64,
+    error_notified: i64,
+    updated_at_ms: i64,
+    follow_up_prompt: Option<String>,
+    follow_up_on_json: String,
+    follow_up_thread_id: Option<String>,
+    follow_up_max_runs: i64,
+    follow_up_runs_count: i64,
+    follow_up_last_triggered_at_ms: Option<i64>,
+    follow_up_last_run_id: Option<String>,
+}
 
 fn map_watch_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WatchRawRow> {
-    Ok((
-        row.get(0)?,
-        row.get(1)?,
-        row.get(2)?,
-        row.get(3)?,
-        row.get(4)?,
-        row.get(5)?,
-        row.get(6)?,
-        row.get(7)?,
-        row.get(8)?,
-        row.get(9)?,
-        row.get(10)?,
-        row.get(11)?,
-        row.get(12)?,
-        row.get(13)?,
-        row.get(14)?,
-        row.get(15)?,
-        row.get(16)?,
-        row.get(17)?,
-        row.get(18)?,
-        row.get(19)?,
-    ))
+    Ok(WatchRawRow {
+        watch_id: row.get(0)?,
+        kind: row.get(1)?,
+        target: row.get(2)?,
+        thread_id: row.get(3)?,
+        source: row.get(4)?,
+        label: row.get(5)?,
+        title: row.get(6)?,
+        created_at_ms: row.get(7)?,
+        expires_at_ms: row.get(8)?,
+        poll_interval_secs: row.get(9)?,
+        last_polled_at_ms: row.get(10)?,
+        last_state: row.get(11)?,
+        last_notified_state: row.get(12)?,
+        status: row.get(13)?,
+        options_json: row.get(14)?,
+        last_summary: row.get(15)?,
+        last_error: row.get(16)?,
+        consecutive_errors: row.get(17)?,
+        error_notified: row.get(18)?,
+        updated_at_ms: row.get(19)?,
+        follow_up_prompt: row.get(20)?,
+        follow_up_on_json: row.get(21)?,
+        follow_up_thread_id: row.get(22)?,
+        follow_up_max_runs: row.get(23)?,
+        follow_up_runs_count: row.get(24)?,
+        follow_up_last_triggered_at_ms: row.get(25)?,
+        follow_up_last_run_id: row.get(26)?,
+    })
 }
 
 fn parse_watch_row(r: WatchRawRow) -> Result<WatchRecord, StorageError> {
-    let watch_id = WatchId::from_str(&r.0)
-        .map_err(|e| StorageError::CorruptRow(format!("watch_id '{}': {e}", r.0)))?;
-    let kind = WatchKind::from_str(&r.1)
-        .map_err(|e| StorageError::CorruptRow(format!("watch kind '{}': {e}", r.1)))?;
-    let thread_id = match r.3 {
+    let watch_id = WatchId::from_str(&r.watch_id)
+        .map_err(|e| StorageError::CorruptRow(format!("watch_id '{}': {e}", r.watch_id)))?;
+    let kind = WatchKind::from_str(&r.kind)
+        .map_err(|e| StorageError::CorruptRow(format!("watch kind '{}': {e}", r.kind)))?;
+    let thread_id = match r.thread_id {
         Some(s) => Some(
             ThreadId::from_str(&s)
                 .map_err(|e| StorageError::CorruptRow(format!("watch thread_id '{s}': {e}")))?,
         ),
         None => None,
     };
-    let source = WatchSource::from_str(&r.4)
-        .map_err(|e| StorageError::CorruptRow(format!("watch source '{}': {e}", r.4)))?;
-    let status = WatchStatus::from_str(&r.13)
-        .map_err(|e| StorageError::CorruptRow(format!("watch status '{}': {e}", r.13)))?;
+    let follow_up_thread_id = match r.follow_up_thread_id {
+        Some(s) => Some(ThreadId::from_str(&s).map_err(|e| {
+            StorageError::CorruptRow(format!("watch follow_up_thread_id '{s}': {e}"))
+        })?),
+        None => None,
+    };
+    let source = WatchSource::from_str(&r.source)
+        .map_err(|e| StorageError::CorruptRow(format!("watch source '{}': {e}", r.source)))?;
+    let status = WatchStatus::from_str(&r.status)
+        .map_err(|e| StorageError::CorruptRow(format!("watch status '{}': {e}", r.status)))?;
+    let follow_up_on: Vec<String> = serde_json::from_str(&r.follow_up_on_json).map_err(|e| {
+        StorageError::CorruptRow(format!(
+            "watch follow_up_on_json '{}': {e}",
+            r.follow_up_on_json
+        ))
+    })?;
     Ok(WatchRecord {
         watch_id,
         kind,
-        target: r.2,
+        target: r.target,
         thread_id,
         source,
-        label: r.5,
-        title: r.6,
-        created_at_ms: r.7,
-        expires_at_ms: r.8,
-        poll_interval_secs: r.9.max(1) as u64,
-        last_polled_at_ms: r.10,
-        last_state: r.11,
-        last_notified_state: r.12,
+        label: r.label,
+        title: r.title,
+        created_at_ms: r.created_at_ms,
+        expires_at_ms: r.expires_at_ms,
+        poll_interval_secs: r.poll_interval_secs.max(1) as u64,
+        last_polled_at_ms: r.last_polled_at_ms,
+        last_state: r.last_state,
+        last_notified_state: r.last_notified_state,
         status,
-        options_json: r.14,
-        last_summary: r.15,
-        last_error: r.16,
-        consecutive_errors: r.17.max(0) as u32,
-        error_notified: r.18 != 0,
-        updated_at_ms: r.19,
+        options_json: r.options_json,
+        last_summary: r.last_summary,
+        last_error: r.last_error,
+        consecutive_errors: r.consecutive_errors.max(0) as u32,
+        error_notified: r.error_notified != 0,
+        updated_at_ms: r.updated_at_ms,
+        follow_up_prompt: r.follow_up_prompt,
+        follow_up_on,
+        follow_up_thread_id,
+        follow_up_max_runs: r.follow_up_max_runs.clamp(1, 3) as u32,
+        follow_up_runs_count: r.follow_up_runs_count.max(0) as u32,
+        follow_up_last_triggered_at_ms: r.follow_up_last_triggered_at_ms,
+        follow_up_last_run_id: r.follow_up_last_run_id,
     })
+}
+
+fn query_watch_by_id_conn(
+    conn: &Connection,
+    watch_id: WatchId,
+) -> Result<Option<WatchRecord>, StorageError> {
+    let sql = format!("{WATCH_SELECT_SQL} WHERE watch_id = ?1");
+    let mut stmt = conn.prepare(&sql)?;
+    let row = stmt
+        .query_row(params![watch_id.to_string()], map_watch_row)
+        .optional()?;
+    row.map(parse_watch_row).transpose()
 }
 
 fn query_active_watch_by_target_conn(
@@ -3297,13 +3608,9 @@ fn query_active_watch_by_target_conn(
     kind: WatchKind,
     target: &str,
 ) -> Result<Option<WatchRecord>, StorageError> {
-    let mut stmt = conn.prepare(
-        "SELECT watch_id, kind, target, thread_id, source, label, title, created_at_ms,
-                expires_at_ms, poll_interval_secs, last_polled_at_ms, last_state,
-                last_notified_state, status, options_json, last_summary, last_error,
-                consecutive_errors, error_notified, updated_at_ms
-         FROM watches WHERE kind = ?1 AND target = ?2 AND status = 'active' LIMIT 1",
-    )?;
+    let sql =
+        format!("{WATCH_SELECT_SQL} WHERE kind = ?1 AND target = ?2 AND status = 'active' LIMIT 1");
+    let mut stmt = conn.prepare(&sql)?;
     let row = stmt
         .query_row(params![kind.as_str(), target], map_watch_row)
         .optional()?;
@@ -4936,7 +5243,7 @@ mod tests {
 
     #[test]
     fn migration_0007_applies_on_fresh_db_and_v5_db_and_is_idempotent() {
-        // 1. Fresh DB applies 1..5 and 7 (never creating 6).
+        // 1. Fresh DB applies migrations 1..=7.
         let dir_fresh = tempdir().unwrap();
         let storage_fresh = Storage::open(dir_fresh.path()).unwrap();
         {
@@ -4948,10 +5255,10 @@ mod tests {
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
-            assert_eq!(versions, vec![1, 2, 3, 4, 5, 7]);
+            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7]);
         }
 
-        // 2. Existing DB stuck at version 5 upgrades cleanly to version 7 without version 6.
+        // 2. Existing DB stuck at version 5 upgrades cleanly through versions 6 and 7.
         let dir_v5 = tempdir().unwrap();
         let db_path = dir_v5.path().join("meridian.db");
         {
@@ -4987,7 +5294,7 @@ mod tests {
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
-            assert_eq!(versions, vec![1, 2, 3, 4, 5, 7]);
+            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7]);
 
             // Idempotent re-run of run_migrations + SQL batch succeeds cleanly.
             run_migrations(&conn).unwrap();
@@ -5040,5 +5347,126 @@ mod tests {
 
         // Projection rebuild must succeed cleanly with attached media present!
         reopened.rebuild_projections().unwrap();
+    }
+
+    #[test]
+    fn migration_0006_upgrades_existing_v5_watches_database_and_claims_atomically() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("meridian.db");
+        let existing_watch_id = WatchId::new_random();
+
+        // Simulate a pre-0006 database at migration version 5 with an existing watch row.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            configure_writer_connection(&conn).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS schema_migrations (
+                     version       INTEGER PRIMARY KEY,
+                     applied_at_ms INTEGER NOT NULL
+                 ) STRICT;",
+            )
+            .unwrap();
+            conn.execute_batch(INITIAL_SCHEMA_SQL).unwrap();
+            conn.execute_batch(SPRINT2_SCHEMA_SQL).unwrap();
+            conn.execute_batch(SPRINT3_SCHEMA_SQL).unwrap();
+            conn.execute_batch(SPRINT4_SCHEMA_SQL).unwrap();
+            conn.execute_batch(WATCHES_SCHEMA_SQL).unwrap();
+            for v in 1..=5 {
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, 0)",
+                    params![v],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO watches
+                 (watch_id, kind, target, thread_id, source, label, title, created_at_ms,
+                  expires_at_ms, poll_interval_secs, last_polled_at_ms, last_state,
+                  last_notified_state, status, options_json, last_summary, last_error,
+                  consecutive_errors, error_notified, updated_at_ms)
+                 VALUES (?1, 'quartermaster', 't-legacy1', NULL, 'manual', 'Legacy Watch', NULL,
+                         1000, 9999999, 60, NULL, 'running', NULL, 'active', '{}', NULL, NULL, 0, 0, 1000)",
+                params![existing_watch_id.to_string()],
+            )
+            .unwrap();
+        }
+
+        // Open with Storage::open -> applies migration 0006 cleanly and preserves existing watch.
+        let storage = Storage::open(dir.path()).unwrap();
+        let legacy = storage
+            .get_watch(existing_watch_id)
+            .unwrap()
+            .expect("legacy watch row preserved after migration 0006");
+        assert_eq!(legacy.target, "t-legacy1");
+        assert_eq!(legacy.follow_up_prompt, None);
+        assert!(legacy.follow_up_on.is_empty());
+        assert_eq!(legacy.follow_up_thread_id, None);
+        assert_eq!(legacy.follow_up_max_runs, 1);
+        assert_eq!(legacy.follow_up_runs_count, 0);
+        assert_eq!(legacy.follow_up_last_triggered_at_ms, None);
+        assert_eq!(legacy.follow_up_last_run_id, None);
+
+        // Re-opening must be idempotent.
+        drop(storage);
+        let storage = Storage::open(dir.path()).unwrap();
+        assert!(storage.get_watch(existing_watch_id).unwrap().is_some());
+
+        // Atomic claim succeeds once and rejects second claim for same transition.
+        let (fu_watch, created) = storage
+            .create_or_get_active_watch(&CreateWatchInput {
+                kind: WatchKind::GithubPr,
+                target: "travisjeffery/meridian#9".into(),
+                thread_id: None,
+                source: WatchSource::Manual,
+                label: Some("PR 9".into()),
+                title: None,
+                poll_interval_secs: 30,
+                expires_at_ms: 9_999_999,
+                options_json: "{}".into(),
+                now_ms: 2_000,
+                follow_up_prompt: Some("Review PR #9".into()),
+                follow_up_on: vec!["done".into(), "ci_passed".into()],
+                follow_up_thread_id: None,
+                follow_up_max_runs: 2,
+            })
+            .unwrap();
+        assert!(created);
+        assert_eq!(fu_watch.follow_up_max_runs, 2);
+
+        let first = storage
+            .record_watch_poll_and_claim_follow_up(&WatchPollObservationUpdate {
+                watch_id: fu_watch.watch_id,
+                last_polled_at_ms: 3_000,
+                state_key: "ci_passed".into(),
+                should_notify_observation: true,
+                is_terminal: false,
+                title: Some("PR 9".into()),
+                last_summary: Some("CI green".into()),
+                matches_follow_up_trigger: true,
+                updated_at_ms: 3_000,
+            })
+            .unwrap()
+            .unwrap();
+        assert!(first.follow_up_claimed);
+        assert_eq!(first.watch.follow_up_runs_count, 1);
+        assert_eq!(first.watch.follow_up_last_triggered_at_ms, Some(3_000));
+
+        // Same steady state again -> MUST NOT claim again even though runs_count (1) < max_runs (2)!
+        let second = storage
+            .record_watch_poll_and_claim_follow_up(&WatchPollObservationUpdate {
+                watch_id: fu_watch.watch_id,
+                last_polled_at_ms: 4_000,
+                state_key: "ci_passed".into(),
+                should_notify_observation: true,
+                is_terminal: false,
+                title: Some("PR 9".into()),
+                last_summary: Some("CI green".into()),
+                matches_follow_up_trigger: true,
+                updated_at_ms: 4_000,
+            })
+            .unwrap()
+            .unwrap();
+        assert!(!second.follow_up_claimed);
+        assert_eq!(second.watch.follow_up_runs_count, 1);
     }
 }

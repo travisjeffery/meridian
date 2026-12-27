@@ -1024,6 +1024,13 @@ export interface WatchRecord {
   consecutive_errors: number;
   error_notified: boolean;
   updated_at_ms: number;
+  follow_up_prompt: string | null;
+  follow_up_on: string[];
+  follow_up_thread_id: string | null;
+  follow_up_max_runs: number;
+  follow_up_runs_count: number;
+  follow_up_last_triggered_at_ms: number | null;
+  follow_up_last_run_id: string | null;
 }
 
 export interface NotificationRecord {

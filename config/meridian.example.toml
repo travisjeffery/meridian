@@ -9,7 +9,10 @@ data_dir = "~/.local/share/meridian"
 listen_addr = "127.0.0.1:8787"
 
 [auth]
-# Set to your Tailscale login email when proxying through `tailscale serve`
+# Set to your Tailscale login email when proxying through `tailscale serve`.
+# Direct local loopback requests (127.0.0.1 / ::1 with no Tailscale or X-Forwarded-* headers)
+# remain exempt so local `mrd` / `curl` work without cookies; anything proxied by Tailscale Serve
+# (including tagged devices without identity headers) is still strictly checked.
 # allowed_tailscale_login = "user@example.com"
 require_csrf = true
 require_session_cookie = false
@@ -123,6 +126,11 @@ gate_untrusted_proposals = true
 [proactive]
 timezone = "America/Toronto"
 seed_defaults = true
+# Scheduled Atlas cadences (and proactive Stage-2 triage) can use a lighter model/effort
+# independently of interactive chat's [harness] agy_model / agy_effort (e.g. Helium vs Neon xhigh).
+# Accepted agy_effort values: none | low | medium | high | xhigh | max
+# agy_model = "gemini-helium-medium"
+# agy_effort = "medium"
 
 [proactive.wake_budget]
 max_wakes_per_hour = 30

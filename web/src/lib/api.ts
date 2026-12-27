@@ -1171,6 +1171,10 @@ export async function createWatch(payload: {
   thread_id?: string | null;
   label?: string;
   options?: Record<string, unknown>;
+  follow_up_prompt?: string;
+  follow_up_on?: string[];
+  follow_up_thread_id?: string | null;
+  follow_up_max_runs?: number;
 }): Promise<{ watch: WatchRecord; created: boolean }> {
   return apiFetch('/api/v1/watches', {
     method: 'POST',

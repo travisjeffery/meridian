@@ -29,6 +29,13 @@ interface MockWatch {
   consecutive_errors: number;
   error_notified: boolean;
   updated_at_ms: number;
+  follow_up_prompt: string | null;
+  follow_up_on: string[];
+  follow_up_thread_id: string | null;
+  follow_up_max_runs: number;
+  follow_up_runs_count: number;
+  follow_up_last_triggered_at_ms: number | null;
+  follow_up_last_run_id: string | null;
 }
 
 async function mockWatchesApi(page: Page) {
@@ -56,6 +63,13 @@ async function mockWatchesApi(page: Page) {
       consecutive_errors: 0,
       error_notified: false,
       updated_at_ms: now - 15_000,
+      follow_up_prompt: null,
+      follow_up_on: [],
+      follow_up_thread_id: null,
+      follow_up_max_runs: 1,
+      follow_up_runs_count: 0,
+      follow_up_last_triggered_at_ms: null,
+      follow_up_last_run_id: null,
     },
     {
       watch_id: '01JH000000000000000000W002',
@@ -78,6 +92,13 @@ async function mockWatchesApi(page: Page) {
       consecutive_errors: 0,
       error_notified: false,
       updated_at_ms: now - 20_000,
+      follow_up_prompt: 'Inspect the nightly indexer logs if it fails.',
+      follow_up_on: ['failed'],
+      follow_up_thread_id: null,
+      follow_up_max_runs: 1,
+      follow_up_runs_count: 0,
+      follow_up_last_triggered_at_ms: null,
+      follow_up_last_run_id: null,
     },
     {
       watch_id: '01JH000000000000000000W003',
@@ -100,6 +121,13 @@ async function mockWatchesApi(page: Page) {
       consecutive_errors: 0,
       error_notified: false,
       updated_at_ms: now - 5_000,
+      follow_up_prompt: 'Independently review PR #7 and summarize merge readiness.',
+      follow_up_on: ['ci_passed', 'ci_failed'],
+      follow_up_thread_id: '01JH0000000000000000000001',
+      follow_up_max_runs: 2,
+      follow_up_runs_count: 1,
+      follow_up_last_triggered_at_ms: now - 4_000,
+      follow_up_last_run_id: '01JH000000000000000000T901',
     },
   ];
 
@@ -329,6 +357,13 @@ async function mockWatchesApi(page: Page) {
         consecutive_errors: 0,
         error_notified: false,
         updated_at_ms: Date.now(),
+        follow_up_prompt: body.follow_up_prompt ?? null,
+        follow_up_on: body.follow_up_on ?? (body.follow_up_prompt ? ['done', 'failed', 'needs_you'] : []),
+        follow_up_thread_id: body.follow_up_thread_id ?? body.thread_id ?? null,
+        follow_up_max_runs: body.follow_up_max_runs ?? 1,
+        follow_up_runs_count: 0,
+        follow_up_last_triggered_at_ms: null,
+        follow_up_last_run_id: null,
       };
       watches = [created, ...watches];
       await route.fulfill({
@@ -379,6 +414,12 @@ test('Atlas Watches view lists all kinds, filters, adds, cancels watches, and In
   await expect(page.getByTestId('watch-card')).toHaveCount(3);
   await assertZeroHorizontalOverflow(page);
 
+  // Existing watches display follow-up badges and triggered run metadata
+  const cards = page.getByTestId('watch-card');
+  await expect(cards.nth(1).getByTestId('watch-followup-badge')).toContainText('follow-up configured');
+  await expect(cards.nth(2).getByTestId('watch-followup-badge')).toContainText('follow-up triggered (1/2)');
+  await expect(cards.nth(2).getByTestId('watch-followup-last-run')).toContainText('01JH000000000000000000T901');
+
   // Filter by kind = github_pr
   await page.getByTestId('watch-kind-filter').selectOption('github_pr');
   await expect(page.getByTestId('watch-card')).toHaveCount(1);
@@ -388,15 +429,29 @@ test('Atlas Watches view lists all kinds, filters, adds, cancels watches, and In
   await page.getByTestId('watch-kind-filter').selectOption('');
   await expect(page.getByTestId('watch-card')).toHaveCount(3);
 
-  // Add a new systemd_unit watch via the UI form
+  // Add a new systemd_unit watch with follow-up prompt, triggers, and max runs via the UI form
   await page.getByTestId('watch-add-toggle').click();
   await expect(page.getByTestId('watch-add-form')).toBeVisible();
   await page.getByTestId('watch-add-kind').selectOption('systemd_unit');
   await page.getByTestId('watch-add-target').fill('backup-job.service');
   await page.getByTestId('watch-add-log-path').fill('/tmp/backup.log');
+  await page
+    .getByTestId('watch-add-followup-prompt')
+    .fill('Summarize backup result and check error log.');
+  await page.getByTestId('watch-trigger-needs_you').click();
+  await page.getByTestId('watch-add-followup-max-runs').selectOption('2');
   await page.getByTestId('watch-add-submit-btn').click();
   await expect(page.getByTestId('atlas-feedback')).toContainText('Registered systemd_unit watch');
   await expect(page.getByTestId('watch-card')).toHaveCount(4);
+  await expect(page.getByTestId('watch-card').first().getByTestId('watch-followup-badge')).toContainText(
+    'follow-up configured',
+  );
+  await expect(page.getByTestId('watch-card').first().getByTestId('watch-followup-details')).toContainText(
+    'Summarize backup result and check error log.',
+  );
+  await expect(page.getByTestId('watch-card').first().getByTestId('watch-followup-details')).toContainText(
+    'runs: 0/2',
+  );
 
   // Cancel the newly added watch
   await page.getByTestId('watch-cancel-btn').first().click();
@@ -429,5 +484,16 @@ test('Atlas Watches view is mobile-safe (390x844) with >=44px controls and zero 
     .getByTestId('watch-add-target')
     .evaluate((el) => parseFloat(getComputedStyle(el).fontSize));
   expect(targetInputFs).toBeGreaterThanOrEqual(16);
+  const followUpInputFs = await page
+    .getByTestId('watch-add-followup-prompt')
+    .evaluate((el) => parseFloat(getComputedStyle(el).fontSize));
+  expect(followUpInputFs).toBeGreaterThanOrEqual(16);
+  const maxRunsFs = await page
+    .getByTestId('watch-add-followup-max-runs')
+    .evaluate((el) => parseFloat(getComputedStyle(el).fontSize));
+  expect(maxRunsFs).toBeGreaterThanOrEqual(16);
+  const triggerBtnBox = await page.getByTestId('watch-trigger-done').boundingBox();
+  expect(triggerBtnBox).not.toBeNull();
+  expect(triggerBtnBox!.height).toBeGreaterThanOrEqual(44);
   await assertZeroHorizontalOverflow(page);
 });

@@ -21,7 +21,7 @@ pub use policy::{
 use async_trait::async_trait;
 use meridian_types::{
     CapabilityMask, HarnessConfig, HarnessExecutionMode, HarnessKind, HarnessRole, ModelTier,
-    SecretScrubber, ThreadId, TurnId,
+    ProactiveConfig, ResolvedAgyModelConfig, SecretScrubber, ThreadId, TurnId,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -86,6 +86,7 @@ pub struct StepRequest {
     pub attachments: Vec<HarnessAttachment>,
     pub external_conversation_id: Option<String>,
     pub model_override: Option<String>,
+    pub effort_override: Option<String>,
     pub timeout_secs: u64,
     pub scratch_cwd: PathBuf,
     pub capability_mask: CapabilityMask,
@@ -237,18 +238,31 @@ pub struct HarnessRouter {
     primary: HarnessKind,
     fallback: HarnessKind,
     config: HarnessConfig,
+    chat_agy_model: ResolvedAgyModelConfig,
+    proactive_agy_model: ResolvedAgyModelConfig,
     backends: HashMap<HarnessKind, Arc<dyn AgentHarness>>,
     role_backends: HashMap<(HarnessRole, HarnessKind), Arc<dyn AgentHarness>>,
+    proactive_backends: HashMap<HarnessKind, Arc<dyn AgentHarness>>,
     limits: GlobalConcurrencyLimits,
 }
 
 impl HarnessRouter {
     pub fn from_config(cfg: &HarnessConfig, scrubber: Arc<SecretScrubber>) -> Self {
+        Self::from_config_with_proactive(cfg, &ProactiveConfig::default(), scrubber)
+    }
+
+    pub fn from_config_with_proactive(
+        cfg: &HarnessConfig,
+        proactive: &ProactiveConfig,
+        scrubber: Arc<SecretScrubber>,
+    ) -> Self {
         let mut role_backends: HashMap<(HarnessRole, HarnessKind), Arc<dyn AgentHarness>> =
             HashMap::new();
         for role in HarnessRole::ALL {
             let policy = HarnessPolicy::from_config(cfg, role);
-            for (kind, backend) in build_backends_for_policy(cfg, &scrubber, policy) {
+            for (kind, backend) in
+                build_backends_for_policy(cfg, &scrubber, policy, &cfg.agy_model, &cfg.agy_effort)
+            {
                 role_backends.insert((role, kind), backend);
             }
         }
@@ -266,18 +280,54 @@ impl HarnessRouter {
             }
         }
 
+        let chat_agy_model = cfg.resolve_chat_agy_model();
+        let proactive_agy_model = proactive.resolve_agy_model(cfg);
+        let proactive_policy = HarnessPolicy::from_config(cfg, HarnessRole::Background);
+        let proactive_backends: HashMap<HarnessKind, Arc<dyn AgentHarness>> =
+            build_backends_for_policy(
+                cfg,
+                &scrubber,
+                proactive_policy,
+                &proactive_agy_model.agy_model,
+                &proactive_agy_model.agy_effort,
+            )
+            .into_iter()
+            .collect();
+
         Self {
             primary: cfg.primary,
             fallback: cfg.fallback,
             config: cfg.clone(),
+            chat_agy_model,
+            proactive_agy_model,
             backends,
             role_backends,
+            proactive_backends,
             limits: GlobalConcurrencyLimits::new(),
         }
     }
 
     pub fn primary_kind(&self) -> HarnessKind {
         self.primary
+    }
+
+    pub fn chat_agy_model(&self) -> &ResolvedAgyModelConfig {
+        &self.chat_agy_model
+    }
+
+    pub fn proactive_agy_model(&self) -> &ResolvedAgyModelConfig {
+        &self.proactive_agy_model
+    }
+
+    /// Applies `[proactive]` `agy_model` and `agy_effort` overrides onto a `StepRequest`
+    /// without mutating interactive chat's model or effort settings.
+    pub fn apply_proactive_overrides(&self, req: &mut StepRequest) {
+        if let Some(ref model) = self.proactive_agy_model.agy_model {
+            req.model_override = Some(model.clone());
+        }
+        if let Some(ref effort) = self.proactive_agy_model.agy_effort {
+            req.effort_override = Some(effort.clone());
+        }
     }
 
     pub fn execution_mode(&self) -> HarnessExecutionMode {
@@ -325,12 +375,20 @@ impl HarnessRouter {
             .or_else(|| self.backends.get(&kind).cloned())
     }
 
+    pub fn get_proactive(&self, kind: HarnessKind) -> Option<Arc<dyn AgentHarness>> {
+        self.proactive_backends
+            .get(&kind)
+            .cloned()
+            .or_else(|| self.get_for_role(HarnessRole::Background, kind))
+    }
+
     /// Registers or replaces a harness backend implementation for a given `HarnessKind` across all roles.
     pub fn register_backend(&mut self, kind: HarnessKind, backend: Arc<dyn AgentHarness>) {
         self.backends.insert(kind, backend.clone());
         for role in HarnessRole::ALL {
             self.role_backends.insert((role, kind), backend.clone());
         }
+        self.proactive_backends.insert(kind, backend);
     }
 
     pub fn resolve(
@@ -355,6 +413,22 @@ impl HarnessRouter {
         Err(HarnessError::NotConfigured(target))
     }
 
+    /// Resolves the proactive backend (configured with `[proactive]` `agy_model`/`agy_effort`
+    /// overrides and `HarnessRole::Background` policy), leaving interactive chat unaffected.
+    pub fn resolve_proactive(
+        &self,
+        requested: Option<HarnessKind>,
+    ) -> Result<Arc<dyn AgentHarness>, HarnessError> {
+        let target = requested.unwrap_or(self.primary);
+        if let Some(h) = self.get_proactive(target) {
+            return Ok(h);
+        }
+        if let Some(h) = self.get_proactive(self.fallback) {
+            return Ok(h);
+        }
+        Err(HarnessError::NotConfigured(target))
+    }
+
     pub fn available_kinds(&self) -> Vec<HarnessKind> {
         let mut kinds: Vec<HarnessKind> = self.backends.keys().copied().collect();
         kinds.sort_by_key(|k| k.as_str());
@@ -366,14 +440,16 @@ fn build_backends_for_policy(
     cfg: &HarnessConfig,
     scrubber: &Arc<SecretScrubber>,
     policy: HarnessPolicy,
+    agy_model: &Option<String>,
+    agy_effort: &Option<String>,
 ) -> Vec<(HarnessKind, Arc<dyn AgentHarness>)> {
     vec![
         (
             HarnessKind::AgyStreamJson,
             Arc::new(AgyStreamJsonHarness::with_policy(
                 cfg.agy_bin.clone(),
-                cfg.agy_model.clone(),
-                cfg.agy_effort.clone(),
+                agy_model.clone(),
+                agy_effort.clone(),
                 scrubber.clone(),
                 policy.clone(),
             )),
@@ -465,6 +541,7 @@ mod tests {
             attachments: Vec::new(),
             external_conversation_id: None,
             model_override: None,
+            effort_override: None,
             timeout_secs: 10,
             scratch_cwd: tmp.path().to_path_buf(),
             capability_mask: CapabilityMask::READ_ONLY,
@@ -629,6 +706,7 @@ mod tests {
             attachments: Vec::new(),
             external_conversation_id: None,
             model_override: None,
+            effort_override: None,
             timeout_secs: 10,
             scratch_cwd: tmp.path().to_path_buf(),
             capability_mask: CapabilityMask::READ_ONLY,
@@ -729,6 +807,7 @@ log.close()
             attachments: Vec::new(),
             external_conversation_id: None,
             model_override: None,
+            effort_override: None,
             timeout_secs: 15,
             scratch_cwd: tmp.path().to_path_buf(),
             capability_mask: CapabilityMask::READ_ONLY,
@@ -792,5 +871,112 @@ log.close()
         assert_eq!(lines2[1]["r2"]["result"]["outcome"]["optionId"], "reject-1");
         assert_eq!(lines2[1]["r3"]["result"]["outcome"]["outcome"], "selected");
         assert_eq!(lines2[1]["r3"]["result"]["outcome"]["optionId"], "reject-1");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn proactive_router_uses_proactive_model_and_effort_while_chat_keeps_harness_values() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempdir().unwrap();
+        let argv_chat = tmp.path().join("argv-chat.txt");
+        let argv_pro = tmp.path().join("argv-pro.txt");
+        let argv_out = tmp.path().join("argv-current.txt");
+        let fake_agy = tmp.path().join("fake-agy-model.sh");
+        std::fs::write(
+            &fake_agy,
+            format!(
+                "#!/usr/bin/env sh\n\
+                 printf '%s\\n' \"$@\" > \"{}\"\n\
+                 printf '{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"ok\"}}}}\\n'\n",
+                argv_out.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let hcfg = HarnessConfig {
+            agy_bin: fake_agy.to_string_lossy().into_owned(),
+            agy_model: Some("gemini-4-neon-xhigh".into()),
+            agy_effort: Some("xhigh".into()),
+            ..Default::default()
+        };
+        let pcfg = ProactiveConfig {
+            agy_model: Some("gemini-helium-medium".into()),
+            agy_effort: Some("medium".into()),
+            ..Default::default()
+        };
+
+        let router = HarnessRouter::from_config_with_proactive(
+            &hcfg,
+            &pcfg,
+            Arc::new(SecretScrubber::new()),
+        );
+        assert_eq!(
+            router.chat_agy_model().agy_model.as_deref(),
+            Some("gemini-4-neon-xhigh")
+        );
+        assert_eq!(router.chat_agy_model().agy_effort.as_deref(), Some("xhigh"));
+        assert_eq!(
+            router.proactive_agy_model().agy_model.as_deref(),
+            Some("gemini-helium-medium")
+        );
+        assert_eq!(
+            router.proactive_agy_model().agy_effort.as_deref(),
+            Some("medium")
+        );
+
+        let base_req = StepRequest {
+            thread_id: ThreadId::from_parts(4, 1),
+            turn_id: TurnId::from_parts(4, 2),
+            tier: ModelTier::T1Balanced,
+            system_prompt: "sys".into(),
+            compiled_prompt: "hi".into(),
+            user_message: "hi".into(),
+            attachments: Vec::new(),
+            external_conversation_id: None,
+            model_override: None,
+            effort_override: None,
+            timeout_secs: 10,
+            scratch_cwd: tmp.path().to_path_buf(),
+            capability_mask: CapabilityMask::READ_ONLY,
+        };
+
+        // Chat backend MUST invoke agy with Neon xhigh.
+        let chat_backend = router.resolve(Some(HarnessKind::AgyStreamJson)).unwrap();
+        let (tx1, _rx1) = mpsc::channel(8);
+        let u1 = chat_backend
+            .execute_step(base_req.clone(), tx1, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(u1.model, "gemini-4-neon-xhigh");
+        std::fs::copy(&argv_out, &argv_chat).unwrap();
+        let chat_args = std::fs::read_to_string(&argv_chat).unwrap();
+        assert!(chat_args.contains("--model\ngemini-4-neon-xhigh"));
+        assert!(chat_args.contains("--effort\nxhigh"));
+
+        // Proactive backend MUST invoke agy with Helium medium.
+        let pro_backend = router
+            .resolve_proactive(Some(HarnessKind::AgyStreamJson))
+            .unwrap();
+        let (tx2, _rx2) = mpsc::channel(8);
+        let u2 = pro_backend
+            .execute_step(base_req.clone(), tx2, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(u2.model, "gemini-helium-medium");
+        std::fs::copy(&argv_out, &argv_pro).unwrap();
+        let pro_args = std::fs::read_to_string(&argv_pro).unwrap();
+        assert!(pro_args.contains("--model\ngemini-helium-medium"));
+        assert!(pro_args.contains("--effort\nmedium"));
+
+        // Per-request apply_proactive_overrides also works on a base StepRequest.
+        let mut req_override = base_req;
+        router.apply_proactive_overrides(&mut req_override);
+        assert_eq!(
+            req_override.model_override.as_deref(),
+            Some("gemini-helium-medium")
+        );
+        assert_eq!(req_override.effort_override.as_deref(), Some("medium"));
     }
 }
