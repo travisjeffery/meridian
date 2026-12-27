@@ -62,7 +62,11 @@ ProtectHostname=yes
 LockPersonality=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
-RestrictNamespaces=yes
+# agy's --sandbox creates user, mount, pid, and uts namespaces. RestrictNamespaces=yes makes
+# that fail with EPERM ("Terminal sandbox unavailable"), so proceed-in-sandbox treats every
+# command as unsandboxed and headless print mode soft-denies it, cancelling the turn with an
+# empty reply. Allow only the namespace types the agy sandbox needs; the rest stay restricted.
+RestrictNamespaces=user mnt pid uts
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 SystemCallArchitectures=native
 UMask=0077
