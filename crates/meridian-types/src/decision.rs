@@ -117,6 +117,12 @@ pub struct DecisionReference {
     pub head_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_reason: Option<String>,
 }
 
 /// A single concrete choice on an Inbox decision card.
@@ -188,6 +194,27 @@ pub struct DecisionCardPayload {
     pub already_answered_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_delivery: Option<DecisionDeliveryRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub followup: Option<DecisionFollowupView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionFollowupView {
+    pub status: String,
+    pub task_id: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub pending: bool,
 }
 
 /// Cached Helium-derived option suggestions keyed by `content_hash`.

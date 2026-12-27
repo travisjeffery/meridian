@@ -202,7 +202,7 @@ pub fn parse_quartermaster_task_decision(
     } else if is_quartermaster_status_answerable(&status) {
         let effect = if any_external_write {
             format!(
-                "Records your answer on {task_id}; does not approve/comment on GitHub or dispatch a worker without approval."
+                "Records your answer on {task_id}; does not approve or comment on GitHub. If no worker is running, Meridian then stages a dispatch approval on this card so a worker can carry out your answer."
             )
         } else {
             format!("Records your answer note on Quartermaster task {task_id}.")
@@ -258,6 +258,7 @@ pub fn parse_quartermaster_task_decision(
         deriving_options: false,
         already_answered_note,
         last_delivery: None,
+        followup: None,
     })
 }
 
@@ -320,6 +321,7 @@ pub fn parse_quartermaster_decision_row(dec_json: &Value) -> Option<DecisionCard
         deriving_options: false,
         already_answered_note: None,
         last_delivery: None,
+        followup: None,
     })
 }
 
@@ -477,6 +479,7 @@ pub fn build_fallback_decision_payload(
         deriving_options: false,
         already_answered_note: None,
         last_delivery: None,
+        followup: None,
     }
 }
 
@@ -754,7 +757,7 @@ pub fn apply_derived_options(card: &mut DecisionCardPayload, derived: &DerivedDe
         match (&card.delivery_mode, card.delivery_target.as_deref()) {
             (DecisionDeliveryMode::QmTaskNote, Some(tid)) => {
                 card.delivery_effect = format!(
-                    "Records your answer on {tid}; does not approve/comment on GitHub or dispatch a worker without approval."
+                    "Records your answer on {tid}; does not approve or comment on GitHub. If no worker is running, Meridian then stages a dispatch approval on this card so a worker can carry out your answer."
                 );
             }
             (DecisionDeliveryMode::QmDecision, Some(did)) => {
@@ -1460,6 +1463,9 @@ fn parse_reference_line(bullet: &str) -> Option<DecisionReference> {
             url: Some(url.to_string()),
             head_sha,
             summary,
+            live_state: None,
+            live_head_sha: None,
+            stale_reason: None,
         });
     }
 
@@ -1523,6 +1529,9 @@ fn build_github_pr_reference(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| clip_chars(s, MAX_REF_SUMMARY_CHARS)),
+        live_state: None,
+        live_head_sha: None,
+        stale_reason: None,
     })
 }
 
@@ -1818,7 +1827,7 @@ mod tests {
         assert_eq!(card.delivery_target.as_deref(), Some("t-miwc1n"));
         assert!(
             card.delivery_effect
-                .contains("does not approve/comment on GitHub")
+                .contains("does not approve or comment on GitHub")
         );
     }
 

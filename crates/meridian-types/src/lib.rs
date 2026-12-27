@@ -52,8 +52,8 @@ pub use dag::{
 };
 pub use decision::{
     DecisionCardPayload, DecisionChoice, DecisionDeliveryMode, DecisionDeliveryRecord,
-    DecisionDeliveryStatus, DecisionOptionSource, DecisionReference, DerivedDecisionOptions,
-    RecommendationSource,
+    DecisionDeliveryStatus, DecisionFollowupView, DecisionOptionSource, DecisionReference,
+    DerivedDecisionOptions, RecommendationSource,
 };
 pub use events::{EventActor, EventEnvelope, EventPayload, SecurityLayer, ThreadTitleSource};
 pub use fsm::{ApprovalState, OutboxState, ToolState, TurnState, WorkerState};

@@ -1194,3 +1194,316 @@ async fn watch_poll_cache_keeps_open_qm_decision_routing() {
     assert_eq!(n["decision"]["delivery_target"], "dec-a1b2c3d4e5f6");
     rt.shutdown().await;
 }
+
+#[cfg(unix)]
+fn write_stub_gh(dir: &Path, log: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let script_path = dir.join("stub-gh");
+    let script = format!(
+        r#"#!/usr/bin/env sh
+printf '%s\n' "$*" >> "{log}"
+case "$*" in
+  *pulls/19546*) printf 'closed\ttrue\t140a29220a19956503d2605ae0f54de838761fea\n' ;;
+  *pulls/19551*) printf 'open\tfalse\tffffffffffffffffffffffffffffffffffffffff\n' ;;
+  *pulls/19529*) printf 'open\tfalse\t1f6aafc1302163912673a8f1385259f47136e73a\n' ;;
+  *) exit 1 ;;
+esac
+"#,
+        log = log.display()
+    );
+    std::fs::write(&script_path, script).unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script_path
+}
+
+#[cfg(unix)]
+async fn spawn_inbox(dir: &Path, stub: &Path) -> (RuntimeHandle, axum::Router) {
+    let cfg = make_cfg(dir, stub);
+    let storage = Storage::open(&cfg.data_dir).unwrap();
+    let mcp = McpMuxClient::from_config(&cfg.mcp).unwrap();
+    let rt = RuntimeHandle::spawn(cfg, storage, mcp, Arc::new(SecretScrubber::new())).unwrap();
+    let app = build_router(AppState::new(rt.clone()));
+    (rt, app)
+}
+
+#[cfg(unix)]
+async fn seed_qm(rt: &RuntimeHandle, tid: &str) {
+    let t0 = runtime::now_ms();
+    rt.emit_notification_with_meta(
+        NotificationUrgency::P1Action,
+        "watch:catchup",
+        &format!("Needs Attention: {tid}"),
+        &format!("Quartermaster task {tid} needs your attention"),
+        Some("/inbox".into()),
+        &format!("watch:quartermaster:{tid}:needs_attention"),
+        false,
+        t0,
+        NotificationMeta {
+            target_key: Some(format!("quartermaster:{tid}")),
+            target_kind: Some("quartermaster".into()),
+            target_id: Some(tid.into()),
+            watch_id: None,
+            metadata_json: Some("{}".into()),
+            initial_triage_state: None,
+        },
+    )
+    .await;
+}
+
+#[cfg(unix)]
+async fn get_active(app: &axum::Router) -> Value {
+    read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/notifications?state=active")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await
+}
+
+#[cfg(unix)]
+async fn answer(app: &axum::Router, id: &str, body: &str) -> Value {
+    read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/notifications/{id}/answer"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await
+}
+
+#[cfg(unix)]
+fn count_cmd(log: &Path, cmd: &str) -> usize {
+    read_argv_log(log)
+        .into_iter()
+        .filter(|a| a.first().map(String::as_str) == Some(cmd))
+        .count()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn answer_stages_dispatch_approval_keeps_card_visible_and_is_idempotent() {
+    let dir = tempdir().unwrap();
+    let argv_log = dir.path().join("argv.log");
+    let stub = write_stub_qm_script(dir.path(), &argv_log, None);
+    let (rt, app) = spawn_inbox(dir.path(), &stub).await;
+    seed_qm(&rt, "t-miwc1n").await;
+
+    let list = get_active(&app).await;
+    let card = list["notifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["target_id"] == "t-miwc1n")
+        .unwrap()
+        .clone();
+    let id = card["notification_id"].as_str().unwrap().to_string();
+    let detail = card["decision"]["options"][0]["detail"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        detail.contains("once"),
+        "condition must remain on the option: {detail}"
+    );
+    assert!(
+        detail.contains("only if"),
+        "condition must remain on the option: {detail}"
+    );
+
+    let answered = answer(&app, &id, r#"{"option_id":"1"}"#).await;
+    assert_eq!(answered["delivery_status"], "delivered");
+    assert_eq!(count_cmd(&argv_log, "note"), 1);
+    assert_eq!(
+        count_cmd(&argv_log, "dispatch"),
+        0,
+        "dispatch must stay behind approval"
+    );
+
+    let list = get_active(&app).await;
+    let shown = list["notifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["notification_id"] == id.as_str())
+        .expect("answered card stays visible while dispatch approval is pending");
+    let fu = &shown["decision"]["followup"];
+    assert_eq!(fu["status"], "awaiting_dispatch_approval");
+    assert_eq!(fu["task_id"], "t-miwc1n");
+    let intent_id = fu["intent_id"].as_str().unwrap().to_string();
+    let hash = fu["payload_blake3"].as_str().unwrap().to_string();
+    let rev = fu["revision"].as_u64().unwrap();
+
+    // Double submit does not write another note or stage another dispatch.
+    let dup = answer(&app, &id, r#"{"option_id":"1"}"#).await;
+    assert_eq!(dup["already_delivered"], true);
+    assert_eq!(count_cmd(&argv_log, "note"), 1);
+    let pending = rt
+        .storage()
+        .list_outbox_intents(None)
+        .unwrap()
+        .into_iter()
+        .filter(|i| i.server == "quartermaster" && i.tool_name == "dispatch")
+        .count();
+    assert_eq!(pending, 1);
+
+    let approve = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/approvals/{intent_id}/approve"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"expected_payload_blake3":"{hash}","revision":{rev}}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(approve.status(), StatusCode::OK);
+
+    let mut dispatched = 0;
+    for _ in 0..50 {
+        dispatched = count_cmd(&argv_log, "dispatch");
+        if dispatched > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(dispatched, 1, "approved follow-up dispatch executes once");
+
+    let mut status = String::new();
+    for _ in 0..50 {
+        let list = get_active(&app).await;
+        status = list["notifications"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["notification_id"] == id.as_str())
+            .map(|n| {
+                n["decision"]["followup"]["status"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .unwrap_or_default();
+        if status == "working" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(status, "working");
+    rt.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn previously_answered_items_are_not_dispatched_on_startup_or_list() {
+    let dir = tempdir().unwrap();
+    let argv_log = dir.path().join("argv.log");
+    let stub = write_stub_qm_script(dir.path(), &argv_log, None);
+    let (rt, app) = spawn_inbox(dir.path(), &stub).await;
+    seed_qm(&rt, "t-946b2d").await;
+    let list = get_active(&app).await;
+    let id = list["notifications"][0]["notification_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Simulate an answer recorded before this feature: resolved, with no follow-up row.
+    let conn = Connection::open(dir.path().join("meridian.db")).unwrap();
+    conn.execute(
+        "UPDATE notifications_log SET triage_state = 'resolved' WHERE notification_id = ?1",
+        params![id],
+    )
+    .unwrap();
+    drop(conn);
+    rt.shutdown().await;
+
+    let (rt, app) = spawn_inbox(dir.path(), &stub).await;
+    let list = get_active(&app).await;
+    assert!(
+        list["notifications"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|n| n["notification_id"] != id.as_str()),
+        "previously answered item must stay resolved"
+    );
+    assert_eq!(count_cmd(&argv_log, "dispatch"), 0);
+    let staged = rt
+        .storage()
+        .list_outbox_intents(None)
+        .unwrap()
+        .into_iter()
+        .filter(|i| i.tool_name == "dispatch")
+        .count();
+    assert_eq!(staged, 0, "no retroactive dispatch approval");
+    assert!(rt.storage().list_decision_followups().unwrap().is_empty());
+    rt.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn github_pr_state_is_shown_and_cached_before_answering() {
+    let dir = tempdir().unwrap();
+    let argv_log = dir.path().join("argv.log");
+    let gh_log = dir.path().join("gh.log");
+    let stub = write_stub_qm_script(dir.path(), &argv_log, None);
+    let gh = write_stub_gh(dir.path(), &gh_log);
+    unsafe {
+        std::env::set_var("MERIDIAN_GH_BIN", &gh);
+        std::env::set_var("MERIDIAN_GITHUB_LOOKUPS", "1");
+    }
+    let (rt, app) = spawn_inbox(dir.path(), &stub).await;
+    seed_qm(&rt, "t-946b2d").await;
+    seed_qm(&rt, "t-miwc1n").await;
+    let list = get_active(&app).await;
+    let n946 = list["notifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["target_id"] == "t-946b2d")
+        .unwrap();
+    let stale = n946["decision"]["references"][0]["stale_reason"]
+        .as_str()
+        .unwrap_or("");
+    assert!(stale.contains("already merged"), "{stale}");
+    let nmi = list["notifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["target_id"] == "t-miwc1n")
+        .unwrap();
+    let refs = nmi["decision"]["references"].as_array().unwrap();
+    let changed = refs
+        .iter()
+        .find(|r| r["label"].as_str().unwrap_or("").ends_with("#19551"))
+        .unwrap();
+    assert!(
+        changed["stale_reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("head changed"),
+        "{changed}"
+    );
+    let conn = Connection::open(dir.path().join("meridian.db")).unwrap();
+    let cached: i64 = conn
+        .query_row("SELECT COUNT(*) FROM github_pr_state_cache", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(cached >= 3, "GitHub lookups are cached, got {cached}");
+    rt.shutdown().await;
+}

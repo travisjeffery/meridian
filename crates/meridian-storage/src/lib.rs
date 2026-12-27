@@ -51,6 +51,8 @@ const NOTIFICATION_TRIAGE_SCHEMA_SQL: &str =
 const THREAD_TITLE_SOURCE_SCHEMA_SQL: &str =
     include_str!("../../../migrations/0009_thread_title_source.sql");
 const DECISION_INBOX_SCHEMA_SQL: &str = include_str!("../../../migrations/0010_decision_inbox.sql");
+const DECISION_FOLLOWUPS_SCHEMA_SQL: &str =
+    include_str!("../../../migrations/0011_decision_followups.sql");
 const READER_POOL_SIZE: usize = 8;
 
 const NOTIFICATION_SELECT_SQL: &str =
@@ -1268,6 +1270,110 @@ impl Storage {
             }
             Ok(out)
         })
+    }
+
+    pub fn upsert_decision_followup(&self, row: &DecisionFollowupRow) -> Result<(), StorageError> {
+        let conn = self.writer.lock().expect("writer mutex poisoned");
+        conn.execute(
+            "INSERT INTO decision_answer_followups
+                (notification_id, task_id, status, intent_id, error_text, answer_text, dismissed, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(notification_id) DO UPDATE SET
+                task_id = excluded.task_id,
+                status = excluded.status,
+                intent_id = excluded.intent_id,
+                error_text = excluded.error_text,
+                answer_text = excluded.answer_text,
+                dismissed = excluded.dismissed,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                row.notification_id,
+                row.task_id,
+                row.status,
+                row.intent_id,
+                row.error_text,
+                row.answer_text,
+                row.dismissed as i64,
+                row.created_at_ms,
+                row.updated_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_decision_followup(
+        &self,
+        notification_id: &str,
+    ) -> Result<Option<DecisionFollowupRow>, StorageError> {
+        self.with_reader(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT notification_id, task_id, status, intent_id, error_text, answer_text, dismissed, created_at_ms, updated_at_ms
+                     FROM decision_answer_followups WHERE notification_id = ?1",
+                    params![notification_id],
+                    read_followup_row,
+                )
+                .optional()?;
+            Ok(row)
+        })
+    }
+
+    pub fn list_decision_followups(&self) -> Result<Vec<DecisionFollowupRow>, StorageError> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT notification_id, task_id, status, intent_id, error_text, answer_text, dismissed, created_at_ms, updated_at_ms
+                 FROM decision_answer_followups ORDER BY created_at_ms ASC",
+            )?;
+            let rows = stmt
+                .query_map([], read_followup_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn get_github_pr_state_cache(
+        &self,
+        pr_key: &str,
+    ) -> Result<Option<GithubPrStateCacheRow>, StorageError> {
+        self.with_reader(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT state, merged, head_sha, fetched_at_ms FROM github_pr_state_cache WHERE pr_key = ?1",
+                    params![pr_key],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)? != 0,
+                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, i64>(3)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            Ok(row)
+        })
+    }
+
+    pub fn put_github_pr_state_cache(
+        &self,
+        pr_key: &str,
+        state: &str,
+        merged: bool,
+        head_sha: Option<&str>,
+        fetched_at_ms: i64,
+    ) -> Result<(), StorageError> {
+        let conn = self.writer.lock().expect("writer mutex poisoned");
+        conn.execute(
+            "INSERT INTO github_pr_state_cache (pr_key, state, merged, head_sha, fetched_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(pr_key) DO UPDATE SET
+                state = excluded.state,
+                merged = excluded.merged,
+                head_sha = excluded.head_sha,
+                fetched_at_ms = excluded.fetched_at_ms",
+            params![pr_key, state, merged as i64, head_sha, fetched_at_ms],
+        )?;
+        Ok(())
     }
 
     pub fn get_notification(
@@ -4011,6 +4117,21 @@ fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
             [],
         )?;
     }
+    let has_v11: bool = conn
+        .query_row(
+            "SELECT 1 FROM schema_migrations WHERE version = 11",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if !has_v11 {
+        conn.execute_batch(DECISION_FOLLOWUPS_SCHEMA_SQL)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (11, 0)",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -6500,7 +6621,7 @@ mod tests {
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
-            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
         }
 
         // 2. Existing DB stuck at version 5 upgrades cleanly through versions 6 and 7.
@@ -6539,7 +6660,7 @@ mod tests {
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
-            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
 
             // Idempotent re-run of run_migrations + SQL batch succeeds cleanly.
             run_migrations(&conn).unwrap();
@@ -6729,7 +6850,7 @@ mod tests {
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
-            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
         }
 
         // 2. Existing v7 DB with legacy notifications upgrades cleanly and backfills targets & last_seen_at.
@@ -7095,3 +7216,34 @@ mod tests {
         assert_eq!(kernel.canonical_hash(), hydrated.canonical_hash());
     }
 }
+
+/// Operational follow-up row for a Decision Inbox answer (migration 0011).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecisionFollowupRow {
+    pub notification_id: String,
+    pub task_id: String,
+    pub status: String,
+    pub intent_id: Option<String>,
+    pub error_text: Option<String>,
+    pub answer_text: Option<String>,
+    pub dismissed: bool,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+fn read_followup_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DecisionFollowupRow> {
+    Ok(DecisionFollowupRow {
+        notification_id: r.get(0)?,
+        task_id: r.get(1)?,
+        status: r.get(2)?,
+        intent_id: r.get(3)?,
+        error_text: r.get(4)?,
+        answer_text: r.get(5)?,
+        dismissed: r.get::<_, i64>(6)? != 0,
+        created_at_ms: r.get(7)?,
+        updated_at_ms: r.get(8)?,
+    })
+}
+
+/// Cached read-only GitHub PR state: (state, merged, head_sha, fetched_at_ms).
+pub type GithubPrStateCacheRow = (String, bool, Option<String>, i64);
