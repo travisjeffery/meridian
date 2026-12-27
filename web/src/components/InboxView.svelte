@@ -73,6 +73,7 @@
   }: Props = $props();
 
   let filter = $state<'pending' | 'all' | 'dead_lettered'>('pending');
+  let approvalsToolsOpen = $state(false);
   let editingId = $state<string | null>(null);
   let editJsonText = $state('');
   let editNote = $state('');
@@ -100,6 +101,18 @@
   } | null>(null);
 
   const activeLeases = $derived(leases.filter((l) => !l.revoked));
+  const pendingApprovalCount = $derived(
+    approvals.filter((a) => a.approval_state === 'pending_review').length,
+  );
+  const ambiguousApprovalCount = $derived(
+    approvals.filter((a) => a.outbox_state === 'dead_lettered').length,
+  );
+  // Approvals that need a human stay prominent. Otherwise the approvals filters,
+  // the empty approvals panel, Passkey and Push Alerts collapse into one secondary row.
+  const approvalsNeedAttention = $derived(
+    pendingApprovalCount > 0 || ambiguousApprovalCount > 0 || activeLeases.length > 0,
+  );
+  const approvalsToolsVisible = $derived(approvalsNeedAttention || approvalsToolsOpen);
 
   const optimisticHiddenCount = $derived(
     alertFilter === 'active'
@@ -491,7 +504,7 @@
       feedback = {
         tone: 'ok',
         text: res.staged_for_approval
-          ? `Staged BLAKE3 approval draft for ${note.target_id} at the top of Inbox.`
+          ? `Staged an approval draft for ${note.target_id}; review it under Approvals.`
           : `Dispatched Quartermaster task ${note.target_id}.`,
       };
       await onRefresh();
@@ -1026,8 +1039,30 @@
 <svelte:window onkeydown={handleWindowKeydown} />
 
 <div class="mx-auto flex w-full max-w-3xl flex-col gap-3 py-4" data-testid="inbox-view">
-  <!-- Compact controls & WebAuthn / Web Push status -->
-  <div class="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-800/80 bg-raised p-3">
+  <!-- Approvals controls & WebAuthn / Web Push status (secondary when nothing is pending) -->
+  {#if !approvalsToolsVisible}
+    <div
+      data-testid="inbox-approvals-secondary"
+      class="order-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800/70 bg-raised/60 px-3 py-1.5"
+    >
+      <span class="text-[11.5px] text-slate-400">
+        Approvals · {pendingApprovalCount} pending{#if approvals.length > 0} · {approvals.length} total{/if}
+      </span>
+      <button
+        type="button"
+        data-testid="inbox-approvals-tools-toggle"
+        aria-expanded="false"
+        class="touch-target rounded-lg border border-slate-700/80 bg-slate-900/60 px-2.5 text-[11.5px] font-medium text-slate-300 hover:border-teal-400/60"
+        onclick={() => (approvalsToolsOpen = true)}
+      >
+        Approvals &amp; alerts ▸
+      </button>
+    </div>
+  {:else}
+  <div
+    data-testid="inbox-approvals-controls"
+    class="order-2 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-800/80 bg-raised p-3"
+  >
     <div class="flex flex-wrap items-center gap-1.5">
       <button
         type="button"
@@ -1089,13 +1124,25 @@
         </button>
       {/if}
     </div>
+    {#if !approvalsNeedAttention}
+      <button
+        type="button"
+        data-testid="inbox-approvals-tools-toggle"
+        aria-expanded="true"
+        class="touch-target rounded-lg border border-slate-700/80 px-2.5 text-[11.5px] text-slate-400"
+        onclick={() => (approvalsToolsOpen = false)}
+      >
+        Hide
+      </button>
+    {/if}
   </div>
+  {/if}
 
   {#if feedback}
     <div
       role="status"
       data-testid="inbox-feedback"
-      class="flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs {feedback.tone === 'ok'
+      class="order-0 flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs {feedback.tone === 'ok'
         ? 'border-teal-500/40 bg-teal-500/10 text-teal-200'
         : 'border-rose-500/40 bg-rose-500/10 text-rose-200'}"
     >
@@ -1117,13 +1164,33 @@
   {/if}
 
   {#if filteredApprovals.length === 0}
-    <div class="rounded-2xl border border-slate-800/80 bg-raised/80 p-6 text-center space-y-1.5">
-      <div class="text-sm font-semibold text-slate-200">Inbox Clear</div>
-      <p class="text-xs text-slate-400">
-        All external writes (`W2_WriteExternal`) stage a BLAKE3 payload-bound draft here before executing.
-      </p>
-    </div>
+    {#if approvalsToolsOpen && !approvalsNeedAttention}
+      <div
+        data-testid="inbox-approvals-empty"
+        class="order-2 rounded-xl border border-slate-800/70 bg-raised/60 px-3 py-2 text-center text-[11.5px] text-slate-400"
+      >
+        No approvals waiting.
+      </div>
+    {:else if approvalsNeedAttention}
+      <div
+        data-testid="inbox-approvals-empty"
+        class="order-2 rounded-2xl border border-slate-800/80 bg-raised/80 p-4 text-center text-xs text-slate-400"
+      >
+        No approvals match this filter.
+      </div>
+    {:else if resolvedCounts.active === 0 && alertCards.length === 0}
+      <div
+        data-testid="inbox-approvals-empty"
+        class="order-2 rounded-2xl border border-slate-800/80 bg-raised/80 p-6 text-center space-y-1.5"
+      >
+        <div class="text-sm font-semibold text-slate-200">Inbox Clear</div>
+        <p class="text-xs text-slate-400">
+          No decisions or approvals are waiting. External actions are staged here for your approval before they run.
+        </p>
+      </div>
+    {/if}
   {:else}
+  <div class="order-2 space-y-3">
     {#each filteredApprovals as item (item.intent_id)}
       <article
         data-testid="approval-card"
@@ -1151,7 +1218,7 @@
                 </span>
               {:else}
                 <span class="rounded-md border border-slate-700 bg-slate-800/80 px-2 py-0.5 text-[11px] text-slate-300">
-                  Standard W2
+                  Standard
                 </span>
               {/if}
             </div>
@@ -1194,7 +1261,7 @@
               for="edit-payload-{item.intent_id}"
               class="block text-[11px] uppercase tracking-wider text-teal-300"
             >
-              Edit Canonical JSON Payload (recomputes BLAKE3 &amp; bumps revision)
+              Edit JSON payload (saving bumps the revision)
             </label>
             <textarea
               id="edit-payload-{item.intent_id}"
@@ -1356,13 +1423,14 @@
         {/if}
       </article>
     {/each}
+  </div>
   {/if}
 
   <!-- Actionable Decision Inbox Cards & Watch Notices -->
   {#if totalAlertCount > 0 || notifications.length > 0 || alertFilter !== 'active'}
     <section
       data-testid="inbox-notifications-section"
-      class="w-full max-w-full rounded-2xl border border-slate-800/80 bg-raised p-3.5 space-y-3"
+      class="order-1 w-full max-w-full rounded-2xl border border-slate-800/80 bg-raised p-3.5 space-y-3"
     >
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="min-w-0">
@@ -1370,7 +1438,7 @@
             Needs Attention &amp; Decisions ({alertCards.length})
           </div>
           <div class="text-[11px] text-slate-400">
-            One-tap decisions &amp; inline replies · auto-reconciles when targets clear
+            One-tap decisions &amp; inline replies · clears itself when the task is resolved
           </div>
           {#if alertFilter === 'active' && activeAlertCards.length > 0}
             <div
@@ -1497,7 +1565,7 @@
   <!-- Weekly Reflector Self-Improvement Proposals (Inbox-Gated Promotion) -->
   <section
     data-testid="reflector-proposals-section"
-    class="rounded-2xl border border-slate-800/80 bg-raised p-3.5 space-y-3"
+    class="order-3 rounded-2xl border border-slate-800/80 bg-raised p-3.5 space-y-3"
   >
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="min-w-0">
