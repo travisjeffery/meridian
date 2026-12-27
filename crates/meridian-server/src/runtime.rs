@@ -3889,6 +3889,31 @@ impl RuntimeActor {
                     };
 
                     let clean_text = scrubber.scrub(&usage.full_text);
+                    if clean_text.trim().is_empty() {
+                        // Defense in depth: never persist a blank assistant message for a
+                        // harness step that returned no text (even with exit code 0).
+                        error!(
+                            harness = ?usage.harness,
+                            model = %usage.model,
+                            output_tokens = usage.output_tokens,
+                            "harness step returned an empty assistant response"
+                        );
+                        let _ = data_tx
+                            .send(DataCommand::Step {
+                                input: KernelInput::LlmStepFailed {
+                                    thread_id,
+                                    turn_id,
+                                    error: format!(
+                                        "The assistant harness ({:?}, {}) returned an empty response ({} output tokens) and no reply text was saved.",
+                                        usage.harness, usage.model, usage.output_tokens
+                                    ),
+                                },
+                                tool_error_kind: None,
+                                reply: None,
+                            })
+                            .await;
+                        return;
+                    }
                     let parsed = parse_model_directives(&clean_text);
 
                     // Fast path: no top-level directives -> finish turn immediately.
@@ -4423,6 +4448,20 @@ impl RuntimeActor {
                                 } else {
                                     tool_outputs.join("\n\n")
                                 };
+                            }
+                            if final_text.trim().is_empty() {
+                                let _ = data_tx
+                                    .send(DataCommand::Step {
+                                        input: KernelInput::LlmStepFailed {
+                                            thread_id,
+                                            turn_id,
+                                            error: "The assistant harness returned an empty continuation response and no reply text was saved.".to_string(),
+                                        },
+                                        tool_error_kind: None,
+                                        reply: None,
+                                    })
+                                    .await;
+                                return;
                             }
                             let resp_hash = storage
                                 .put_cas_blob(

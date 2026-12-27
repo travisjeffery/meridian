@@ -247,6 +247,7 @@ impl AgentHarness for AgyStreamJsonHarness {
 
         let mut reader = BufReader::new(stdout).lines();
         let mut accumulated = String::new();
+        let mut diag = AgyStreamDiagnostics::default();
         let mut usage = StepUsage {
             harness: HarnessKind::AgyStreamJson,
             model: req
@@ -281,7 +282,7 @@ impl AgentHarness for AgyStreamJsonHarness {
                                 continue;
                             }
                             if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-                                handle_agy_event(&val, &self.scrubber, &tx, &mut accumulated, &mut usage).await;
+                                handle_agy_event(&val, &self.scrubber, &tx, &mut accumulated, &mut usage, &mut diag).await;
                             }
                         }
                         None => break,
@@ -301,7 +302,71 @@ impl AgentHarness for AgyStreamJsonHarness {
         }
 
         usage.full_text = self.scrubber.scrub(&accumulated);
+        if usage.full_text.trim().is_empty() {
+            // agy can exit 0 with `result.status = "SUCCESS"` and an empty `response` when a
+            // headless tool permission request is soft-denied and the cascade is cancelled.
+            // Surface that as a failure instead of letting the turn save a blank reply.
+            return Err(HarnessError::Protocol(
+                self.scrubber
+                    .scrub(&diag.describe(status.code(), &stderr_text)),
+            ));
+        }
         Ok(usage)
+    }
+}
+
+/// Diagnostics collected from an `agy --output-format stream-json` run so that a step which
+/// exits without any assistant text (for example a headless tool permission soft-denial that
+/// cancels the cascade) can be reported instead of being saved as a blank reply.
+#[derive(Debug, Default)]
+struct AgyStreamDiagnostics {
+    result_status: Option<String>,
+    result_error: Option<String>,
+    denied_actions: Vec<String>,
+    tool_errors: Vec<String>,
+}
+
+impl AgyStreamDiagnostics {
+    fn describe(&self, exit_code: Option<i32>, stderr: &str) -> String {
+        let mut parts = vec![format!(
+            "agy finished without producing any assistant response text (exit status {})",
+            exit_code
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "signal".to_string())
+        )];
+        if let Some(status) = &self.result_status {
+            parts.push(format!("result status: {status}"));
+        }
+        if let Some(err) = &self.result_error {
+            parts.push(format!("result error: {err}"));
+        }
+        if !self.denied_actions.is_empty() {
+            parts.push(format!(
+                "agy auto-denied tool permission(s) in headless print mode: {}",
+                self.denied_actions.join(", ")
+            ));
+        }
+        if !self.tool_errors.is_empty() {
+            parts.push(format!("tool errors: {}", self.tool_errors.join(" | ")));
+        }
+        let stderr = stderr.trim();
+        if !stderr.is_empty() {
+            let clipped: String = stderr.chars().take(1500).collect();
+            parts.push(format!("stderr: {clipped}"));
+        }
+        parts.join("; ")
+    }
+}
+
+fn agy_error_text(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Value::Object(o) => o
+            .get("message")
+            .and_then(|m| m.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string()),
+        _ => None,
     }
 }
 
@@ -311,6 +376,7 @@ async fn handle_agy_event(
     tx: &mpsc::Sender<HarnessEvent>,
     accumulated: &mut String,
     usage: &mut StepUsage,
+    diag: &mut AgyStreamDiagnostics,
 ) {
     let event_kind = val.get("event").and_then(|v| v.as_str()).unwrap_or("");
     match event_kind {
@@ -332,6 +398,27 @@ async fn handle_agy_event(
                     }
                 }
                 let step_type = su.get("step_type").and_then(|v| v.as_str()).unwrap_or("");
+                if step_type == "tool" {
+                    let state = su.get("state").and_then(|v| v.as_str()).unwrap_or("");
+                    if matches!(state, "ERROR" | "FAILED" | "CANCELED" | "CANCELLED") {
+                        let name = su
+                            .get("tool_name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("tool");
+                        let detail = su
+                            .get("tool_info")
+                            .and_then(|t| t.get("error"))
+                            .and_then(agy_error_text)
+                            .or_else(|| su.get("error").and_then(agy_error_text));
+                        let entry = match detail {
+                            Some(d) => format!("{name} {state}: {d}"),
+                            None => format!("{name} {state}"),
+                        };
+                        if !diag.tool_errors.contains(&entry) && diag.tool_errors.len() < 8 {
+                            diag.tool_errors.push(entry);
+                        }
+                    }
+                }
                 if step_type == "agent_response" {
                     if let Some(delta) = su.get("text_delta").and_then(|v| v.as_str()) {
                         let clean = scrubber.scrub(delta);
@@ -346,6 +433,27 @@ async fn handle_agy_event(
         }
         "result" => {
             if let Some(res) = val.get("result") {
+                if let Some(status) = res.get("status").and_then(|v| v.as_str()) {
+                    diag.result_status = Some(status.to_string());
+                }
+                if let Some(err) = res.get("error").and_then(agy_error_text) {
+                    diag.result_error = Some(err);
+                }
+                if let Some(denied) = res.get("denied_actions").and_then(|v| v.as_array()) {
+                    for d in denied {
+                        let action = d.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                        let display = d.get("display_name").and_then(|v| v.as_str()).unwrap_or("");
+                        let label = match (action.is_empty(), display.is_empty()) {
+                            (false, false) => format!("{action} ({display})"),
+                            (false, true) => action.to_string(),
+                            (true, false) => display.to_string(),
+                            (true, true) => continue,
+                        };
+                        if !diag.denied_actions.contains(&label) {
+                            diag.denied_actions.push(label);
+                        }
+                    }
+                }
                 if let Some(cid) = res.get("conversation_id").and_then(|v| v.as_str()) {
                     usage.external_conversation_id = Some(cid.to_string());
                 }
@@ -724,6 +832,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(16);
         let mut acc = String::new();
         let mut usage = StepUsage::default();
+        let mut diag = AgyStreamDiagnostics::default();
 
         let lines = [
             r#"{"event":"init","conversation_id":"conv-123"}"#,
@@ -734,7 +843,7 @@ mod tests {
 
         for l in lines {
             let v: Value = serde_json::from_str(l).unwrap();
-            handle_agy_event(&v, &scrubber, &tx, &mut acc, &mut usage).await;
+            handle_agy_event(&v, &scrubber, &tx, &mut acc, &mut usage, &mut diag).await;
         }
         drop(tx);
 
@@ -889,5 +998,141 @@ User: What is status?"
             .await
             .expect("prompt mentioning forbidden flag must execute cleanly");
         assert_eq!(usage.full_text, "PONG");
+    }
+
+    fn write_fake_agy(dir: &std::path::Path, body: &str) -> String {
+        let fake_agy = dir.join("fake-agy.sh");
+        std::fs::write(&fake_agy, body).expect("write fake agy");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&fake_agy).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_agy, perms).unwrap();
+        }
+        fake_agy.to_string_lossy().to_string()
+    }
+
+    fn blank_response_req(cwd: &std::path::Path) -> StepRequest {
+        StepRequest {
+            thread_id: ThreadId::from_parts(3, 1),
+            turn_id: TurnId::from_parts(3, 2),
+            tier: ModelTier::T1Balanced,
+            system_prompt: "sys".into(),
+            compiled_prompt: "What's status with oscilar offboarding stuff on myself".into(),
+            user_message: "What's status with oscilar offboarding stuff on myself".into(),
+            attachments: vec![],
+            external_conversation_id: None,
+            model_override: None,
+            effort_override: None,
+            timeout_secs: 30,
+            scratch_cwd: cwd.to_path_buf(),
+            capability_mask: meridian_types::CapabilityMask::READ_ONLY,
+        }
+    }
+
+    /// Exact stream-json shape observed live when `meridiand.service` blocked agy's sandbox
+    /// namespaces: the tool step ends with no output, the cascade is cancelled, and agy exits 0
+    /// with `result.status = "SUCCESS"`, an empty `response`, and `denied_actions`.
+    #[tokio::test]
+    async fn agy_stream_json_headless_permission_denial_is_an_error_not_blank_reply() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = write_fake_agy(
+            dir.path(),
+            r##"#!/bin/sh
+printf '%s\n' '{"event":"init","conversation_id":"fdd512db-9f9a-4a41-a74a-841167ec6c41","init":{"model":"gemini-4-neon-xhigh","permission_mode":"proceed-in-sandbox"}}'
+printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"fdd512db-9f9a-4a41-a74a-841167ec6c41","step_index":0,"state":"DONE","step_type":"user_input"}}'
+printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"fdd512db-9f9a-4a41-a74a-841167ec6c41","step_index":2,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":27736,"output_tokens":221,"thinking_tokens":158}}}'
+printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"fdd512db-9f9a-4a41-a74a-841167ec6c41","step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"date -Iseconds"}}}}'
+printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"fdd512db-9f9a-4a41-a74a-841167ec6c41","step_index":3,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"date -Iseconds"}}}}'
+printf '%s\n' '{"event":"result","result":{"conversation_id":"fdd512db-9f9a-4a41-a74a-841167ec6c41","status":"SUCCESS","response":"","duration_seconds":5.47,"num_turns":1,"usage":{"input_tokens":27736,"output_tokens":221,"thinking_tokens":158},"denied_actions":[{"action":"command","display_name":"Bash"}]}}'
+echo 'jetski: no output produced — a tool required the "command" permission that headless mode cannot prompt for, so it was auto-denied.' >&2
+exit 0
+"##,
+        );
+        let h = AgyStreamJsonHarness::new(bin, None, None, Arc::new(SecretScrubber::new()));
+        let (tx, _rx) = mpsc::channel(16);
+        let err = h
+            .execute_step(blank_response_req(dir.path()), tx, CancellationToken::new())
+            .await
+            .expect_err("empty agy response must fail the step");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("without producing any assistant response text"),
+            "{msg}"
+        );
+        assert!(msg.contains("exit status 0"), "{msg}");
+        assert!(msg.contains("result status: SUCCESS"), "{msg}");
+        assert!(msg.contains("command (Bash)"), "{msg}");
+        assert!(msg.contains("headless mode cannot prompt"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn agy_stream_json_tool_use_then_final_text_is_returned() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = write_fake_agy(
+            dir.path(),
+            r##"#!/bin/sh
+printf '%s\n' '{"event":"init","conversation_id":"72f39512-3e1b-4bb5-b40a-f4e4ec3e41bf"}'
+printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"72f39512-3e1b-4bb5-b40a-f4e4ec3e41bf","step_index":2,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":26340,"output_tokens":125}}}'
+printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"72f39512-3e1b-4bb5-b40a-f4e4ec3e41bf","step_index":3,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"date -Iseconds"},"output":"2026-12-27T01:01:12-05:00"}}}'
+printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"72f39512-3e1b-4bb5-b40a-f4e4ec3e41bf","step_index":4,"state":"ACTIVE","step_type":"agent_response","text_delta":"2026-12-27T01:0"}}'
+printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"72f39512-3e1b-4bb5-b40a-f4e4ec3e41bf","step_index":4,"state":"DONE","step_type":"agent_response","text_delta":"1:12-05:00\n"}}'
+printf '%s\n' '{"event":"result","result":{"conversation_id":"72f39512-3e1b-4bb5-b40a-f4e4ec3e41bf","status":"SUCCESS","response":"2026-12-27T01:01:12-05:00\n","usage":{"input_tokens":28572,"output_tokens":188}}}'
+"##,
+        );
+        let h = AgyStreamJsonHarness::new(bin, None, None, Arc::new(SecretScrubber::new()));
+        let (tx, _rx) = mpsc::channel(16);
+        let usage = h
+            .execute_step(blank_response_req(dir.path()), tx, CancellationToken::new())
+            .await
+            .expect("tool-using step with final text succeeds");
+        assert_eq!(usage.full_text, "2026-12-27T01:01:12-05:00\n");
+        assert_eq!(usage.output_tokens, 188);
+    }
+
+    #[tokio::test]
+    async fn agy_stream_json_result_response_used_when_no_text_deltas() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = write_fake_agy(
+            dir.path(),
+            r##"#!/bin/sh
+printf '%s\n' '{"event":"init","conversation_id":"c1"}'
+printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"c1","step_index":3,"state":"ERROR","step_type":"tool","tool_name":"run_command"}}'
+printf '%s\n' '{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"Recovered answer.","usage":{"input_tokens":10,"output_tokens":4}}}'
+"##,
+        );
+        let h = AgyStreamJsonHarness::new(bin, None, None, Arc::new(SecretScrubber::new()));
+        let (tx, _rx) = mpsc::channel(16);
+        let usage = h
+            .execute_step(blank_response_req(dir.path()), tx, CancellationToken::new())
+            .await
+            .expect("result.response fallback");
+        assert_eq!(usage.full_text, "Recovered answer.");
+    }
+
+    #[tokio::test]
+    async fn agy_stream_json_denied_actions_are_parsed_into_diagnostics() {
+        let scrubber = SecretScrubber::new();
+        let (tx, _rx) = mpsc::channel(16);
+        let mut acc = String::new();
+        let mut usage = StepUsage::default();
+        let mut diag = AgyStreamDiagnostics::default();
+        for l in [
+            r#"{"event":"step_update","step_update":{"step_index":3,"state":"ERROR","step_type":"tool","tool_name":"run_command","tool_info":{"error":"permission check failed for unsandboxed command"}}}"#,
+            r#"{"event":"result","result":{"status":"ERROR","response":"","error":{"message":"cascade cancelled"},"denied_actions":[{"action":"command","display_name":"Bash"}]}}"#,
+        ] {
+            let v: Value = serde_json::from_str(l).unwrap();
+            handle_agy_event(&v, &scrubber, &tx, &mut acc, &mut usage, &mut diag).await;
+        }
+        assert!(acc.is_empty());
+        let d = diag.describe(Some(0), "");
+        assert!(d.contains("result status: ERROR"), "{d}");
+        assert!(d.contains("result error: cascade cancelled"), "{d}");
+        assert!(d.contains("command (Bash)"), "{d}");
+        assert!(
+            d.contains("run_command ERROR: permission check failed for unsandboxed command"),
+            "{d}"
+        );
     }
 }
