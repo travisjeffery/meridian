@@ -75,7 +75,7 @@ interface MockDecisionNotification {
   };
 }
 
-async function setupDecisionInboxMocks(page: Page, opts?: { failAnswerOnce?: boolean; keepFollowup?: boolean }) {
+async function setupDecisionInboxMocks(page: Page, opts?: { failAnswerOnce?: boolean; keepFollowup?: boolean; followupStatus?: string }) {
   const now = Date.now();
   let failAnswerRemaining = opts?.failAnswerOnce ? 1 : 0;
   const answerPayloads: Array<{ id: string; body: Record<string, unknown> }> = [];
@@ -170,7 +170,7 @@ async function setupDecisionInboxMocks(page: Page, opts?: { failAnswerOnce?: boo
         details: 'Full note text for t-946b2d with exact head 140a29220a19956503d2605ae0f54de838761fea.',
         delivery_mode: 'qm_task_note',
         delivery_effect:
-          'Records your answer on t-946b2d; does not approve/comment on GitHub or dispatch a worker without approval.',
+          'Records your answer on t-946b2d; does not approve or comment on GitHub. If no worker is attached, answering starts a worker for this task.',
         delivery_target: 't-946b2d',
         content_hash: 'a1b2c3d4e5f60708',
         deriving_options: false,
@@ -257,7 +257,7 @@ async function setupDecisionInboxMocks(page: Page, opts?: { failAnswerOnce?: boo
         details: 'Detailed review notes for backend#19551 and backend#19529.',
         delivery_mode: 'qm_task_note',
         delivery_effect:
-          'Records your answer on t-miwc1n; does not approve/comment on GitHub or dispatch a worker without approval.',
+          'Records your answer on t-miwc1n; does not approve or comment on GitHub. If no worker is attached, answering starts a worker for this task.',
         delivery_target: 't-miwc1n',
         content_hash: '1122334455667788',
         deriving_options: false,
@@ -527,14 +527,21 @@ async function setupDecisionInboxMocks(page: Page, opts?: { failAnswerOnce?: boo
     item.triage_state = 'resolved';
     item.effective_triage_state = 'resolved';
     if (opts?.keepFollowup && String(item.decision.delivery_mode) !== 'chat_fallback') {
+      const skip = body.skip_dispatch === true;
+      const status = skip ? 'answer_saved' : (opts?.followupStatus ?? 'working');
       (item.decision as { followup?: unknown }).followup = {
-        status: 'awaiting_dispatch_approval',
+        status,
         task_id: item.target_id,
-        message: 'Answer saved on ' + item.target_id + '. Waiting for dispatch approval: confirm below to start a worker that carries out your answer.',
+        message: status === 'answer_saved'
+          ? 'Answer saved on ' + item.target_id + '. No worker was started, as you chose.'
+          : status === 'failed'
+            ? 'Answer saved on ' + item.target_id + ', but the follow-up failed.'
+            : 'Answer saved on ' + item.target_id + '. A worker is being started or is working on your answer.',
         answer_text: answerText,
         intent_id: 'intent-followup-1',
         payload_blake3: 'ab'.repeat(32),
         revision: 1,
+        error: status === 'failed' ? 'dispatch was not started: stub failure' : null,
         pending: true,
       };
     }
@@ -667,7 +674,7 @@ test('Desktop Decision Inbox: question-first card, keyboard shortcuts (j/k/e/r/1
   await expect(firstCard.getByTestId('decision-references')).toContainText('acme/backend#19546');
   await expect(firstCard.getByTestId('decision-option-3')).toHaveAttribute('data-recommended', 'true');
   await expect(firstCard.getByTestId('decision-delivery-effect')).toContainText(
-    'does not approve/comment on GitHub',
+    'does not approve or comment on GitHub',
   );
 
   // j/k keyboard navigation moves focus between cards on desktop
@@ -723,6 +730,7 @@ test('Desktop Decision Inbox: question-first card, keyboard shortcuts (j/k/e/r/1
     body: {
       free_text: 'Approve #19529 only; hold #19551 for doc fix',
       expected_content_hash: '1122334455667788',
+      skip_dispatch: false,
     },
   });
 
@@ -797,20 +805,11 @@ test('Mobile Decision Inbox (390x844): compact cards, >=44px touch targets, one-
 });
 
 
-test('Answer follow-up stays visible with dispatch approval, and option conditions plus stale PRs show before choosing', async ({
+test('Answer starts a worker immediately, and the working card has no RESOLVED badge', async ({
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  await setupDecisionInboxMocks(page, { keepFollowup: true });
-  let approved = false;
-  await page.route('**/api/v1/approvals/*/approve', async (route) => {
-    approved = true;
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ approval: { intent_id: 'intent-followup-1', approval_state: 'approved' } }),
-    });
-  });
+  const spy = await setupDecisionInboxMocks(page, { keepFollowup: true });
   await page.goto('/');
   await page.getByTestId('tab-inbox').click();
 
@@ -818,18 +817,58 @@ test('Answer follow-up stays visible with dispatch approval, and option conditio
   await expect(miwc.getByTestId('decision-option-1').getByTestId('decision-option-detail')).toContainText('once');
   await expect(miwc.getByTestId('decision-option-1').getByTestId('decision-option-detail')).toContainText('only if');
   await expect(miwc.getByTestId('decision-ref-stale')).toContainText('already merged');
+  await expect(miwc.getByTestId('decision-delivery-effect')).toContainText('answering starts a worker');
   await assertZeroHorizontalOverflow(page);
 
   await miwc.getByTestId('decision-option-1').click();
   const follow = page.getByTestId('decision-followup');
   await expect(follow).toBeVisible();
-  await expect(follow).toHaveAttribute('data-followup-status', 'awaiting_dispatch_approval');
-  await expect(follow).toContainText('waiting for dispatch approval');
-  const approve = page.getByTestId('decision-followup-approve');
-  await expect(approve).toBeVisible();
-  const box = await approve.boundingBox();
-  expect(box!.height).toBeGreaterThanOrEqual(44);
-  await approve.click();
-  await expect.poll(() => approved).toBe(true);
+  await expect(follow).toHaveAttribute('data-followup-status', 'working');
+  await expect(follow).toContainText('working on your answer');
+  await expect(page.getByTestId('decision-followup-approve')).toHaveCount(0);
+  await expect(miwc.getByTestId('alert-state-badge')).toHaveCount(0);
+  expect(spy.answerPayloads.at(-1)?.body.skip_dispatch ?? false).toBe(false);
   await assertZeroHorizontalOverflow(page);
+});
+
+test('Overflow menu can save an answer without starting a worker', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const spy = await setupDecisionInboxMocks(page, { keepFollowup: true });
+  await page.goto('/');
+  await page.getByTestId('tab-inbox').click();
+  const miwc = page.locator('[data-testid="inbox-alert-card"][data-notification-id="01JH000000000000000000D002"]');
+  await miwc.getByTestId('alert-overflow-trigger').click();
+  await miwc.getByTestId('alert-skip-dispatch').click();
+  await expect(miwc.getByTestId('decision-delivery-effect')).toContainText('No worker will be started');
+  await miwc.getByTestId('decision-option-1').click();
+  const follow = page.getByTestId('decision-followup');
+  await expect(follow).toHaveAttribute('data-followup-status', 'answer_saved');
+  await expect(follow).toContainText('No worker was started');
+  expect(spy.answerPayloads.at(-1)?.body.skip_dispatch).toBe(true);
+});
+
+test('Failed follow-up dispatch shows the failure and retries', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await setupDecisionInboxMocks(page, { keepFollowup: true, followupStatus: 'failed' });
+  let retried = false;
+  await page.route('**/api/v1/notifications/*/followup/retry', async (route) => {
+    retried = true;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ ok: true, status: 'working' }),
+    });
+  });
+  await page.goto('/');
+  await page.getByTestId('tab-inbox').click();
+  const miwc = page.locator('[data-testid="inbox-alert-card"][data-notification-id="01JH000000000000000000D002"]');
+  await miwc.getByTestId('decision-option-1').click();
+  const follow = page.getByTestId('decision-followup');
+  await expect(follow).toHaveAttribute('data-followup-status', 'failed');
+  await expect(follow.getByTestId('decision-followup-error')).toContainText('stub failure');
+  await expect(miwc.getByTestId('alert-state-badge')).toHaveCount(0);
+  const retry = follow.getByTestId('decision-followup-retry');
+  await expect(retry).toBeVisible();
+  await retry.click();
+  await expect.poll(() => retried).toBe(true);
 });

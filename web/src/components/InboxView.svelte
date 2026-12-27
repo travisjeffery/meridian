@@ -2,6 +2,7 @@
   import { tick } from 'svelte';
   import {
     answerNotification,
+    retryDecisionFollowup,
     approveIntent,
     dismissReflectorProposal,
     dispatchQuartermaster,
@@ -366,11 +367,27 @@
     }
   }
 
+  let skipDispatchIds = $state<Record<string, boolean>>({});
+
+  async function handleRetryFollowup(note: NotificationRecord) {
+    alertBusyId = note.notification_id;
+    clearAlertError(note.notification_id);
+    try {
+      await retryDecisionFollowup(note.notification_id);
+      await onRefresh();
+    } catch (e) {
+      setAlertError(note.notification_id, e instanceof Error ? e.message : String(e));
+    } finally {
+      alertBusyId = null;
+    }
+  }
+
   async function handleSubmitDecisionAnswer(
     note: NotificationRecord,
     decision: DecisionCardPayload,
     payload: { option_id?: string; free_text?: string; optionLabel?: string },
   ) {
+    const skipDispatch = Boolean(skipDispatchIds[note.notification_id]);
     const id = note.notification_id;
     const isDirectDelivery = decision.delivery_mode !== 'chat_fallback';
     const nextFocusId = isDirectDelivery ? nextFocusTargetAfter(id) : id;
@@ -378,6 +395,7 @@
       option_id: payload.option_id,
       free_text: payload.free_text,
       expected_content_hash: decision.content_hash,
+      skip_dispatch: skipDispatch,
     };
 
     alertBusyId = id;
@@ -1577,6 +1595,12 @@
               onDispatch={() => void handleDispatchFromAlert(card.note)}
               onApproveFollowup={() => void handleFollowupApproval(card.note, card.decision, true)}
               onRejectFollowup={() => void handleFollowupApproval(card.note, card.decision, false)}
+              onRetryFollowup={() => void handleRetryFollowup(card.note)}
+              skipDispatch={Boolean(skipDispatchIds[card.note.notification_id])}
+              onToggleSkipDispatch={() => {
+                const id = card.note.notification_id;
+                skipDispatchIds = { ...skipDispatchIds, [id]: !skipDispatchIds[id] };
+              }}
               onSnooze={(preset) => void handleSnoozeAlert(card.note, preset)}
               onDismiss={() => void handleTriageAlert(card.note, 'dismiss')}
               onReopen={() => void handleTriageAlert(card.note, 'reopen')}

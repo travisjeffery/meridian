@@ -712,6 +712,9 @@ pub struct AnswerNotificationReq {
     pub free_text: Option<String>,
     #[serde(default)]
     pub expected_content_hash: Option<String>,
+    /// Save the answer without starting a worker.
+    #[serde(default)]
+    pub skip_dispatch: bool,
 }
 
 pub async fn post_answer_notification(
@@ -1044,6 +1047,7 @@ pub async fn post_answer_notification(
                 &updated,
                 &card,
                 &answer_summary_text,
+                req.skip_dispatch,
             )
             .await;
 
@@ -1171,5 +1175,43 @@ fn build_chat_fallback_prefill(
         (Some(opt), None) => format!("For {target}: {}. {}", opt.number, opt.label),
         (None, Some(text)) => format!("For {target}: {text}"),
         (None, None) => format!("Regarding {target}: {}", card.question),
+    }
+}
+
+/// Retries a failed follow-up dispatch for an Inbox answer.
+pub async fn post_retry_followup(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let Ok(notification_id) = NotificationId::from_str(id.trim()) else {
+        return api_error(StatusCode::NOT_FOUND, "notification not found");
+    };
+    match crate::decision_followup::retry_failed_followup(
+        &state.runtime,
+        &notification_id.to_string(),
+    )
+    .await
+    {
+        Ok(status) => {
+            let storage = state.runtime.storage();
+            let Some(updated) = storage.get_notification(notification_id).ok().flatten() else {
+                return api_error(StatusCode::NOT_FOUND, "notification not found");
+            };
+            let (active_ids, active_targets) = storage.active_watch_lookup().unwrap_or_default();
+            let enriched = enrich_single_notification_cached(
+                &state.runtime,
+                &updated,
+                &active_ids,
+                &active_targets,
+                runtime::now_ms(),
+            )
+            .await;
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "status": status, "notification": enriched })),
+            )
+                .into_response()
+        }
+        Err(e) => api_error(StatusCode::CONFLICT, e),
     }
 }

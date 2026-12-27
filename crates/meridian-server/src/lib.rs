@@ -182,6 +182,10 @@ pub fn build_router(state: AppState) -> Router {
             post(decision::post_answer_notification),
         )
         .route(
+            "/notifications/{id}/followup/retry",
+            post(decision::post_retry_followup),
+        )
+        .route(
             "/notifications/{id}/open-in-chat",
             post(post_open_notification_in_chat),
         )

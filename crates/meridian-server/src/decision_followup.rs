@@ -83,6 +83,7 @@ pub async fn arrange_followup_after_answer(
     notif: &NotificationRecord,
     card: &DecisionCardPayload,
     answer_text: &str,
+    skip_dispatch: bool,
 ) {
     let nid = notif.notification_id.to_string();
     if let Ok(Some(_)) = runtime.storage().get_decision_followup(&nid) {
@@ -107,6 +108,12 @@ pub async fn arrange_followup_after_answer(
         updated_at_ms: now,
     };
 
+    if skip_dispatch {
+        row.status = "answer_saved".into();
+        let _ = runtime.storage().upsert_decision_followup(&row);
+        return;
+    }
+
     let task = load_task(runtime, &task_id).await;
     if task.as_ref().is_some_and(worker_attached) {
         row.status = "worker_attached".into();
@@ -114,40 +121,52 @@ pub async fn arrange_followup_after_answer(
         return;
     }
 
-    if runtime.quartermaster().require_approval_for_dispatch() {
-        if let Some(existing) = existing_pending_dispatch(runtime, &task_id) {
-            row.status = "awaiting_dispatch_approval".into();
-            row.intent_id = Some(existing);
-            let _ = runtime.storage().upsert_decision_followup(&row);
+    // The user's own authenticated Inbox answer authorizes dispatching this one task.
+    // Stage the normal hash-bound intent, then approve that exact intent so execution,
+    // audit, idempotency, and watch registration go through the approved-dispatch path.
+    dispatch_followup_now(runtime, &mut row).await;
+    let _ = runtime.storage().upsert_decision_followup(&row);
+}
+
+/// Stages a dispatch intent for the follow-up task and approves it immediately.
+async fn dispatch_followup_now(runtime: &RuntimeHandle, row: &mut DecisionFollowupRow) {
+    let task_id = row.task_id.clone();
+    let req = QuartermasterDispatchRequest {
+        id: task_id.clone(),
+        agent: None,
+        model: None,
+        actor: None,
+        ttl: None,
+        verify: false,
+        candidates: None,
+    };
+    let staged = match StagedQuartermasterDispatch::from_request(&req) {
+        Ok(s) => s,
+        Err(e) => {
+            row.status = "failed".into();
+            row.error_text = Some(e.to_string());
             return;
         }
-        let req = QuartermasterDispatchRequest {
-            id: task_id.clone(),
-            agent: None,
-            model: None,
-            actor: None,
-            ttl: None,
-            verify: false,
-            candidates: None,
-        };
-        let staged = match StagedQuartermasterDispatch::from_request(&req) {
-            Ok(s) => s,
-            Err(e) => {
+    };
+    let payload_json = match serde_json::to_string(&staged) {
+        Ok(s) => s,
+        Err(e) => {
+            row.status = "failed".into();
+            row.error_text = Some(e.to_string());
+            return;
+        }
+    };
+    // Reuse a dispatch approval already waiting for this task instead of staging a duplicate.
+    let intent = if let Some(existing) = existing_pending_dispatch(runtime, &task_id) {
+        match intent_by_id(runtime, &existing) {
+            Some(i) => i,
+            None => {
                 row.status = "failed".into();
-                row.error_text = Some(e.to_string());
-                let _ = runtime.storage().upsert_decision_followup(&row);
+                row.error_text = Some("staged dispatch approval disappeared".into());
                 return;
             }
-        };
-        let payload_json = match serde_json::to_string(&staged) {
-            Ok(s) => s,
-            Err(e) => {
-                row.status = "failed".into();
-                row.error_text = Some(e.to_string());
-                let _ = runtime.storage().upsert_decision_followup(&row);
-                return;
-            }
-        };
+        }
+    } else {
         match runtime
             .stage_detached_outbox_intent(
                 None,
@@ -158,46 +177,34 @@ pub async fn arrange_followup_after_answer(
             )
             .await
         {
-            Ok(intent) => {
-                row.status = "awaiting_dispatch_approval".into();
-                row.intent_id = Some(intent.intent_id.to_string());
-            }
+            Ok(i) => i,
             Err(e) => {
                 row.status = "failed".into();
-                row.error_text = Some(format!("could not stage dispatch approval: {e}"));
+                row.error_text = Some(format!("could not stage dispatch: {e}"));
+                return;
             }
         }
-        let _ = runtime.storage().upsert_decision_followup(&row);
-        return;
-    }
-
-    // Dispatch approval not required: start the worker directly, then watch it.
-    let action = QuartermasterAction::Dispatch(QuartermasterDispatchRequest {
-        id: task_id.clone(),
-        agent: None,
-        model: None,
-        actor: None,
-        ttl: None,
-        verify: false,
-        candidates: None,
-    });
-    match runtime.quartermaster().execute_action(&action).await {
-        Ok(res) => {
-            runtime.watches().register_auto_quartermaster_dispatch(
-                runtime,
-                &task_id,
-                None,
-                res.data.as_ref(),
-                runtime::now_ms(),
-            );
+    };
+    row.intent_id = Some(intent.intent_id.to_string());
+    match runtime
+        .approve_intent(
+            intent.intent_id,
+            intent.payload_blake3,
+            intent.revision,
+            true,
+            Some("Authorized by TJ's own answer in the Meridian Inbox".to_string()),
+        )
+        .await
+    {
+        Ok(_) => {
             row.status = "working".into();
+            row.error_text = None;
         }
         Err(e) => {
             row.status = "failed".into();
-            row.error_text = Some(e.to_string());
+            row.error_text = Some(format!("dispatch was not started: {e}"));
         }
     }
-    let _ = runtime.storage().upsert_decision_followup(&row);
 }
 
 fn intent_by_id(
@@ -278,10 +285,9 @@ pub async fn followup_view(
         && let Some(task) = load_task(runtime, &row.task_id).await
     {
         let task_status = task.get("status").and_then(Value::as_str).unwrap_or("");
-        if task_status == "closed" || (status == "worker_attached" && task_status != "needs_me") {
-            status = "done".into();
-        } else if status == "working" && task_status == "needs_me" {
-            // Worker asked again; the watch will surface a new question. Follow-up finished.
+        // A needs_me task stays needs_me until a worker picks the answer up, so that
+        // status alone must not hide the working state right after dispatch.
+        if task_status == "closed" {
             status = "done".into();
         }
     }
@@ -308,6 +314,10 @@ pub async fn followup_view(
         ),
         "failed" => format!("Answer saved on {}, but the follow-up failed.", row.task_id),
         "done" => format!("Answer saved on {}. Follow-up finished.", row.task_id),
+        "answer_saved" => format!(
+            "Answer saved on {}. No worker was started, as you chose.",
+            row.task_id
+        ),
         _ => format!("Answer saved on {}.", row.task_id),
     };
     let pending = status != "done";
@@ -460,4 +470,68 @@ pub async fn annotate_github_references(
             reference.stale_reason = Some(reasons.join("; "));
         }
     }
+}
+
+/// Retries a failed follow-up dispatch. Only acts on a follow-up that is currently failed.
+pub async fn retry_failed_followup(
+    runtime: &RuntimeHandle,
+    notification_id: &str,
+) -> Result<String, String> {
+    let Some(mut row) = runtime
+        .storage()
+        .get_decision_followup(notification_id)
+        .map_err(|e| e.to_string())?
+    else {
+        return Err("no follow-up for this notification".into());
+    };
+    let view = followup_view(runtime, notification_id, false).await;
+    let current = view.map(|(v, _)| v.status).unwrap_or(row.status.clone());
+    if current != "failed" {
+        return Err(format!("follow-up is {current}, not failed"));
+    }
+    row = runtime
+        .storage()
+        .get_decision_followup(notification_id)
+        .map_err(|e| e.to_string())?
+        .unwrap_or(row);
+    if let Some(task) = load_task(runtime, &row.task_id).await
+        && worker_attached(&task)
+    {
+        row.status = "worker_attached".into();
+        row.error_text = None;
+        row.updated_at_ms = runtime::now_ms();
+        let _ = runtime.storage().upsert_decision_followup(&row);
+        return Ok(row.status);
+    }
+    // A previously staged intent that is still pending can be approved again; otherwise stage anew.
+    if let Some(intent_id) = row.intent_id.clone()
+        && let Some(intent) = intent_by_id(runtime, &intent_id)
+        && intent.approval_state == ApprovalState::PendingReview
+    {
+        match runtime
+            .approve_intent(
+                intent.intent_id,
+                intent.payload_blake3,
+                intent.revision,
+                true,
+                Some("Retry authorized by TJ in the Meridian Inbox".to_string()),
+            )
+            .await
+        {
+            Ok(_) => {
+                row.status = "working".into();
+                row.error_text = None;
+            }
+            Err(e) => {
+                row.status = "failed".into();
+                row.error_text = Some(format!("dispatch was not started: {e}"));
+            }
+        }
+    } else {
+        row.intent_id = None;
+        dispatch_followup_now(runtime, &mut row).await;
+    }
+    row.updated_at_ms = runtime::now_ms();
+    let _ = runtime.storage().upsert_decision_followup(&row);
+    Ok(row.status)
 }

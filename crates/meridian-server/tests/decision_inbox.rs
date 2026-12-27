@@ -703,12 +703,15 @@ async fn legacy_backfill_delivery_failure_retry_idempotency_approval_gate_and_re
         ]
     );
 
-    // 7. Answering never invokes `dispatch`, and explicit Dispatch STILL stages an approval draft!
+    // 7. An Inbox answer dispatches its own task. An explicit Dispatch afterwards STILL stages an approval draft.
     let dispatch_calls_before = read_argv_log(&argv_log)
         .into_iter()
         .filter(|a| a.first().map(String::as_str) == Some("dispatch"))
         .count();
-    assert_eq!(dispatch_calls_before, 0);
+    assert!(
+        dispatch_calls_before >= 1,
+        "inbox answer should dispatch its task"
+    );
 
     let stage_resp = app
         .clone()
@@ -730,8 +733,8 @@ async fn legacy_backfill_delivery_failure_retry_idempotency_approval_gate_and_re
         .filter(|a| a.first().map(String::as_str) == Some("dispatch"))
         .count();
     assert_eq!(
-        dispatch_calls_after, 0,
-        "approval gate must remain enforced for dispatch"
+        dispatch_calls_after, dispatch_calls_before,
+        "approval gate must remain enforced for dispatch outside an Inbox answer"
     );
 
     // 8. Chat fallback for non-writable GitHub PR alert records fallback & returns thread handoff
@@ -1294,7 +1297,7 @@ fn count_cmd(log: &Path, cmd: &str) -> usize {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn answer_stages_dispatch_approval_keeps_card_visible_and_is_idempotent() {
+async fn answer_dispatches_worker_immediately_keeps_card_visible_and_is_idempotent() {
     let dir = tempdir().unwrap();
     let argv_log = dir.path().join("argv.log");
     let stub = write_stub_qm_script(dir.path(), &argv_log, None);
@@ -1325,54 +1328,34 @@ async fn answer_stages_dispatch_approval_keeps_card_visible_and_is_idempotent() 
     let answered = answer(&app, &id, r#"{"option_id":"1"}"#).await;
     assert_eq!(answered["delivery_status"], "delivered");
     assert_eq!(count_cmd(&argv_log, "note"), 1);
-    assert_eq!(
-        count_cmd(&argv_log, "dispatch"),
-        0,
-        "dispatch must stay behind approval"
-    );
-
     let list = get_active(&app).await;
     let shown = list["notifications"]
         .as_array()
         .unwrap()
         .iter()
         .find(|n| n["notification_id"] == id.as_str())
-        .expect("answered card stays visible while dispatch approval is pending");
+        .expect("answered card stays visible while the worker is working");
     let fu = &shown["decision"]["followup"];
-    assert_eq!(fu["status"], "awaiting_dispatch_approval");
     assert_eq!(fu["task_id"], "t-miwc1n");
-    let intent_id = fu["intent_id"].as_str().unwrap().to_string();
-    let hash = fu["payload_blake3"].as_str().unwrap().to_string();
-    let rev = fu["revision"].as_u64().unwrap();
+    assert_ne!(fu["status"], "awaiting_dispatch_approval");
 
-    // Double submit does not write another note or stage another dispatch.
+    // Double submit does not write another note or dispatch again.
     let dup = answer(&app, &id, r#"{"option_id":"1"}"#).await;
     assert_eq!(dup["already_delivered"], true);
     assert_eq!(count_cmd(&argv_log, "note"), 1);
-    let pending = rt
+    let intents = rt
         .storage()
         .list_outbox_intents(None)
         .unwrap()
         .into_iter()
         .filter(|i| i.server == "quartermaster" && i.tool_name == "dispatch")
-        .count();
-    assert_eq!(pending, 1);
-
-    let approve = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/api/v1/approvals/{intent_id}/approve"))
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(format!(
-                    r#"{{"expected_payload_blake3":"{hash}","revision":{rev}}}"#
-                )))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(approve.status(), StatusCode::OK);
+        .collect::<Vec<_>>();
+    assert_eq!(intents.len(), 1);
+    assert!(
+        format!("{:?}", intents[0].approval_state).contains("Approved"),
+        "{:?}",
+        intents[0].approval_state
+    );
 
     let mut dispatched = 0;
     for _ in 0..50 {
@@ -1382,7 +1365,7 @@ async fn answer_stages_dispatch_approval_keeps_card_visible_and_is_idempotent() 
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert_eq!(dispatched, 1, "approved follow-up dispatch executes once");
+    assert_eq!(dispatched, 1, "inbox answer dispatches exactly once");
 
     let mut status = String::new();
     for _ in 0..50 {
@@ -1505,5 +1488,206 @@ async fn github_pr_state_is_shown_and_cached_before_answering() {
         })
         .unwrap();
     assert!(cached >= 3, "GitHub lookups are cached, got {cached}");
+    rt.shutdown().await;
+}
+
+#[cfg(unix)]
+fn followup_status(list: &Value, id: &str) -> String {
+    list["notifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["notification_id"] == id)
+        .and_then(|n| n["decision"]["followup"]["status"].as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+#[cfg(unix)]
+async fn notification_id_for(app: &axum::Router, tid: &str) -> String {
+    get_active(app).await["notifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["target_id"] == tid)
+        .unwrap()["notification_id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn skip_dispatch_saves_answer_without_starting_a_worker() {
+    let dir = tempdir().unwrap();
+    let argv_log = dir.path().join("argv.log");
+    let stub = write_stub_qm_script(dir.path(), &argv_log, None);
+    let (rt, app) = spawn_inbox(dir.path(), &stub).await;
+    seed_qm(&rt, "t-miwc1n").await;
+    let id = notification_id_for(&app, "t-miwc1n").await;
+    let answered = answer(&app, &id, r#"{"option_id":"1","skip_dispatch":true}"#).await;
+    assert_eq!(answered["delivery_status"], "delivered");
+    assert_eq!(count_cmd(&argv_log, "note"), 1);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        count_cmd(&argv_log, "dispatch"),
+        0,
+        "skip must not dispatch"
+    );
+    let list = get_active(&app).await;
+    assert_eq!(followup_status(&list, &id), "answer_saved");
+    let staged = rt
+        .storage()
+        .list_outbox_intents(None)
+        .unwrap()
+        .into_iter()
+        .filter(|i| i.tool_name == "dispatch")
+        .count();
+    assert_eq!(staged, 0);
+    rt.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn explicit_dispatch_endpoint_still_requires_approval() {
+    let dir = tempdir().unwrap();
+    let argv_log = dir.path().join("argv.log");
+    let stub = write_stub_qm_script(dir.path(), &argv_log, None);
+    let (rt, app) = spawn_inbox(dir.path(), &stub).await;
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/quartermaster/dispatch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"id":"t-946b2d"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let json = read_json(resp).await;
+    assert_eq!(json["staged_for_approval"], true);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        count_cmd(&argv_log, "dispatch"),
+        0,
+        "dispatch outside an Inbox answer stays approval-gated"
+    );
+    let pending = rt
+        .storage()
+        .list_outbox_intents(None)
+        .unwrap()
+        .into_iter()
+        .filter(|i| {
+            i.tool_name == "dispatch" && format!("{:?}", i.approval_state).contains("PendingReview")
+        })
+        .count();
+    assert_eq!(pending, 1);
+    rt.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn attached_worker_is_not_dispatched_again() {
+    let dir = tempdir().unwrap();
+    let argv_log = dir.path().join("argv.log");
+    let stub = write_stub_qm_script(dir.path(), &argv_log, None);
+    let text = std::fs::read_to_string(&stub).unwrap().replace(
+        r#""id":"t-miwc1n","title""#,
+        r#""id":"t-miwc1n","claim":{"claimed_by":"worker-1"},"title""#,
+    );
+    std::fs::write(&stub, text).unwrap();
+    let (rt, app) = spawn_inbox(dir.path(), &stub).await;
+    seed_qm(&rt, "t-miwc1n").await;
+    let id = notification_id_for(&app, "t-miwc1n").await;
+    let answered = answer(&app, &id, r#"{"option_id":"3"}"#).await;
+    assert_eq!(answered["delivery_status"], "delivered");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        count_cmd(&argv_log, "dispatch"),
+        0,
+        "attached worker must not be dispatched again"
+    );
+    let list = get_active(&app).await;
+    assert_eq!(followup_status(&list, &id), "worker_attached");
+    rt.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_dispatch_is_shown_and_retry_starts_the_worker() {
+    let dir = tempdir().unwrap();
+    let argv_log = dir.path().join("argv.log");
+    let stub = write_stub_qm_script(dir.path(), &argv_log, None);
+    let marker = dir.path().join("dispatch-fail-once");
+    std::fs::write(&marker, "1").unwrap();
+    let text = std::fs::read_to_string(&stub).unwrap().replace(
+        "  dispatch)\n",
+        &format!(
+            "  dispatch)\n    if [ -f \"{}\" ]; then\n      rm -f \"{}\"\n      printf 'simulated dispatch failure\\n' >&2\n      exit 1\n    fi\n",
+            marker.display(),
+            marker.display()
+        ),
+    );
+    std::fs::write(&stub, text).unwrap();
+    let (rt, app) = spawn_inbox(dir.path(), &stub).await;
+    seed_qm(&rt, "t-946b2d").await;
+    let id = notification_id_for(&app, "t-946b2d").await;
+    let answered = answer(
+        &app,
+        &id,
+        r#"{"free_text":"Hold until the apply is verified"}"#,
+    )
+    .await;
+    assert_eq!(answered["delivery_status"], "delivered");
+    let mut status = String::new();
+    for _ in 0..50 {
+        status = followup_status(&get_active(&app).await, &id);
+        if status == "failed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        status, "failed",
+        "dispatch failure must stay visible on the card"
+    );
+
+    let retry = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/notifications/{id}/followup/retry"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry.status(), StatusCode::OK);
+    let mut dispatched = 0;
+    for _ in 0..50 {
+        dispatched = count_cmd(&argv_log, "dispatch");
+        if dispatched >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        dispatched >= 2,
+        "retry should invoke dispatch again, got {dispatched}"
+    );
+    let mut status = String::new();
+    for _ in 0..50 {
+        status = followup_status(&get_active(&app).await, &id);
+        if status == "working" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(status, "working");
     rt.shutdown().await;
 }
