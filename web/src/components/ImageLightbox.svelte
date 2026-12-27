@@ -37,7 +37,7 @@
       <button
         type="button"
         data-testid="lightbox-close-btn"
-        class="touch-target rounded-xl border border-slate-600/80 bg-[#0d1118]/90 px-3 text-sm font-semibold text-slate-100 shadow-lg hover:border-teal-400/70"
+        class="touch-target rounded-xl border border-slate-600/80 bg-inset/90 px-3 text-sm font-semibold text-slate-100 shadow-lg hover:border-teal-400/70"
         aria-label="Close image preview"
         onclick={onClose}
       >

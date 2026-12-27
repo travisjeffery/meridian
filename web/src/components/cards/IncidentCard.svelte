@@ -55,7 +55,7 @@
 
 <section
   data-testid="card-incident"
-  class="w-full max-w-full min-w-0 rounded-2xl border border-slate-800 bg-[#10151f] p-3.5 space-y-3"
+  class="w-full max-w-full min-w-0 rounded-2xl border border-slate-800 bg-raised p-3.5 space-y-3"
 >
   <div class="flex flex-wrap items-start justify-between gap-2">
     <div class="min-w-0 flex-1 space-y-1">
@@ -98,7 +98,7 @@
   {/if}
 
   {#if sparklineGeometry}
-    <div class="rounded-xl border border-slate-800/90 bg-[#0a0e14] p-2.5 space-y-1">
+    <div class="rounded-xl border border-slate-800/90 bg-inset p-2.5 space-y-1">
       <div class="flex items-center justify-between gap-2 text-[11px] text-slate-400">
         <span class="truncate font-medium text-slate-300">
           {card.sparkline_label ?? 'Telemetry Trend'}
@@ -114,11 +114,11 @@
         role="img"
         aria-label={card.sparkline_label ?? 'Incident telemetry sparkline'}
       >
-        <polygon points={sparklineGeometry.area} fill="rgba(45, 212, 191, 0.14)" />
+        <polygon points={sparklineGeometry.area} class="spark-area" />
         <polyline
           points={sparklineGeometry.polyline}
           fill="none"
-          stroke="#2dd4bf"
+          class="spark-line"
           stroke-width="2"
           stroke-linecap="round"
           stroke-linejoin="round"
@@ -130,7 +130,7 @@
   {#if card.log_excerpts.length > 0}
     <div class="space-y-1.5">
       <div class="text-[11px] font-medium text-slate-400">Correlated Log Excerpts</div>
-      <div class="max-w-full overflow-x-auto rounded-xl border border-slate-800 bg-[#080b10] p-2">
+      <div class="max-w-full overflow-x-auto rounded-xl border border-slate-800 bg-inset p-2">
         <div class="space-y-1 font-mono text-[11px] leading-relaxed">
           {#each card.log_excerpts as entry, idx (idx)}
             <div class="flex items-baseline gap-2 whitespace-nowrap">

@@ -94,7 +94,7 @@
   >
     <div
       data-testid="mcp-drawer-panel"
-      class="flex max-h-[85dvh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-700/70 bg-[#111620] shadow-2xl"
+      class="flex max-h-[85dvh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-700/70 bg-elevated shadow-2xl"
     >
       <div class="flex items-start justify-between gap-3 border-b border-slate-700/60 px-4 py-3.5 sm:items-center sm:px-5">
         <div class="min-w-0 flex-1 pr-1">
@@ -148,7 +148,7 @@
         {:else if tools.length > 0}
           <div class="space-y-2">
             {#each tools as t (t.name)}
-              <div class="flex items-start justify-between gap-2 rounded-xl border border-slate-800 bg-[#0b0f17] p-3">
+              <div class="flex items-start justify-between gap-2 rounded-xl border border-slate-800 bg-inset p-3">
                 <div class="min-w-0 flex-1">
                   <div class="flex flex-wrap items-center gap-1.5">
                     <span class="font-mono text-xs font-medium text-slate-100">{t.name}</span>

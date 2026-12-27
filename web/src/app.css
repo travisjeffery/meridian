@@ -1,17 +1,6 @@
 @import "tailwindcss";
 
 :root {
-  --bg-base: #0b0e13;
-  --bg-surface: #121721;
-  --bg-elevated: #18202d;
-  --border-subtle: rgba(148, 163, 184, 0.16);
-  --border-strong: rgba(148, 163, 184, 0.28);
-  --text-primary: #eef2f7;
-  --text-secondary: #9aa7b8;
-  --accent: #2dd4bf;
-  --accent-muted: rgba(45, 212, 191, 0.14);
-  --danger: #f43f5e;
-  --warn: #f59e0b;
   --app-height: 100dvh;
   --app-offset-top: 0px;
   --kb-inset: 0px;
@@ -79,7 +68,7 @@ body {
   padding-bottom: 8px;
   padding-left: max(12px, env(safe-area-inset-left));
   padding-right: max(12px, env(safe-area-inset-right));
-  background: rgba(11, 14, 19, 0.94);
+  background: var(--header-bg);
   border-bottom: 1px solid var(--border-subtle);
   backdrop-filter: blur(12px);
   z-index: 20;
@@ -130,7 +119,7 @@ body {
   font-weight: 600;
   line-height: 1.3;
   margin: 0.9em 0 0.4em;
-  color: #f8fafc;
+  color: var(--text-primary);
 }
 
 .prose h1 {
@@ -159,7 +148,7 @@ body {
   margin: 0.6em 0;
   padding: 0.35em 0.85em;
   border-left: 3px solid var(--accent);
-  background: rgba(45, 212, 191, 0.06);
+  background: var(--accent-muted);
   color: var(--text-secondary);
   border-radius: 0 6px 6px 0;
 }
@@ -175,8 +164,8 @@ body {
   font-size: 0.87em;
   padding: 0.12em 0.38em;
   border-radius: 5px;
-  background: rgba(148, 163, 184, 0.14);
-  color: #e2e8f0;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
   overflow-wrap: anywhere;
 }
 
@@ -184,7 +173,7 @@ body {
   margin: 0.65em 0;
   border: 1px solid var(--border-subtle);
   border-radius: 10px;
-  background: #080b0f;
+  background: var(--bg-inset);
   max-width: 100%;
   overflow: hidden;
 }
@@ -196,7 +185,7 @@ body {
   padding: 6px 10px;
   font-size: 12px;
   color: var(--text-secondary);
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--hover-overlay);
   border-bottom: 1px solid var(--border-subtle);
   font-family: ui-monospace, "SF Mono", Menlo, monospace;
 }
@@ -210,7 +199,7 @@ body {
   font-family: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
   font-size: 13px;
   line-height: 1.5;
-  color: #dbe7f3;
+  color: var(--text-body);
 }
 
 .prose pre code {
@@ -226,7 +215,7 @@ body {
   -webkit-overflow-scrolling: touch;
   border: 1px solid var(--border-subtle);
   border-radius: 10px;
-  background: #0d1118;
+  background: var(--bg-inset);
 }
 
 .prose table {
@@ -246,8 +235,8 @@ body {
 
 .prose th {
   font-weight: 600;
-  color: #e2e8f0;
-  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-primary);
+  background: var(--hover-overlay);
 }
 
 .prose tr:last-child td {
@@ -270,7 +259,7 @@ body {
   padding-left: max(12px, env(safe-area-inset-left));
   padding-right: max(12px, env(safe-area-inset-right));
   padding-bottom: 8px;
-  background: rgba(11, 14, 19, 0.96);
+  background: var(--dock-bg);
   border-top: 1px solid var(--border-subtle);
   backdrop-filter: blur(12px);
 }
@@ -295,7 +284,7 @@ body {
   padding-left: max(8px, env(safe-area-inset-left));
   padding-right: max(8px, env(safe-area-inset-right));
   padding-bottom: max(8px, env(safe-area-inset-bottom));
-  background: rgba(11, 14, 19, 0.98);
+  background: var(--tabs-bg);
   border-top: 1px solid var(--border-subtle);
   backdrop-filter: blur(12px);
 }
@@ -349,4 +338,252 @@ body {
   padding-top: max(10px, env(safe-area-inset-top));
   padding-bottom: max(10px, env(safe-area-inset-bottom));
   padding-left: max(10px, env(safe-area-inset-left));
+}
+
+/* ---------------------------------------------------------------------------
+   Garden palette (Palette 46)
+   1 #252523 charcoal · 2 #F3BBA1 peach · 3 #FAF6EA cream
+   4 #CDEC94 light green · 5 #85AD47 mid green · 6 #3D5021 dark olive
+   Light and dark variants are derived from these six colors. The default
+   follows the system color scheme; data-theme="light|dark" overrides it.
+   --------------------------------------------------------------------------- */
+:root {
+  color-scheme: light dark;
+  --garden-charcoal: #252523;
+  --garden-peach: #f3bba1;
+  --garden-cream: #faf6ea;
+  --garden-light-green: #cdec94;
+  --garden-mid-green: #85ad47;
+  --garden-olive: #3d5021;
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+@theme inline {
+  --color-base: var(--bg-base);
+  --color-surface: var(--bg-surface);
+  --color-raised: var(--bg-raised);
+  --color-elevated: var(--bg-elevated);
+  --color-inset: var(--bg-inset);
+  --color-selected: var(--bg-selected);
+  --color-danger-surface: var(--bg-danger-surface);
+}
+
+:root {
+  /* Surfaces */
+  --bg-base: light-dark(#faf6ea, #252523);
+  --bg-surface: light-dark(#f4f1e5, #2e2d2b);
+  --bg-raised: light-dark(#fffdf8, #32322f);
+  --bg-elevated: light-dark(#e9e5d6, #3a3a37);
+  --bg-inset: light-dark(#f1eee2, #1e1e1c);
+  --bg-selected: light-dark(#e6efcf, #38402a);
+  --bg-danger-surface: light-dark(#f6e3da, #3a2a27);
+  --header-bg: light-dark(rgba(250, 246, 234, 0.94), rgba(37, 37, 35, 0.94));
+  --dock-bg: light-dark(rgba(250, 246, 234, 0.96), rgba(37, 37, 35, 0.96));
+  --tabs-bg: light-dark(rgba(250, 246, 234, 0.98), rgba(37, 37, 35, 0.98));
+  --hover-overlay: light-dark(rgba(37, 37, 35, 0.06), rgba(250, 246, 234, 0.05));
+  --scrim: light-dark(rgba(37, 37, 35, 0.45), rgba(0, 0, 0, 0.65));
+
+  /* Text */
+  --text-primary: light-dark(#252523, #faf6ea);
+  --text-secondary: light-dark(#65645f, #c5c2b8);
+  --text-strong: light-dark(#252523, #faf6ea);
+  --text-body: light-dark(#2c2c2a, #f1eee2);
+  --text-soft: light-dark(#3f3e3a, #e4e0d2);
+  --on-accent: light-dark(#faf6ea, #252523);
+  --on-attention: #252523;
+  --on-danger: #faf6ea;
+
+  /* Accents */
+  --accent: light-dark(#3d5021, #cdec94);
+  --accent-strong: light-dark(#31401a, #d9f2ad);
+  --accent-muted: light-dark(rgba(133, 173, 71, 0.22), rgba(205, 236, 148, 0.16));
+  --accent-fill: light-dark(#3d5021, #cdec94);
+  --accent-fill-hover: light-dark(#31401a, #d9f2ad);
+  --accent-tint: light-dark(#85ad47, #85ad47);
+  --attention: light-dark(#f3bba1, #f3bba1);
+  --attention-text: light-dark(#776155, #f3bba1);
+  --attention-fill-hover: light-dark(#eab096, #f6c8b3);
+  --danger: light-dark(#8f3a32, #e8a39a);
+  --danger-fill: light-dark(#8f3a32, #9a4038);
+  --danger-fill-hover: light-dark(#7c2f2a, #a8483f);
+  --warn: light-dark(#776155, #f3bba1);
+  --info-text: light-dark(#3d5021, #a9c577);
+  --info-fill: #85ad47;
+
+  /* Borders */
+  --border-subtle: light-dark(rgba(37, 37, 35, 0.16), rgba(250, 246, 234, 0.14));
+  --border-strong: light-dark(#85837d, #85837d);
+  --border-control: light-dark(#7a7973, #85837d);
+
+  /* Remap the Tailwind palette the components use onto the garden palette.
+     Slate keeps its role (100 = strongest text … 900 = surfaces), so every
+     existing utility follows the active light/dark variant. */
+  --color-slate-100: var(--text-strong);
+  --color-slate-200: var(--text-body);
+  --color-slate-300: var(--text-soft);
+  --color-slate-400: var(--text-secondary);
+  --color-slate-500: var(--text-secondary);
+  --color-slate-600: var(--border-control);
+  --color-slate-700: var(--border-control);
+  --color-slate-800: light-dark(#b9b6ac, #55544f);
+  --color-slate-900: var(--bg-surface);
+  --color-slate-950: var(--on-accent);
+
+  /* Teal was the primary accent: now the greens. */
+  --color-teal-100: var(--accent);
+  --color-teal-200: var(--accent);
+  --color-teal-300: var(--accent-strong);
+  --color-teal-400: var(--accent);
+  --color-teal-500: var(--accent-tint);
+  --color-teal-950: light-dark(#3d5021, #1e1e1c);
+
+  /* Amber was attention/warning: now peach. */
+  --color-amber-100: var(--attention-text);
+  --color-amber-200: var(--attention-text);
+  --color-amber-300: var(--attention-text);
+  --color-amber-400: var(--attention);
+  --color-amber-500: light-dark(#c98e75, #f3bba1);
+
+  /* Rose was destructive: muted brick red that sits with the palette. */
+  --color-rose-100: var(--danger);
+  --color-rose-200: var(--danger);
+  --color-rose-300: var(--danger);
+  --color-rose-400: var(--danger-fill-hover);
+  --color-rose-500: var(--danger-fill);
+  --color-rose-950: light-dark(#8f3a32, #5a2622);
+
+  /* Sky was informational: mid green. */
+  --color-sky-200: var(--info-text);
+  --color-sky-300: var(--info-text);
+  --color-sky-400: var(--info-fill);
+  --color-sky-500: #85ad47;
+
+  /* Remaining hues fold into the greens/olive so nothing old remains. */
+  --color-emerald-100: var(--accent);
+  --color-emerald-200: var(--accent);
+  --color-emerald-300: var(--accent);
+  --color-emerald-400: var(--accent);
+  --color-emerald-500: #85ad47;
+  --color-violet-100: var(--accent);
+  --color-violet-200: var(--accent);
+  --color-violet-300: var(--accent);
+  --color-violet-400: var(--accent);
+  --color-violet-500: #85ad47;
+  --color-indigo-200: var(--info-text);
+  --color-indigo-300: var(--info-text);
+  --color-indigo-400: var(--accent);
+  --color-indigo-500: #85ad47;
+  --color-purple-200: var(--info-text);
+  --color-purple-300: var(--info-text);
+  --color-purple-500: #85ad47;
+  --color-cyan-200: var(--info-text);
+  --color-cyan-400: var(--accent);
+  --color-cyan-500: #85ad47;
+
+  --color-white: #faf6ea;
+}
+
+/* Solid primary fills use the accent fill, which differs from accent text in
+   light mode only in shade; borders/rings use the accent directly. */
+.bg-teal-400 {
+  background-color: var(--accent-fill);
+}
+.bg-teal-300,
+.hover\:bg-teal-300:hover {
+  background-color: var(--accent-fill-hover);
+}
+
+/* Text on peach / mid-green badges stays charcoal in both variants. */
+.bg-amber-400.text-slate-950,
+.bg-amber-300.text-slate-950,
+.bg-sky-400.text-slate-950,
+.hover\:bg-amber-300:hover.text-slate-950 {
+  color: var(--on-attention);
+}
+.bg-amber-300 {
+  background-color: var(--attention-fill-hover);
+}
+.hover\:bg-amber-300:hover {
+  background-color: var(--attention-fill-hover);
+}
+
+/* Destructive solid buttons: cream text on brick red. */
+.bg-rose-500.text-white,
+.bg-rose-400.text-white {
+  color: var(--on-danger);
+}
+
+/* Chip backgrounds that share a slate step with borders. */
+.bg-slate-800,
+.bg-slate-800\/60,
+.bg-slate-800\/80,
+.bg-slate-800\/90,
+.hover\:bg-slate-800:hover {
+  background-color: var(--bg-elevated);
+}
+.bg-slate-700\/40 {
+  background-color: var(--bg-elevated);
+}
+
+/* Keep control borders at >= 3:1 even when the utility asks for opacity. */
+.border-slate-700\/50,
+.border-slate-700\/60,
+.border-slate-700\/70,
+.border-slate-700\/80,
+.border-slate-600\/80 {
+  border-color: var(--border-control);
+}
+
+/* Hover overlays: darken on light, lighten on dark. */
+.hover\:bg-white\/\[0\.02\]:hover,
+.hover\:bg-white\/\[0\.03\]:hover,
+.hover\:bg-white\/\[0\.04\]:hover {
+  background-color: var(--hover-overlay);
+}
+
+/* Modal scrims tinted with charcoal instead of pure black. */
+.bg-black\/25,
+.bg-black\/30,
+.bg-black\/40,
+.bg-black\/60,
+.bg-black\/65,
+.bg-black\/70 {
+  background-color: var(--scrim);
+}
+
+/* Atlas graph + incident sparkline */
+.atlas-edge {
+  stroke: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.atlas-edge-label {
+  fill: var(--text-secondary);
+}
+.atlas-node {
+  fill: var(--bg-elevated);
+  stroke: var(--accent);
+}
+.atlas-node-selected {
+  fill: var(--accent-fill);
+  stroke: var(--accent);
+}
+.atlas-node-label {
+  fill: var(--text-primary);
+}
+.spark-area {
+  fill: var(--accent-muted);
+}
+.spark-line {
+  stroke: var(--accent);
+}
+
+/* Theme switch */
+.theme-toggle {
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
 }

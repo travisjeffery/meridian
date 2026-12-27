@@ -58,7 +58,7 @@
   <aside
     data-testid="inspector-drawer"
     aria-label="Artifact and Provenance Inspector"
-    class="inspector-drawer fixed inset-0 z-50 flex flex-col bg-[#0b0e13] lg:static lg:z-auto lg:w-[430px] lg:shrink-0 lg:border-l lg:border-slate-800/80 lg:bg-[#0d1118]"
+    class="inspector-drawer fixed inset-0 z-50 flex flex-col bg-base lg:static lg:z-auto lg:w-[430px] lg:shrink-0 lg:border-l lg:border-slate-800/80 lg:bg-inset"
   >
     <div
       class="flex items-center justify-between gap-2 border-b border-slate-800/80 px-3 pb-2.5"
@@ -106,7 +106,7 @@
     >
       {#if mode === 'artifacts'}
         {#if artifacts.length === 0}
-          <div class="rounded-xl border border-slate-800 bg-[#10151f] p-4 text-xs text-slate-400">
+          <div class="rounded-xl border border-slate-800 bg-raised p-4 text-xs text-slate-400">
             No artifacts stored yet. Structured cards (Incident, Diff, Table, Decision) and sandboxed HTML/SVG dashboards appear here.
           </div>
         {:else}
@@ -119,7 +119,7 @@
                 class="touch-target max-w-full rounded-xl border px-2.5 text-left text-xs font-medium transition {selectedArtifact?.artifact_id ===
                 art.artifact_id
                   ? 'border-teal-400/70 bg-teal-500/15 text-teal-100'
-                  : 'border-slate-800 bg-[#10151f] text-slate-300 hover:border-slate-700'}"
+                  : 'border-slate-800 bg-raised text-slate-300 hover:border-slate-700'}"
                 onclick={() => onSelectArtifact(art.artifact_id)}
               >
                 <span class="block truncate max-w-[200px]">{art.title}</span>
@@ -129,7 +129,7 @@
 
           {#if selectedArtifact}
             <div class="space-y-2.5 min-w-0">
-              <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-[#10151f] px-3 py-2 text-[11px]">
+              <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-raised px-3 py-2 text-[11px]">
                 <div class="min-w-0">
                   <div class="truncate font-semibold text-slate-100">{selectedArtifact.title}</div>
                   <div class="font-mono text-[10px] text-slate-400">

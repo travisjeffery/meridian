@@ -102,7 +102,7 @@
   {#if showNoteBox}
     <div
       data-testid="feedback-note-form"
-      class="rounded-xl border border-slate-800 bg-[#10151f] p-2.5 space-y-2"
+      class="rounded-xl border border-slate-800 bg-raised p-2.5 space-y-2"
     >
       <div class="flex flex-wrap items-center gap-2">
         <label class="text-[11px] text-slate-400" for={`fb-tag-${targetId}`}>Tag</label>
@@ -110,7 +110,7 @@
           id={`fb-tag-${targetId}`}
           data-testid="feedback-tag-select"
           bind:value={tag}
-          class="mobile-safe-input touch-target rounded-xl border border-slate-700 bg-[#0a0e14] px-2.5 text-slate-100"
+          class="mobile-safe-input touch-target rounded-xl border border-slate-700 bg-inset px-2.5 text-slate-100"
         >
           <option value="general">general</option>
           <option value="victorialogs">victorialogs</option>
@@ -127,7 +127,7 @@
         bind:value={note}
         rows="2"
         placeholder="Optional note or correction for the Weekly Reflector..."
-        class="mobile-safe-input w-full resize-none rounded-xl border border-slate-700 bg-[#0a0e14] px-3 py-2 text-slate-100 placeholder-slate-400 focus:border-teal-400/70 focus:outline-none"
+        class="mobile-safe-input w-full resize-none rounded-xl border border-slate-700 bg-inset px-3 py-2 text-slate-100 placeholder-slate-400 focus:border-teal-400/70 focus:outline-none"
       ></textarea>
       <div class="flex flex-wrap items-center gap-2">
         <button

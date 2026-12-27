@@ -39,7 +39,7 @@
 
 <section
   data-testid="card-diff"
-  class="w-full max-w-full min-w-0 rounded-2xl border border-slate-800 bg-[#10151f] p-3.5 space-y-2.5"
+  class="w-full max-w-full min-w-0 rounded-2xl border border-slate-800 bg-raised p-3.5 space-y-2.5"
 >
   <div class="flex flex-wrap items-start justify-between gap-2">
     <div class="min-w-0 flex-1 space-y-1">
@@ -83,7 +83,7 @@
 
   <div class="space-y-2">
     {#each card.hunks as hunk, idx (idx)}
-      <div class="max-w-full overflow-hidden rounded-xl border border-slate-800 bg-[#080b10]">
+      <div class="max-w-full overflow-hidden rounded-xl border border-slate-800 bg-inset">
         <button
           type="button"
           class="touch-target flex w-full items-center justify-between gap-2 border-b border-slate-800/80 bg-slate-900/70 px-3 text-left font-mono text-[11px] text-sky-300"

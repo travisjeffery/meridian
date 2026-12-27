@@ -731,7 +731,7 @@
       data-testid="atlas-subtab-memory"
       class="touch-target flex items-center justify-center gap-1.5 rounded-xl border px-2 text-xs font-semibold transition {subTab === 'memory'
         ? 'border-teal-400/60 bg-teal-500/15 text-teal-100'
-        : 'border-slate-800 bg-[#121721] text-slate-300 hover:border-slate-700'}"
+        : 'border-slate-800 bg-surface text-slate-300 hover:border-slate-700'}"
       onclick={() => void switchSubTab('memory')}
     >
       <span>Memory</span>
@@ -752,7 +752,7 @@
       data-testid="atlas-subtab-proactive"
       class="touch-target flex items-center justify-center rounded-xl border px-2 text-xs font-semibold transition {subTab === 'proactive'
         ? 'border-teal-400/60 bg-teal-500/15 text-teal-100'
-        : 'border-slate-800 bg-[#121721] text-slate-300 hover:border-slate-700'}"
+        : 'border-slate-800 bg-surface text-slate-300 hover:border-slate-700'}"
       onclick={() => void switchSubTab('proactive')}
     >
       Proactive
@@ -765,7 +765,7 @@
       data-testid="atlas-subtab-watches"
       class="touch-target flex items-center justify-center gap-1.5 rounded-xl border px-2 text-xs font-semibold transition {subTab === 'watches'
         ? 'border-teal-400/60 bg-teal-500/15 text-teal-100'
-        : 'border-slate-800 bg-[#121721] text-slate-300 hover:border-slate-700'}"
+        : 'border-slate-800 bg-surface text-slate-300 hover:border-slate-700'}"
       onclick={() => void switchSubTab('watches')}
     >
       <span>Watches</span>
@@ -786,7 +786,7 @@
       data-testid="atlas-subtab-tools"
       class="touch-target flex items-center justify-center rounded-xl border px-2 text-xs font-semibold transition {subTab === 'tools'
         ? 'border-teal-400/60 bg-teal-500/15 text-teal-100'
-        : 'border-slate-800 bg-[#121721] text-slate-300 hover:border-slate-700'}"
+        : 'border-slate-800 bg-surface text-slate-300 hover:border-slate-700'}"
       onclick={() => void switchSubTab('tools')}
     >
       Tools &amp; Skills
@@ -799,7 +799,7 @@
       data-testid="atlas-subtab-mcp"
       class="touch-target flex items-center justify-center rounded-xl border px-2 text-xs font-semibold transition {subTab === 'mcp'
         ? 'border-teal-400/60 bg-teal-500/15 text-teal-100'
-        : 'border-slate-800 bg-[#121721] text-slate-300 hover:border-slate-700'}"
+        : 'border-slate-800 bg-surface text-slate-300 hover:border-slate-700'}"
       onclick={() => void switchSubTab('mcp')}
     >
       MCP Health
@@ -832,7 +832,7 @@
   {#if subTab === 'memory'}
     <section class="space-y-3" data-testid="atlas-memory-section">
       <!-- Search + As-Of Controls -->
-      <div class="rounded-2xl border border-slate-800 bg-[#121721] p-3 space-y-2.5">
+      <div class="rounded-2xl border border-slate-800 bg-surface p-3 space-y-2.5">
         <form
           class="flex flex-col gap-2 sm:flex-row"
           onsubmit={(ev) => {
@@ -846,7 +846,7 @@
             placeholder="Hybrid search (Vector + BM25 + 2-hop graph)..."
             aria-label="Search bi-temporal memory"
             data-testid="memory-search-input"
-            class="mobile-safe-input min-w-0 flex-1 rounded-xl border border-slate-700/80 bg-[#0b0e13] px-3 py-2 text-slate-100 placeholder-slate-400 focus:border-teal-400/70 focus:outline-none"
+            class="mobile-safe-input min-w-0 flex-1 rounded-xl border border-slate-700/80 bg-base px-3 py-2 text-slate-100 placeholder-slate-400 focus:border-teal-400/70 focus:outline-none"
           />
           <button
             type="submit"
@@ -869,7 +869,7 @@
               bind:value={asOfInput}
               onchange={() => void handleMemorySearch()}
               data-testid="memory-asof-input"
-              class="mobile-safe-input min-w-0 flex-1 rounded-xl border border-slate-700/80 bg-[#0b0e13] px-2.5 py-2 text-slate-100 focus:border-teal-400/70 focus:outline-none"
+              class="mobile-safe-input min-w-0 flex-1 rounded-xl border border-slate-700/80 bg-base px-2.5 py-2 text-slate-100 focus:border-teal-400/70 focus:outline-none"
             />
           </div>
           <div class="flex flex-wrap items-center gap-1.5">
@@ -948,7 +948,7 @@
 
         {#if showAddFact}
           <form
-            class="mt-2 space-y-2 rounded-xl border border-slate-700/80 bg-[#0b0e13] p-3"
+            class="mt-2 space-y-2 rounded-xl border border-slate-700/80 bg-base p-3"
             onsubmit={(ev) => {
               ev.preventDefault();
               void handleAddFact();
@@ -960,12 +960,12 @@
                 bind:value={newFactEntity}
                 placeholder="Entity (e.g. Meridian)"
                 aria-label="Entity name"
-                class="mobile-safe-input rounded-xl border border-slate-700 bg-[#121721] px-3 py-2 text-slate-100"
+                class="mobile-safe-input rounded-xl border border-slate-700 bg-surface px-3 py-2 text-slate-100"
               />
               <select
                 bind:value={newFactKind}
                 aria-label="Entity kind"
-                class="mobile-safe-input rounded-xl border border-slate-700 bg-[#121721] px-3 py-2 text-slate-100"
+                class="mobile-safe-input rounded-xl border border-slate-700 bg-surface px-3 py-2 text-slate-100"
               >
                 <option value="project">project</option>
                 <option value="service">service</option>
@@ -981,7 +981,7 @@
                 bind:value={newFactPredicate}
                 placeholder="Predicate (e.g. primary_db)"
                 aria-label="Predicate"
-                class="mobile-safe-input rounded-xl border border-slate-700 bg-[#121721] px-3 py-2 text-slate-100"
+                class="mobile-safe-input rounded-xl border border-slate-700 bg-surface px-3 py-2 text-slate-100"
               />
             </div>
             <textarea
@@ -989,7 +989,7 @@
               bind:value={newFactContent}
               placeholder="Claim content..."
               aria-label="Claim content"
-              class="mobile-safe-input w-full rounded-xl border border-slate-700 bg-[#121721] px-3 py-2 text-slate-100"
+              class="mobile-safe-input w-full rounded-xl border border-slate-700 bg-surface px-3 py-2 text-slate-100"
             ></textarea>
             <div class="flex flex-wrap items-center justify-between gap-2">
               <label class="flex items-center gap-2 text-xs text-slate-300">
@@ -1026,7 +1026,7 @@
             {#each pendingProposals as prop (prop.proposal_id)}
               <div
                 data-testid="memory-proposal-card"
-                class="rounded-xl border border-amber-500/30 bg-[#121721] p-3 space-y-2"
+                class="rounded-xl border border-amber-500/30 bg-surface p-3 space-y-2"
               >
                 <div class="flex flex-wrap items-center gap-1.5 text-xs">
                   <span class="font-semibold text-slate-100">{prop.entity_name}</span>
@@ -1066,7 +1066,7 @@
 
       <!-- Entity Graph View -->
       <div
-        class="rounded-2xl border border-slate-800 bg-[#121721] p-3 space-y-2"
+        class="rounded-2xl border border-slate-800 bg-surface p-3 space-y-2"
         data-testid="memory-entity-graph"
       >
         <div class="flex flex-wrap items-center justify-between gap-2">
@@ -1085,7 +1085,7 @@
         </div>
 
         {#if graphLayout.nodes.length > 0}
-          <div class="w-full overflow-hidden rounded-xl border border-slate-800/80 bg-[#0b0e13]">
+          <div class="w-full overflow-hidden rounded-xl border border-slate-800/80 bg-base">
             <svg
               viewBox="0 0 600 210"
               class="block h-auto w-full max-w-full"
@@ -1098,14 +1098,14 @@
                   y1={e.y1}
                   x2={e.x2}
                   y2={e.y2}
-                  stroke="rgba(45, 212, 191, 0.35)"
+                  class="atlas-edge"
                   stroke-width="1.5"
                 />
                 <text
                   x={e.mx}
                   y={e.my - 4}
                   text-anchor="middle"
-                  fill="#94a3b8"
+                  class="atlas-edge-label"
                   font-size="10"
                 >
                   {e.edge.relation}
@@ -1131,8 +1131,7 @@
                     cx={n.x}
                     cy={n.y}
                     r="16"
-                    fill={selectedEntityId === n.entity.entity_id ? '#14b8a6' : '#18202d'}
-                    stroke="#2dd4bf"
+                    class={selectedEntityId === n.entity.entity_id ? 'atlas-node atlas-node-selected' : 'atlas-node'}
                     stroke-width="1.5"
                   />
                   <text
@@ -1140,7 +1139,7 @@
                     x={n.x}
                     y={n.y + 28}
                     text-anchor="middle"
-                    fill="#e2e8f0"
+                    class="atlas-node-label"
                     font-size="11"
                     font-weight="600"
                   >
@@ -1187,7 +1186,7 @@
         </div>
 
         {#if displayedClaims.length === 0}
-          <div class="rounded-2xl border border-slate-800 bg-[#121721] p-4 text-xs text-slate-400">
+          <div class="rounded-2xl border border-slate-800 bg-surface p-4 text-xs text-slate-400">
             No matching claims for this query and as-of time window.
           </div>
         {/if}
@@ -1195,7 +1194,7 @@
         {#each displayedClaims as item (item.claim.claim_id)}
           <article
             data-testid="memory-claim-card"
-            class="rounded-2xl border bg-[#121721] p-3 space-y-2 {item.claim.tx_to_ms
+            class="rounded-2xl border bg-surface p-3 space-y-2 {item.claim.tx_to_ms
               ? 'border-slate-800/70 opacity-75'
               : item.claim.pinned
                 ? 'border-teal-500/40'
@@ -1282,7 +1281,7 @@
 
             {#if correctingClaimId === item.claim.claim_id}
               <form
-                class="mt-2 space-y-2 rounded-xl border border-amber-500/30 bg-[#0b0e13] p-2.5"
+                class="mt-2 space-y-2 rounded-xl border border-amber-500/30 bg-base p-2.5"
                 onsubmit={(ev) => {
                   ev.preventDefault();
                   void handleSaveCorrection(item.claim.claim_id);
@@ -1293,7 +1292,7 @@
                   bind:value={correctionText}
                   aria-label="Corrected claim content"
                   data-testid="claim-correct-input"
-                  class="mobile-safe-input w-full rounded-xl border border-slate-700 bg-[#121721] px-3 py-2 text-slate-100"
+                  class="mobile-safe-input w-full rounded-xl border border-slate-700 bg-surface px-3 py-2 text-slate-100"
                 ></textarea>
                 <div class="flex flex-wrap gap-2">
                   <button
@@ -1329,7 +1328,7 @@
     <section class="space-y-3" data-testid="atlas-proactive-section">
       <!-- Timing Wheel & Wake Budget Strip -->
       <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
-        <div class="rounded-2xl border border-slate-800 bg-[#121721] p-3 space-y-1">
+        <div class="rounded-2xl border border-slate-800 bg-surface p-3 space-y-1">
           <div class="text-xs font-semibold text-slate-200">
             4-Level 100ms Timing Wheel
           </div>
@@ -1345,7 +1344,7 @@
           </div>
         </div>
 
-        <div class="rounded-2xl border border-slate-800 bg-[#121721] p-3 space-y-1">
+        <div class="rounded-2xl border border-slate-800 bg-surface p-3 space-y-1">
           <div class="text-xs font-semibold text-slate-200">
             Wake-Storm &amp; Cost Budget Guard
           </div>
@@ -1381,7 +1380,7 @@
 
         {#if showAddCadence}
           <form
-            class="rounded-2xl border border-slate-700 bg-[#121721] p-3 space-y-2"
+            class="rounded-2xl border border-slate-700 bg-surface p-3 space-y-2"
             onsubmit={(ev) => {
               ev.preventDefault();
               void handleCreateCadence();
@@ -1393,21 +1392,21 @@
                 bind:value={newCadenceName}
                 placeholder="Cadence name"
                 aria-label="Cadence name"
-                class="mobile-safe-input rounded-xl border border-slate-700 bg-[#0b0e13] px-3 py-2 text-slate-100"
+                class="mobile-safe-input rounded-xl border border-slate-700 bg-base px-3 py-2 text-slate-100"
               />
               <input
                 type="text"
                 bind:value={newCadenceCron}
                 placeholder="0 9 * * 1-5"
                 aria-label="Cron expression"
-                class="mobile-safe-input rounded-xl border border-slate-700 bg-[#0b0e13] px-3 py-2 font-mono text-slate-100"
+                class="mobile-safe-input rounded-xl border border-slate-700 bg-base px-3 py-2 font-mono text-slate-100"
               />
               <input
                 type="text"
                 bind:value={newCadenceTz}
                 placeholder="America/Toronto"
                 aria-label="Timezone"
-                class="mobile-safe-input rounded-xl border border-slate-700 bg-[#0b0e13] px-3 py-2 font-mono text-slate-100"
+                class="mobile-safe-input rounded-xl border border-slate-700 bg-base px-3 py-2 font-mono text-slate-100"
               />
             </div>
             <input
@@ -1415,7 +1414,7 @@
               bind:value={newCadenceObjective}
               placeholder="Objective template..."
               aria-label="Objective template"
-              class="mobile-safe-input w-full rounded-xl border border-slate-700 bg-[#0b0e13] px-3 py-2 text-slate-100"
+              class="mobile-safe-input w-full rounded-xl border border-slate-700 bg-base px-3 py-2 text-slate-100"
             />
             <button
               type="submit"
@@ -1430,7 +1429,7 @@
         {#each cadences as cad (cad.spec.id)}
           <article
             data-testid="cadence-card"
-            class="rounded-2xl border border-slate-800 bg-[#121721] p-3 space-y-2"
+            class="rounded-2xl border border-slate-800 bg-surface p-3 space-y-2"
           >
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="min-w-0">
@@ -1499,7 +1498,7 @@
         {#each sentinels as sent (sent.spec.id)}
           <article
             data-testid="sentinel-card"
-            class="rounded-2xl border border-slate-800 bg-[#121721] p-3 space-y-2"
+            class="rounded-2xl border border-slate-800 bg-surface p-3 space-y-2"
           >
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="min-w-0">
@@ -1576,7 +1575,7 @@
       <!-- Recent Proactive Runs -->
       {#if proactiveRuns.length > 0}
         <div
-          class="rounded-2xl border border-slate-800 bg-[#121721] p-3 space-y-2"
+          class="rounded-2xl border border-slate-800 bg-surface p-3 space-y-2"
           data-testid="proactive-runs-list"
         >
           <h2 class="text-xs font-semibold uppercase tracking-wide text-slate-300">
@@ -1584,7 +1583,7 @@
           </h2>
           <div class="space-y-1.5">
             {#each proactiveRuns.slice(0, 8) as run (run.run_id)}
-              <div class="rounded-xl border border-slate-800/80 bg-[#0b0e13] px-2.5 py-2 text-xs">
+              <div class="rounded-xl border border-slate-800/80 bg-base px-2.5 py-2 text-xs">
                 <div class="flex flex-wrap items-center justify-between gap-1">
                   <span class="font-semibold text-slate-200">{run.source_name}</span>
                   <span class="font-mono text-[10px] text-slate-400">
@@ -1604,7 +1603,7 @@
   <!-- ====================================================================== -->
   {:else if subTab === 'watches'}
     <section class="space-y-3" data-testid="atlas-watches-section">
-      <div class="rounded-2xl border border-slate-800 bg-[#121721] p-3 space-y-2.5">
+      <div class="rounded-2xl border border-slate-800 bg-surface p-3 space-y-2.5">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 class="text-xs font-semibold uppercase tracking-wide text-slate-200">
@@ -1630,7 +1629,7 @@
             onchange={() => void refreshWatchesData()}
             aria-label="Filter watches by kind"
             data-testid="watch-kind-filter"
-            class="mobile-safe-input rounded-xl border border-slate-700/80 bg-[#0b0e13] px-3 py-2 text-slate-100"
+            class="mobile-safe-input rounded-xl border border-slate-700/80 bg-base px-3 py-2 text-slate-100"
           >
             <option value="">All kinds</option>
             <option value="quartermaster">quartermaster</option>
@@ -1672,7 +1671,7 @@
         {#if showAddWatch}
           <form
             data-testid="watch-add-form"
-            class="space-y-2 rounded-xl border border-slate-700/80 bg-[#0b0e13] p-3"
+            class="space-y-2 rounded-xl border border-slate-700/80 bg-base p-3"
             onsubmit={(ev) => {
               ev.preventDefault();
               void handleAddWatch();
@@ -1683,7 +1682,7 @@
                 bind:value={newWatchKind}
                 aria-label="Watch kind"
                 data-testid="watch-add-kind"
-                class="mobile-safe-input rounded-xl border border-slate-700 bg-[#121721] px-3 py-2 text-slate-100"
+                class="mobile-safe-input rounded-xl border border-slate-700 bg-surface px-3 py-2 text-slate-100"
               >
                 <option value="quartermaster">quartermaster</option>
                 <option value="systemd_unit">systemd_unit</option>
@@ -1696,7 +1695,7 @@
                 placeholder={watchTargetPlaceholder(newWatchKind)}
                 aria-label="Watch target"
                 data-testid="watch-add-target"
-                class="mobile-safe-input rounded-xl border border-slate-700 bg-[#121721] px-3 py-2 font-mono text-slate-100 placeholder-slate-400"
+                class="mobile-safe-input rounded-xl border border-slate-700 bg-surface px-3 py-2 font-mono text-slate-100 placeholder-slate-400"
               />
             </div>
             <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -1706,7 +1705,7 @@
                 placeholder="Optional label..."
                 aria-label="Watch label"
                 data-testid="watch-add-label"
-                class="mobile-safe-input rounded-xl border border-slate-700 bg-[#121721] px-3 py-2 text-slate-100 placeholder-slate-400"
+                class="mobile-safe-input rounded-xl border border-slate-700 bg-surface px-3 py-2 text-slate-100 placeholder-slate-400"
               />
               {#if newWatchKind === 'systemd_unit'}
                 <input
@@ -1715,11 +1714,11 @@
                   placeholder="Optional log file path (4 KiB tail)..."
                   aria-label="Log file path"
                   data-testid="watch-add-log-path"
-                  class="mobile-safe-input rounded-xl border border-slate-700 bg-[#121721] px-3 py-2 font-mono text-slate-100 placeholder-slate-400"
+                  class="mobile-safe-input rounded-xl border border-slate-700 bg-surface px-3 py-2 font-mono text-slate-100 placeholder-slate-400"
                 />
               {/if}
             </div>
-            <div class="space-y-2 rounded-xl border border-slate-800 bg-[#121721]/60 p-2.5">
+            <div class="space-y-2 rounded-xl border border-slate-800 bg-surface/60 p-2.5">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <label
                   for="watch-followup-prompt-input"
@@ -1736,7 +1735,7 @@
                     bind:value={newWatchFollowUpMaxRuns}
                     aria-label="Follow-up max runs"
                     data-testid="watch-add-followup-max-runs"
-                    class="mobile-safe-input rounded-lg border border-slate-700 bg-[#0b0e13] px-2 py-1 text-slate-100"
+                    class="mobile-safe-input rounded-lg border border-slate-700 bg-base px-2 py-1 text-slate-100"
                   >
                     <option value={1}>1</option>
                     <option value={2}>2</option>
@@ -1751,7 +1750,7 @@
                 placeholder="Optional follow-up prompt to run as a Meridian turn on trigger (e.g. Review this PR and report blockers)..."
                 aria-label="Follow-up prompt"
                 data-testid="watch-add-followup-prompt"
-                class="mobile-safe-input w-full rounded-xl border border-slate-700 bg-[#0b0e13] px-3 py-2 text-slate-100 placeholder-slate-400"
+                class="mobile-safe-input w-full rounded-xl border border-slate-700 bg-base px-3 py-2 text-slate-100 placeholder-slate-400"
               ></textarea>
               <div class="space-y-1">
                 <div class="text-[11px] text-slate-400">Trigger states</div>
@@ -1768,7 +1767,7 @@
                         trig,
                       )
                         ? 'border-violet-400/60 bg-violet-500/20 text-violet-100'
-                        : 'border-slate-700/80 bg-[#0b0e13] text-slate-400'}"
+                        : 'border-slate-700/80 bg-base text-slate-400'}"
                       onclick={() => toggleWatchFollowUpTrigger(trig)}
                     >
                       {trig}
@@ -1792,7 +1791,7 @@
       {#if watches.length === 0}
         <div
           data-testid="watches-empty"
-          class="rounded-2xl border border-slate-800 bg-[#121721] p-4 text-xs text-slate-400"
+          class="rounded-2xl border border-slate-800 bg-surface p-4 text-xs text-slate-400"
         >
           No watches match this filter. Watches are auto-registered on Quartermaster dispatches and background DAG runs, or added manually above.
         </div>
@@ -1801,7 +1800,7 @@
           {#each watches as w (w.watch_id)}
             <article
               data-testid="watch-card"
-              class="rounded-2xl border border-slate-800 bg-[#121721] p-3 space-y-2"
+              class="rounded-2xl border border-slate-800 bg-surface p-3 space-y-2"
             >
               <div class="flex flex-wrap items-start justify-between gap-2">
                 <div class="min-w-0 flex-1 space-y-1">
@@ -1900,7 +1899,7 @@
   {:else if subTab === 'tools'}
     <section class="space-y-3" data-testid="atlas-tools-section">
       <!-- Tier-0 Budget & Thread Compaction Card -->
-      <div class="rounded-2xl border border-slate-800 bg-[#121721] p-3 space-y-2">
+      <div class="rounded-2xl border border-slate-800 bg-surface p-3 space-y-2">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
             <div class="text-xs font-semibold text-slate-100">
@@ -1916,7 +1915,7 @@
         </div>
 
         {#if threadContext}
-          <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-[#0b0e13] px-3 py-2 text-xs">
+          <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-base px-3 py-2 text-xs">
             <div class="space-y-0.5">
               <div class="font-mono text-teal-200">
                 KV-Cache Hit: {(threadContext.telemetry.cache_hit_ratio_bps / 100).toFixed(1)}% ·
@@ -1951,13 +1950,13 @@
             placeholder="Search tools across 14 mcp-mux servers..."
             aria-label="Search progressive tools"
             data-testid="catalog-tool-search"
-            class="mobile-safe-input min-w-0 flex-1 rounded-xl border border-slate-700/80 bg-[#0b0e13] px-3 py-2 text-slate-100 placeholder-slate-400"
+            class="mobile-safe-input min-w-0 flex-1 rounded-xl border border-slate-700/80 bg-base px-3 py-2 text-slate-100 placeholder-slate-400"
           />
           <select
             bind:value={toolServerFilter}
             onchange={() => void refreshToolsData()}
             aria-label="Filter by server"
-            class="mobile-safe-input rounded-xl border border-slate-700/80 bg-[#0b0e13] px-3 py-2 text-slate-100"
+            class="mobile-safe-input rounded-xl border border-slate-700/80 bg-base px-3 py-2 text-slate-100"
           >
             <option value="">All servers</option>
             {#each catalogTools?.server_directory ?? [] as srv (srv.name)}
@@ -1981,7 +1980,7 @@
         {#each (catalogTools?.tools ?? []).slice(0, 24) as t (t.tool_id)}
           <div
             data-testid="catalog-tool-card"
-            class="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-800 bg-[#121721] p-3"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-800 bg-surface p-3"
           >
             <div class="min-w-0 flex-1 space-y-0.5">
               <div class="flex flex-wrap items-center gap-1.5">
@@ -2018,7 +2017,7 @@
         {#each catalogSkills as sk (sk.skill_id)}
           <div
             data-testid="catalog-skill-card"
-            class="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-800 bg-[#121721] p-3"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-800 bg-surface p-3"
           >
             <div class="min-w-0 flex-1 space-y-1">
               <div class="flex flex-wrap items-center gap-1.5">
@@ -2057,7 +2056,7 @@
     <section class="space-y-3" data-testid="atlas-mcp-section">
       <!-- Token Health & Security Card -->
       <div
-        class="rounded-2xl border border-slate-800 bg-[#121721] p-3 space-y-2"
+        class="rounded-2xl border border-slate-800 bg-surface p-3 space-y-2"
         data-testid="mcp-token-health-card"
       >
         <div class="flex flex-wrap items-center justify-between gap-2">
@@ -2078,14 +2077,14 @@
         </div>
 
         <div class="grid grid-cols-1 gap-2 text-xs sm:grid-cols-3">
-          <div class="rounded-xl border border-slate-800 bg-[#0b0e13] p-2.5">
+          <div class="rounded-xl border border-slate-800 bg-base p-2.5">
             <div class="text-[11px] text-slate-400">Token Permissions</div>
             <div class="font-mono text-slate-100">
               {mcpHealth?.token_health.mode_octal ?? '—'} ·
               {mcpHealth?.token_health.permissions_ok_0600 ? '0600 OK' : 'Check chmod 600'}
             </div>
           </div>
-          <div class="rounded-xl border border-slate-800 bg-[#0b0e13] p-2.5">
+          <div class="rounded-xl border border-slate-800 bg-base p-2.5">
             <div class="text-[11px] text-slate-400">Token Age</div>
             <div class="font-mono text-slate-100">
               {mcpHealth?.token_health.age_hours != null
@@ -2093,7 +2092,7 @@
                 : 'n/a'}
             </div>
           </div>
-          <div class="rounded-xl border border-slate-800 bg-[#0b0e13] p-2.5">
+          <div class="rounded-xl border border-slate-800 bg-base p-2.5">
             <div class="text-[11px] text-slate-400">Admitter Boundary</div>
             <div class="font-mono text-teal-200">
               {mcpHealth?.admitter_excluded_layers ?? 3}-Layer Hard Exclude
@@ -2107,7 +2106,7 @@
         {#each mcpHealth?.servers ?? [] as srv (srv.name)}
           <div
             data-testid="mcp-server-health-card"
-            class="rounded-2xl border border-slate-800 bg-[#121721] p-3 space-y-1.5"
+            class="rounded-2xl border border-slate-800 bg-surface p-3 space-y-1.5"
           >
             <div class="flex flex-wrap items-center justify-between gap-2">
               <span class="font-mono text-sm font-semibold text-slate-100">{srv.name}</span>

@@ -134,6 +134,41 @@
   let sidebarOpen = $state(false);
   let mcpOpen = $state(false);
   let headerMenuOpen = $state(false);
+  type ThemePref = 'system' | 'light' | 'dark';
+  let themePref = $state<ThemePref>('system');
+  const THEME_STORAGE_KEY = 'meridian-theme';
+
+  function resolvedTheme(pref: ThemePref): 'light' | 'dark' {
+    if (pref === 'light' || pref === 'dark') return pref;
+    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  }
+
+  function applyTheme(pref: ThemePref) {
+    themePref = pref;
+    const root = document.documentElement;
+    if (pref === 'system') root.removeAttribute('data-theme');
+    else root.setAttribute('data-theme', pref);
+    try {
+      if (pref === 'system') window.localStorage.removeItem(THEME_STORAGE_KEY);
+      else window.localStorage.setItem(THEME_STORAGE_KEY, pref);
+    } catch {
+      // storage unavailable; theme still applies for this session
+    }
+    const color = resolvedTheme(pref) === 'dark' ? '#252523' : '#faf6ea';
+    for (const meta of document.querySelectorAll('meta[name="theme-color"]')) {
+      meta.removeAttribute('media');
+      meta.setAttribute('content', color);
+    }
+  }
+
+  function cycleTheme() {
+    const order: ThemePref[] = ['system', 'light', 'dark'];
+    applyTheme(order[(order.indexOf(themePref) + 1) % order.length]);
+  }
+
+  const themeLabel = $derived(
+    themePref === 'system' ? 'System' : themePref === 'light' ? 'Light' : 'Dark',
+  );
   let autoScroll = $state(true);
 
   let scrollEl: HTMLElement | undefined = $state();
@@ -1316,6 +1351,17 @@
 
   onMount(() => {
     const cleanupViewport = mountIosViewportEngine();
+    try {
+      const savedTheme = window.localStorage.getItem(THEME_STORAGE_KEY);
+      applyTheme(savedTheme === 'light' || savedTheme === 'dark' ? savedTheme : 'system');
+    } catch {
+      applyTheme('system');
+    }
+    const themeMedia = window.matchMedia('(prefers-color-scheme: dark)');
+    const onThemeMedia = () => {
+      if (themePref === 'system') applyTheme('system');
+    };
+    themeMedia.addEventListener('change', onThemeMedia);
     let streamHandle: { close: () => void } | null = null;
 
     try {
@@ -1392,6 +1438,7 @@
 
     return () => {
       cleanupViewport();
+      themeMedia.removeEventListener('change', onThemeMedia);
       releaseMicrophoneTracks();
       clearPendingAttachments();
       streamHandle?.close();
@@ -1417,7 +1464,7 @@
   {/if}
 
   <aside
-    class="sidebar-panel fixed inset-y-0 left-0 z-40 flex w-72 max-w-[82vw] flex-col border-r border-slate-800/80 bg-[#0d1118] transition-transform duration-200 md:static md:translate-x-0 {sidebarOpen
+    class="sidebar-panel fixed inset-y-0 left-0 z-40 flex w-72 max-w-[82vw] flex-col border-r border-slate-800/80 bg-inset transition-transform duration-200 md:static md:translate-x-0 {sidebarOpen
       ? 'translate-x-0'
       : '-translate-x-full'}"
     aria-label="Threads"
@@ -1426,7 +1473,7 @@
       <div class="flex items-center gap-2 min-w-0">
         <span
           class="inline-block h-2.5 w-2.5 shrink-0 rounded-full {sseConnected
-            ? 'bg-teal-400 shadow-[0_0_8px_rgba(45,212,191,0.7)]'
+            ? 'bg-teal-400 shadow-[0_0_8px_var(--accent)]'
             : 'bg-amber-400'}"
           title={sseConnected ? 'Connected' : 'Reconnecting'}
         ></span>
@@ -1535,7 +1582,7 @@
                 data-testid="rename-thread-input"
                 aria-label="New thread title"
                 maxlength="120"
-                class="mobile-safe-input min-w-0 flex-1 rounded-lg border border-teal-400/50 bg-[#0d1118] px-2 py-1 text-slate-100 outline-none"
+                class="mobile-safe-input min-w-0 flex-1 rounded-lg border border-teal-400/50 bg-inset px-2 py-1 text-slate-100 outline-none"
                 bind:value={editingThreadTitle}
                 onkeydown={(ev) => {
                   if (ev.key === 'Escape') {
@@ -1620,7 +1667,7 @@
         data-testid="drop-zone-overlay"
         class="pointer-events-none absolute inset-2 z-30 flex items-center justify-center rounded-2xl border-2 border-dashed border-teal-400/80 bg-teal-950/70 backdrop-blur-xs"
       >
-        <div class="rounded-xl border border-teal-400/40 bg-[#0d1118]/90 px-4 py-2 text-sm font-semibold text-teal-200">
+        <div class="rounded-xl border border-teal-400/40 bg-inset/90 px-4 py-2 text-sm font-semibold text-teal-200">
           Drop photo(s) to attach
         </div>
       </div>
@@ -1680,7 +1727,7 @@
         <label class="sr-only" for="harness-select">Chat backend</label>
         <select
           id="harness-select"
-          class="mobile-safe-input touch-target hidden sm:block rounded-xl border border-slate-700/80 bg-[#121721] px-2 text-slate-200"
+          class="mobile-safe-input touch-target hidden sm:block rounded-xl border border-slate-700/80 bg-surface px-2 text-slate-200"
           bind:value={selectedHarness}
           aria-label="Chat backend"
         >
@@ -1695,7 +1742,7 @@
         <button
           type="button"
           data-testid="header-refresh-btn"
-          class="touch-target hidden sm:inline-flex shrink-0 items-center justify-center rounded-xl border border-slate-700/80 bg-[#121721] px-2.5 text-xs font-medium text-slate-200 hover:border-teal-400/60"
+          class="touch-target hidden sm:inline-flex shrink-0 items-center justify-center rounded-xl border border-slate-700/80 bg-surface px-2.5 text-xs font-medium text-slate-200 hover:border-teal-400/60"
           onclick={refreshActiveTab}
         >
           Refresh
@@ -1707,7 +1754,7 @@
         data-testid="inspector-toggle-btn"
         class="touch-target shrink-0 rounded-xl border px-2.5 text-xs font-medium transition {inspectorOpen
           ? 'border-teal-400/70 bg-teal-500/15 text-teal-100'
-          : 'border-slate-700/80 bg-[#121721] text-slate-200 hover:border-teal-400/60'}"
+          : 'border-slate-700/80 bg-surface text-slate-200 hover:border-teal-400/60'}"
         onclick={() => {
           headerMenuOpen = false;
           inspectorOpen = !inspectorOpen;
@@ -1719,7 +1766,7 @@
       <button
         type="button"
         data-testid="header-mcp-btn"
-        class="touch-target hidden sm:inline-flex shrink-0 items-center justify-center rounded-xl border border-slate-700/80 bg-[#121721] px-2.5 text-xs font-medium text-teal-200 hover:border-teal-400/60"
+        class="touch-target hidden sm:inline-flex shrink-0 items-center justify-center rounded-xl border border-slate-700/80 bg-surface px-2.5 text-xs font-medium text-teal-200 hover:border-teal-400/60"
         onclick={() => (mcpOpen = true)}
       >
         MCP
@@ -1728,7 +1775,7 @@
       <button
         type="button"
         data-testid="header-new-thread-btn"
-        class="touch-target hidden sm:inline-flex shrink-0 items-center justify-center rounded-xl border border-slate-700/80 bg-[#121721] px-2.5 text-base font-medium text-slate-100 hover:border-teal-400/60"
+        class="touch-target hidden sm:inline-flex shrink-0 items-center justify-center rounded-xl border border-slate-700/80 bg-surface px-2.5 text-base font-medium text-slate-100 hover:border-teal-400/60"
         aria-label="New thread"
         onclick={handleNewThread}
       >
@@ -1737,10 +1784,22 @@
 
       <button
         type="button"
+        data-testid="theme-toggle-btn"
+        class="theme-toggle touch-target hidden sm:inline-flex shrink-0 rounded-xl border border-slate-700/80 bg-surface px-2.5 text-xs font-medium text-slate-200 hover:border-teal-400/60"
+        aria-label="Theme: {themeLabel}. Switch theme"
+        title="Theme: {themeLabel}"
+        onclick={cycleTheme}
+      >
+        <span aria-hidden="true">{themePref === 'dark' ? '☾' : themePref === 'light' ? '☀' : '◐'}</span>
+        <span>{themeLabel}</span>
+      </button>
+
+      <button
+        type="button"
         data-testid="header-overflow-btn"
         class="touch-target inline-flex sm:hidden shrink-0 items-center justify-center rounded-xl border px-2 text-base font-semibold transition {headerMenuOpen
           ? 'border-teal-400/70 bg-teal-500/15 text-teal-100'
-          : 'border-slate-700/80 bg-[#121721] text-slate-200 hover:border-teal-400/60'}"
+          : 'border-slate-700/80 bg-surface text-slate-200 hover:border-teal-400/60'}"
         aria-label="More header actions"
         aria-haspopup="true"
         aria-expanded={headerMenuOpen}
@@ -1835,7 +1894,7 @@
           {#if latestKvTelemetry}
             <div
               data-testid="kv-cache-pill"
-              class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800/80 bg-[#10151f]/90 px-3 py-1.5 text-[11px] text-slate-300"
+              class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800/80 bg-raised/90 px-3 py-1.5 text-[11px] text-slate-300"
             >
               <div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono">
                 <span class="font-semibold text-teal-300">
@@ -1879,7 +1938,7 @@
           {/if}
 
           {#if messages.length === 0 && !streamingText && orphanTraces.length === 0}
-            <div class="my-8 rounded-2xl border border-slate-800/80 bg-[#111620]/80 p-5 text-center space-y-2">
+            <div class="my-8 rounded-2xl border border-slate-800/80 bg-elevated/80 p-5 text-center space-y-2">
               <div class="text-base font-semibold text-slate-100">Meridian Ready</div>
               <p class="text-sm text-slate-400">
                 Local-first event-sourced assistant powered by <span class="font-mono text-teal-300">agy</span> / <span class="font-mono text-teal-300">pi</span> with draft-before-send <span class="font-mono text-slate-200">mcp-mux</span> tools and dynamic DAG workers.
@@ -2001,7 +2060,7 @@
                 {#if (audiosByMsg.get(msg.message_id) ?? []).length > 0}
                   <div class="space-y-1.5 pt-1" data-testid="assistant-audio-list">
                     {#each audiosByMsg.get(msg.message_id) ?? [] as aud (aud.media_id)}
-                      <div class="inline-flex max-w-full flex-col gap-1 rounded-xl border border-teal-500/30 bg-[#10151f] px-3 py-2">
+                      <div class="inline-flex max-w-full flex-col gap-1 rounded-xl border border-teal-500/30 bg-raised px-3 py-2">
                         <div class="flex items-center gap-2 text-[11px] font-medium text-teal-200">
                           <span>Voice reply</span>
                           {#if typeof aud.duration_ms === 'number' && aud.duration_ms > 0}
@@ -2143,7 +2202,7 @@
           {/if}
 
           {#if isTurnRunning}
-            <article class="w-full max-w-full rounded-2xl border border-slate-800/80 bg-[#10151f] p-3.5 space-y-2">
+            <article class="w-full max-w-full rounded-2xl border border-slate-800/80 bg-raised p-3.5 space-y-2">
               <div class="flex items-center gap-2 text-xs text-teal-300">
                 <span class="h-2 w-2 rounded-full bg-teal-400 animate-pulse"></span>
                 <span>Streaming via {harnessLabel(selectedHarness)}...</span>
@@ -2170,7 +2229,7 @@
         {#if !autoScroll}
           <button
             type="button"
-            class="touch-target sticky bottom-3 left-1/2 -translate-x-1/2 rounded-full border border-teal-400/40 bg-[#0d121a]/95 px-4 text-xs font-medium text-teal-200 shadow-lg"
+            class="touch-target sticky bottom-3 left-1/2 -translate-x-1/2 rounded-full border border-teal-400/40 bg-surface/95 px-4 text-xs font-medium text-teal-200 shadow-lg"
             onclick={() => {
               autoScroll = true;
               scrollToBottom(true);
@@ -2207,7 +2266,7 @@
                     data-testid="attachment-chip"
                     class="flex max-w-full items-center gap-2 rounded-xl border px-2 py-1 text-xs {att.status === 'error'
                       ? 'border-rose-500/50 bg-rose-500/10 text-rose-200'
-                      : 'border-slate-700/80 bg-[#121721] text-slate-200'}"
+                      : 'border-slate-700/80 bg-surface text-slate-200'}"
                   >
                     {#if att.kind === 'image'}
                       <img
@@ -2314,7 +2373,7 @@
                   : 'Message Meridian...'}
                 aria-label="Message Meridian"
                 data-testid="composer-input"
-                class="composer-input min-w-0 flex-1 resize-none rounded-2xl border border-slate-700/80 bg-[#121721] px-3.5 py-2.5 text-slate-100 placeholder-slate-400 focus:border-teal-400/70 focus:outline-none"
+                class="composer-input min-w-0 flex-1 resize-none rounded-2xl border border-slate-700/80 bg-surface px-3.5 py-2.5 text-slate-100 placeholder-slate-400 focus:border-teal-400/70 focus:outline-none"
               ></textarea>
 
               {#if isTurnRunning}
@@ -2363,7 +2422,7 @@
                 type="button"
                 data-testid="attach-photo-btn"
                 disabled={sending || isRecording}
-                class="touch-target inline-flex items-center gap-1.5 rounded-xl border border-slate-700/80 bg-[#121721] px-2.5 text-xs font-medium text-slate-200 hover:border-teal-400/60 disabled:opacity-40"
+                class="touch-target inline-flex items-center gap-1.5 rounded-xl border border-slate-700/80 bg-surface px-2.5 text-xs font-medium text-slate-200 hover:border-teal-400/60 disabled:opacity-40"
                 aria-label="Attach photo"
                 onclick={() => photoInputEl?.click()}
               >
@@ -2376,7 +2435,7 @@
                 disabled={sending || voiceUploading}
                 class="touch-target inline-flex items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition disabled:opacity-40 {isRecording
                   ? 'border-rose-500/70 bg-rose-500/20 text-rose-100'
-                  : 'border-slate-700/80 bg-[#121721] text-slate-200 hover:border-teal-400/60'}"
+                  : 'border-slate-700/80 bg-surface text-slate-200 hover:border-teal-400/60'}"
                 aria-label={isRecording ? 'Stop recording voice memo' : 'Record voice memo'}
                 onclick={() => (isRecording ? stopVoiceRecording() : void startVoiceRecording())}
               >
@@ -2389,7 +2448,7 @@
                 aria-pressed={voiceReplyEnabled}
                 class="touch-target inline-flex items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition {voiceReplyEnabled
                   ? 'border-teal-400/70 bg-teal-500/15 text-teal-100'
-                  : 'border-slate-700/80 bg-[#121721] text-slate-300 hover:border-teal-400/60'}"
+                  : 'border-slate-700/80 bg-surface text-slate-300 hover:border-teal-400/60'}"
                 onclick={toggleVoiceReply}
               >
                 <span>Voice reply: {voiceReplyEnabled ? 'On' : 'Off'}</span>
@@ -2496,7 +2555,7 @@
     data-testid="header-overflow-menu"
     role="dialog"
     aria-label="More header actions"
-    class="fixed right-3 z-40 w-56 max-w-[calc(100vw-24px)] rounded-2xl border border-slate-700/80 bg-[#10151f] p-2 shadow-2xl space-y-1.5 sm:hidden"
+    class="fixed right-3 z-40 w-56 max-w-[calc(100vw-24px)] rounded-2xl border border-slate-700/80 bg-raised p-2 shadow-2xl space-y-1.5 sm:hidden"
     style="top: calc(var(--app-offset-top, 0px) + max(8px, env(safe-area-inset-top)) + 52px);"
   >
     {#if activeTab === 'chat'}
@@ -2507,7 +2566,7 @@
         <select
           id="mobile-harness-select"
           data-testid="mobile-harness-select"
-          class="mobile-safe-input touch-target w-full rounded-xl border border-slate-700/80 bg-[#121721] px-2.5 text-slate-200"
+          class="mobile-safe-input touch-target w-full rounded-xl border border-slate-700/80 bg-surface px-2.5 text-slate-200"
           bind:value={selectedHarness}
           aria-label="Chat backend"
           onchange={() => (headerMenuOpen = false)}
@@ -2534,6 +2593,17 @@
         <span class="text-slate-400" aria-hidden="true">↻</span>
       </button>
     {/if}
+
+    <button
+      type="button"
+      data-testid="mobile-theme-toggle-btn"
+      class="touch-target flex w-full items-center justify-between rounded-xl border border-slate-800 bg-slate-900/60 px-3 text-left text-xs font-medium text-slate-200 hover:border-teal-400/60"
+      aria-label="Theme: {themeLabel}. Switch theme"
+      onclick={cycleTheme}
+    >
+      <span>Theme</span>
+      <span class="text-[11px] text-slate-400">{themeLabel}</span>
+    </button>
 
     <button
       type="button"

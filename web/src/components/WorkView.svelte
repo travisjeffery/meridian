@@ -217,21 +217,21 @@
   {#if limits}
     <section
       data-testid="concurrency-limits-bar"
-      class="grid grid-cols-1 gap-2 rounded-2xl border border-slate-800/80 bg-[#10151f] p-3 sm:grid-cols-3"
+      class="grid grid-cols-1 gap-2 rounded-2xl border border-slate-800/80 bg-raised p-3 sm:grid-cols-3"
     >
-      <div class="rounded-xl border border-slate-800 bg-[#0a0e14] p-2.5">
+      <div class="rounded-xl border border-slate-800 bg-inset p-2.5">
         <div class="text-[11px] text-slate-400">LLM Slots (2 Chat Reserved)</div>
         <div class="mt-0.5 font-mono text-sm font-semibold text-teal-200">
           {limits.available_shared_llm + limits.available_interactive_reserve} / {limits.global_llm_slots} free
         </div>
       </div>
-      <div class="rounded-xl border border-slate-800 bg-[#0a0e14] p-2.5">
+      <div class="rounded-xl border border-slate-800 bg-inset p-2.5">
         <div class="text-[11px] text-slate-400">agy / pi Subprocesses</div>
         <div class="mt-0.5 font-mono text-sm font-semibold text-sky-200">
           {limits.available_subprocesses} / {limits.global_subprocess_slots} free
         </div>
       </div>
-      <div class="rounded-xl border border-slate-800 bg-[#0a0e14] p-2.5">
+      <div class="rounded-xl border border-slate-800 bg-inset p-2.5">
         <div class="text-[11px] text-slate-400">Per-MCP Server Limit</div>
         <div class="mt-0.5 font-mono text-sm font-semibold text-slate-200">
           max {limits.per_mcp_server_slots} concurrent
@@ -256,7 +256,7 @@
   {/if}
 
   {#if groupedByTurn.length === 0}
-    <div class="rounded-2xl border border-slate-800/80 bg-[#10151f]/80 p-6 text-center space-y-1.5">
+    <div class="rounded-2xl border border-slate-800/80 bg-raised/80 p-6 text-center space-y-1.5">
       <div class="text-sm font-semibold text-slate-200">No Active Task DAGs</div>
       <p class="text-xs text-slate-400">
         Multi-step background workflows, isolated <span class="font-mono text-teal-300">agy</span>/<span class="font-mono text-teal-300">pi</span> workers (depth ≤ 3), and cross-family Critic passes appear here live.
@@ -266,7 +266,7 @@
     {#each groupedByTurn as graph (graph.turnId)}
       <section
         data-testid="work-graph-card"
-        class="rounded-2xl border border-slate-800 bg-[#10151f] p-4 space-y-3"
+        class="rounded-2xl border border-slate-800 bg-raised p-4 space-y-3"
       >
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="min-w-0">
@@ -307,7 +307,7 @@
         {#if graph.threadId && graph.turn && !['completed', 'interrupted', 'budget_exhausted', 'failed'].includes(graph.turn.state)}
           <div
             data-testid="work-turn-steer-bar"
-            class="flex flex-wrap items-center gap-2 rounded-xl border border-slate-800 bg-[#0a0e14] p-2.5"
+            class="flex flex-wrap items-center gap-2 rounded-xl border border-slate-800 bg-inset p-2.5"
           >
             <input
               type="text"
@@ -315,7 +315,7 @@
               bind:value={turnSteerText}
               placeholder="Live steer active DAG..."
               aria-label="Live steer active work graph"
-              class="mobile-safe-input w-full sm:w-auto sm:min-w-0 sm:flex-1 rounded-xl border border-slate-700 bg-[#111620] px-3 py-2 text-slate-100 placeholder-slate-400 focus:border-teal-400 focus:outline-none"
+              class="mobile-safe-input w-full sm:w-auto sm:min-w-0 sm:flex-1 rounded-xl border border-slate-700 bg-elevated px-3 py-2 text-slate-100 placeholder-slate-400 focus:border-teal-400 focus:outline-none"
             />
             <button
               type="button"
@@ -342,7 +342,7 @@
             <article
               data-testid="work-dag-node"
               data-node-id={item.node.node_id}
-              class="flex flex-col justify-between gap-2.5 rounded-xl border border-slate-800 bg-[#0b0f17] p-3"
+              class="flex flex-col justify-between gap-2.5 rounded-xl border border-slate-800 bg-inset p-3"
             >
               <div class="space-y-2">
                 <div class="flex flex-wrap items-start justify-between gap-2">
@@ -439,7 +439,7 @@
                         }}
                         placeholder="Steer worker..."
                         aria-label="Steer worker"
-                        class="mobile-safe-input min-w-0 flex-1 rounded-xl border border-slate-700 bg-[#111620] px-2.5 py-1.5 text-slate-100 placeholder-slate-400"
+                        class="mobile-safe-input min-w-0 flex-1 rounded-xl border border-slate-700 bg-elevated px-2.5 py-1.5 text-slate-100 placeholder-slate-400"
                       />
                       <button
                         type="button"

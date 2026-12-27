@@ -43,7 +43,7 @@
 </script>
 
 <div
-  class="my-2 w-full max-w-full rounded-xl border border-slate-700/60 bg-[#10151e] overflow-hidden"
+  class="my-2 w-full max-w-full rounded-xl border border-slate-700/60 bg-raised overflow-hidden"
   data-testid="tool-trace-accordion"
 >
   <button
@@ -69,7 +69,7 @@
   </button>
 
   {#if open}
-    <div class="border-t border-slate-700/50 bg-[#0a0e14] px-3 py-2.5 text-xs space-y-2">
+    <div class="border-t border-slate-700/50 bg-inset px-3 py-2.5 text-xs space-y-2">
       <div>
         <div class="mb-1 text-[11px] uppercase tracking-wider text-slate-400">Arguments</div>
         <pre class="max-w-full overflow-x-auto rounded-lg border border-slate-800 bg-black/40 p-2 font-mono text-[12px] text-slate-200">{trace.args_json || '{}'}</pre>
