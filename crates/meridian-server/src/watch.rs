@@ -5029,8 +5029,12 @@ fi"#,
             &format!(
                 r#"if [ "$1" = "task" ]; then
   echo '{{"id":"t-safe1","title":"Build task","status":"closed","notes":[]}}'
-else
+elif [ "$1" = "decision" ]; then
+  echo '[]'
+elif [ "$1" = "dispatch" ]; then
   touch "{}"
+  echo '{{"ok":true}}'
+else
   echo '{{"ok":true}}'
 fi"#,
                 qm_dispatch_marker.display()
