@@ -11,8 +11,8 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use meridian_harness::process::kill_process_group_and_reap;
 use meridian_kernel::{
-    KernelError, QuartermasterAction, QuartermasterTaskRequest, TaskNodeRecord,
-    parse_quartermaster_task_decision, validate_task_id,
+    KernelError, QuartermasterAction, QuartermasterDecisionListRequest, QuartermasterTaskRequest,
+    TaskNodeRecord, parse_quartermaster_task_decision, validate_task_id,
 };
 use meridian_storage::{
     CreateWatchInput, Storage, StorageError, WatchPollObservationUpdate, WatchPollUpdate,
@@ -169,18 +169,43 @@ impl WatchProvider for QuartermasterWatchProvider {
             )));
         };
 
-        // Proactively warm Decision Inbox cache from the already-fetched task JSON (zero extra CLI calls).
-        let task_val = Value::Object(obj.clone());
-        if let Some(parsed) = parse_quartermaster_task_decision(&task_val, &[]) {
-            let cache_key = format!("quartermaster:{}", watch.target);
-            let now_ms = runtime::now_ms();
-            let _ = self.storage.upsert_decision_context_cache(
-                &cache_key,
-                "quartermaster",
-                &parsed,
-                now_ms,
-                now_ms,
-            );
+        // Warm the Decision Inbox cache, including open qm.decisions rows so delivery
+        // routes to decision answer rather than a task note. The Inbox list treats a
+        // cache entry younger than 60s as fresh, and this poll runs every 60s, so a
+        // cache written without the decision lookup would hide open decisions.
+        // If the decision lookup fails, leave the previous cache entry alone.
+        let dec_action = QuartermasterAction::DecisionList(QuartermasterDecisionListRequest {
+            task: Some(watch.target.clone()),
+            all: false,
+            limit: Some(10),
+        });
+        let open_decisions: Option<Vec<Value>> = match tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            self.bridge.execute_action(&dec_action),
+        )
+        .await
+        {
+            Ok(Ok(dec_res)) => Some(
+                dec_res
+                    .data
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default(),
+            ),
+            _ => None,
+        };
+        if let Some(open_decisions) = open_decisions {
+            let task_val = Value::Object(obj.clone());
+            if let Some(parsed) = parse_quartermaster_task_decision(&task_val, &open_decisions) {
+                let cache_key = format!("quartermaster:{}", watch.target);
+                let now_ms = runtime::now_ms();
+                let _ = self.storage.upsert_decision_context_cache(
+                    &cache_key,
+                    "quartermaster",
+                    &parsed,
+                    now_ms,
+                    now_ms,
+                );
+            }
         }
 
         let raw_status = obj

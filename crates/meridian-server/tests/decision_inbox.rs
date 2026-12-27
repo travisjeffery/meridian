@@ -1096,3 +1096,101 @@ async fn background_helium_derivation_caches_by_content_hash_and_falls_back_on_t
     );
     rt_b.shutdown().await;
 }
+
+#[tokio::test]
+async fn watch_poll_cache_keeps_open_qm_decision_routing() {
+    let dir = tempdir().unwrap();
+    let argv_log = dir.path().join("argv.log");
+    let stub = write_stub_qm_script(dir.path(), &argv_log, None);
+    let cfg = make_cfg(dir.path(), &stub);
+    let storage = Storage::open(&cfg.data_dir).unwrap();
+    let mcp = McpMuxClient::from_config(&cfg.mcp).unwrap();
+    let rt = RuntimeHandle::spawn(
+        cfg.clone(),
+        storage.clone(),
+        mcp,
+        Arc::new(SecretScrubber::new()),
+    )
+    .unwrap();
+    let app = build_router(AppState::new(rt.clone()));
+    let t0 = runtime::now_ms();
+
+    rt.emit_notification_with_meta(
+        NotificationUrgency::P1Action,
+        "watch:catchup",
+        "Needs Attention: t-dec001",
+        "Quartermaster task t-dec001 (Staging cache rollout choice) needs your attention",
+        Some("/inbox".into()),
+        "watch:quartermaster:t-dec001:needs_attention",
+        false,
+        t0,
+        NotificationMeta {
+            target_key: Some("quartermaster:t-dec001".into()),
+            target_kind: Some("quartermaster".into()),
+            target_id: Some("t-dec001".into()),
+            watch_id: None,
+            metadata_json: Some("{}".into()),
+            initial_triage_state: None,
+        },
+    )
+    .await;
+
+    let (watch, _) = storage
+        .create_or_get_active_watch(&meridian_storage::CreateWatchInput {
+            kind: meridian_types::WatchKind::Quartermaster,
+            target: "t-dec001".into(),
+            thread_id: None,
+            source: meridian_types::WatchSource::Manual,
+            label: None,
+            title: None,
+            poll_interval_secs: 60,
+            expires_at_ms: t0 + 3_600_000,
+            options_json: "{}".into(),
+            now_ms: t0,
+            follow_up_prompt: None,
+            follow_up_on: vec![],
+            follow_up_thread_id: None,
+            follow_up_max_runs: 1,
+        })
+        .unwrap();
+
+    // A watch poll refreshes the decision cache. It must include the open decision row,
+    // otherwise the fresh cache hides it from the next Inbox load.
+    rt.watches()
+        .poll_watch_once(&rt, watch.watch_id, runtime::now_ms())
+        .await
+        .unwrap();
+    let cached = storage
+        .get_decision_context_cache("quartermaster:t-dec001")
+        .unwrap()
+        .expect("watch poll should warm the decision cache");
+    assert_eq!(
+        cached.payload.delivery_mode,
+        meridian_types::DecisionDeliveryMode::QmDecision
+    );
+    assert_eq!(
+        cached.payload.delivery_target.as_deref(),
+        Some("dec-a1b2c3d4e5f6")
+    );
+
+    let list = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/notifications?state=active")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let list_json = read_json(list).await;
+    let n = list_json["notifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["target_id"].as_str() == Some("t-dec001"))
+        .unwrap();
+    assert_eq!(n["decision"]["delivery_mode"], "qm_decision");
+    assert_eq!(n["decision"]["delivery_target"], "dec-a1b2c3d4e5f6");
+    rt.shutdown().await;
+}
