@@ -1390,6 +1390,7 @@ fn extract_path_candidates(line: &str) -> Vec<String> {
             || trimmed.starts_with("/run/")
             || trimmed.starts_with("/opt/")
             || trimmed.starts_with("/var/")
+            || trimmed.starts_with("/tmp/")
         {
             out.push(trimmed.to_string());
         }
@@ -1508,6 +1509,17 @@ pub fn unit_covers_writable_path(unit_props: &[(String, String)], target: &Path)
         .map(|(_, v)| v.eq_ignore_ascii_case("strict"))
         .unwrap_or(false);
     if !protect_strict {
+        return true;
+    }
+    let private_tmp = unit_props
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "PrivateTmp")
+        .map(|(_, v)| matches!(v.to_ascii_lowercase().as_str(), "yes" | "true" | "1"))
+        .unwrap_or(false);
+    if private_tmp
+        && (target.starts_with(Path::new("/tmp")) || target.starts_with(Path::new("/var/tmp")))
+    {
         return true;
     }
     let protect_home = unit_props
