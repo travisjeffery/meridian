@@ -24,11 +24,12 @@ use meridian_notify::is_in_quiet_hours;
 use meridian_storage::Storage;
 use meridian_types::{
     BudgetEnvelope, CadenceId, CadenceSpec, CapabilityClass, CapabilityMask, ClaimId, EntityKind,
-    EventActor, EventPayload, KvCacheTelemetry, MemoryProposalStatus, MemorySourceKind,
-    MeridianConfig, MisfirePolicy, ModelTier, NotificationUrgency, ProactiveRunId,
-    ProactiveRunRecord, ProposalId, QuietHoursPolicy, RecallCasRequest, ScheduleExpr, SentinelId,
-    SentinelPredicate, SentinelProbeKind, SentinelSnooze, SentinelSpec, ThreadId, TimestampMs,
-    WatchId, WatchStatus, is_forbidden_server, normalize_server_name,
+    EventActor, EventPayload, HarnessKind, KvCacheTelemetry, MemoryProposalStatus,
+    MemorySourceKind, MeridianConfig, MisfirePolicy, ModelTier, NotificationUrgency,
+    ProactiveRunId, ProactiveRunRecord, ProposalId, QuietHoursPolicy, RecallCasRequest,
+    ResolvedAgyModelConfig, ScheduleExpr, SentinelId, SentinelPredicate, SentinelProbeKind,
+    SentinelSnooze, SentinelSpec, ThreadId, TimestampMs, WatchId, WatchStatus, is_forbidden_server,
+    normalize_server_name,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -728,7 +729,36 @@ impl AtlasServices {
         }
     }
 
+    /// Resolves the effective `agy` model/effort for scheduled proactive runs (Atlas cadences and
+    /// sentinel Stage-2 triage), applying `[proactive]` overrides independently of interactive chat.
+    pub fn resolve_proactive_model(&self, runtime: &RuntimeHandle) -> ResolvedAgyModelConfig {
+        runtime.resolve_proactive_agy_model()
+    }
+
+    /// Resolves the proactive harness backend (with `[proactive]` `agy_model`/`agy_effort` baked
+    /// in) alongside the resolved model metadata for any proactive path that invokes an LLM step.
+    pub fn resolve_proactive_harness(
+        &self,
+        runtime: &RuntimeHandle,
+        requested: Option<HarnessKind>,
+    ) -> Result<
+        (
+            Arc<dyn meridian_harness::AgentHarness>,
+            ResolvedAgyModelConfig,
+        ),
+        meridian_harness::HarnessError,
+    > {
+        let backend = runtime.harness_router().resolve_proactive(requested)?;
+        let resolved = runtime.resolve_proactive_agy_model();
+        Ok((backend, resolved))
+    }
+
     /// Executes a Cadence (either via Timing Wheel tick, Dry-Run, or Run Now).
+    /// Note: built-in cadences currently execute deterministic local routines (memory
+    /// consolidation, weekly reflector, or memory snapshot synthesis) without calling `agy`.
+    /// Both scheduled ticks and manual Run Now / Dry-Run resolve `[proactive]` model/effort
+    /// overrides via `resolve_proactive_model` and expose them in diagnostics/dry-run output
+    /// so any LLM-backed cadence step automatically inherits them without affecting chat.
     pub async fn execute_cadence(
         &self,
         runtime: &RuntimeHandle,
@@ -742,6 +772,7 @@ impl AtlasServices {
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("cadence {cadence_id} not found"))?;
         let spec = rec.spec;
+        let proactive_model = self.resolve_proactive_model(runtime);
 
         let notify_cfg = runtime.notifier().policy_config();
         let in_quiet = is_in_quiet_hours(&notify_cfg, now_ms);
@@ -815,10 +846,11 @@ impl AtlasServices {
             (
                 "dry_run_ok".to_string(),
                 format!(
-                    "Dry-run verified '{}' (tz={}, tier={}, next_fire_ms={}): would execute read-only objective with budget ${:.2}",
+                    "Dry-run verified '{}' (tz={}, tier={}, {}, next_fire_ms={}): would execute read-only objective with budget ${:.2}",
                     spec.name,
                     spec.timezone,
                     spec.default_tier.as_str(),
+                    proactive_model.format_diagnostic(),
                     next_str,
                     (spec.budget.max_cost_microdollars as f64) / 1_000_000.0
                 ),
@@ -945,6 +977,7 @@ impl AtlasServices {
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("sentinel {sentinel_id} not found"))?;
         let spec = rec.spec;
+        let proactive_model = self.resolve_proactive_model(runtime);
 
         // Stage 1: Cheap model-free probe!
         let probe_value = if let Some(val) = probe_override {
@@ -1119,7 +1152,10 @@ impl AtlasServices {
                 .to_string(),
                 dedup_key.clone(),
                 if dry_run {
-                    format!("DRY-RUN: would invoke bounded Stage-2 triage -> {matched_summary}")
+                    format!(
+                        "DRY-RUN: would invoke bounded Stage-2 triage ({}) -> {matched_summary}",
+                        proactive_model.format_diagnostic()
+                    )
                 } else {
                     format!("Stage-2 triage completed: {matched_summary}")
                 },
@@ -2131,6 +2167,7 @@ async fn get_cadences(State(state): State<AppState>) -> Response {
                 "cadences": cadences,
                 "wheel": state.runtime.atlas().wheel_stats(),
                 "wake_budget": state.runtime.atlas().wake_budget_snapshot(now),
+                "proactive_model": state.runtime.resolve_proactive_agy_model(),
             })),
         )
             .into_response(),
@@ -2289,7 +2326,14 @@ async fn post_run_cadence(
         .execute_cadence(&state.runtime, cadence_id, dry_run, runtime::now_ms())
         .await
     {
-        Ok(run) => (StatusCode::OK, Json(json!({ "run": run }))).into_response(),
+        Ok(run) => (
+            StatusCode::OK,
+            Json(json!({
+                "run": run,
+                "proactive_model": state.runtime.resolve_proactive_agy_model(),
+            })),
+        )
+            .into_response(),
         Err(e) => api_error(StatusCode::BAD_REQUEST, e),
     }
 }
@@ -2303,6 +2347,7 @@ async fn get_sentinels(State(state): State<AppState>) -> Response {
                 "sentinels": sentinels,
                 "wheel": state.runtime.atlas().wheel_stats(),
                 "wake_budget": state.runtime.atlas().wake_budget_snapshot(now),
+                "proactive_model": state.runtime.resolve_proactive_agy_model(),
             })),
         )
             .into_response(),
@@ -2579,6 +2624,7 @@ async fn get_proactive_runs(State(state): State<AppState>) -> Response {
                 "runs": runs,
                 "wheel": state.runtime.atlas().wheel_stats(),
                 "wake_budget": state.runtime.atlas().wake_budget_snapshot(now),
+                "proactive_model": state.runtime.resolve_proactive_agy_model(),
             })),
         )
             .into_response(),
@@ -3518,6 +3564,119 @@ mod tests {
                 .as_str()
                 .unwrap_or("")
                 .contains("policy violation")
+        );
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cadence_dispatch_resolves_proactive_model_override_while_chat_keeps_harness_config() {
+        let dir = tempdir().unwrap();
+        let mut cfg = MeridianConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        cfg.harness.primary = HarnessKind::AgyStreamJson;
+        cfg.harness.fallback = HarnessKind::Mock;
+        cfg.harness.agy_model = Some("gemini-4-neon-xhigh".into());
+        cfg.harness.agy_effort = Some("xhigh".into());
+        cfg.proactive.agy_model = Some("gemini-helium-medium".into());
+        cfg.proactive.agy_effort = Some("medium".into());
+        cfg.proactive.seed_defaults = true;
+        cfg.mcp.token_path = dir.path().join("no-token");
+        cfg.auth.require_csrf = false;
+        cfg.auth.require_session_cookie = false;
+        cfg.notifications.enable_dbus = false;
+        cfg.notifications.quiet_hours_enabled = false;
+        cfg.watches.include_catchup = false;
+
+        let storage = Storage::open(&cfg.data_dir).unwrap();
+        let mcp = McpMuxClient::from_config(&cfg.mcp).unwrap();
+        let runtime =
+            RuntimeHandle::spawn(cfg, storage, mcp, Arc::new(SecretScrubber::new())).unwrap();
+        let app = build_router(AppState::new(runtime.clone()));
+
+        // Chat resolution stays on [harness] Neon xhigh; proactive resolution uses Helium medium.
+        let chat_model = runtime.resolve_chat_agy_model();
+        assert_eq!(chat_model.agy_model.as_deref(), Some("gemini-4-neon-xhigh"));
+        assert_eq!(chat_model.agy_effort.as_deref(), Some("xhigh"));
+        assert!(!chat_model.override_active);
+
+        let pro_model = runtime.atlas().resolve_proactive_model(&runtime);
+        assert_eq!(pro_model.agy_model.as_deref(), Some("gemini-helium-medium"));
+        assert_eq!(pro_model.agy_effort.as_deref(), Some("medium"));
+        assert!(pro_model.override_active);
+
+        let (pro_backend, resolved) = runtime
+            .atlas()
+            .resolve_proactive_harness(&runtime, Some(HarnessKind::AgyStreamJson))
+            .unwrap();
+        assert_eq!(pro_backend.kind(), HarnessKind::AgyStreamJson);
+        assert_eq!(resolved, pro_model);
+        assert_eq!(
+            runtime
+                .harness_router()
+                .chat_agy_model()
+                .agy_model
+                .as_deref(),
+            Some("gemini-4-neon-xhigh")
+        );
+        assert_eq!(
+            runtime
+                .harness_router()
+                .proactive_agy_model()
+                .agy_model
+                .as_deref(),
+            Some("gemini-helium-medium")
+        );
+
+        // GET /api/v1/proactive/cadences exposes proactive_model diagnostics.
+        let (st_list, list_body) = json_response(
+            &app,
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/proactive/cadences")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_list, StatusCode::OK);
+        assert_eq!(
+            list_body["proactive_model"]["agy_model"].as_str(),
+            Some("gemini-helium-medium")
+        );
+        assert_eq!(
+            list_body["proactive_model"]["agy_effort"].as_str(),
+            Some("medium")
+        );
+        assert_eq!(
+            list_body["proactive_model"]["override_active"].as_bool(),
+            Some(true)
+        );
+
+        // Dry-run cadence surfaces resolved proactive model/effort in summary and response JSON.
+        let cadence_id = list_body["cadences"][0]["spec"]["id"]
+            .as_str()
+            .expect("seeded cadence id");
+        let (st_dry, dry_body) = json_response(
+            &app,
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/proactive/cadences/{cadence_id}/run"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "dry_run": true }).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_dry, StatusCode::OK);
+        let summary = dry_body["run"]["summary"].as_str().unwrap_or("");
+        assert!(
+            summary.contains("agy_model=gemini-helium-medium, agy_effort=medium"),
+            "dry-run summary should expose resolved proactive model/effort: {summary}"
+        );
+        assert_eq!(
+            dry_body["proactive_model"]["agy_model"].as_str(),
+            Some("gemini-helium-medium")
         );
 
         runtime.shutdown().await;

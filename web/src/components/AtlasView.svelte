@@ -113,6 +113,16 @@
   let mcpHealth = $state<McpHealthResponse | null>(null);
 
   // Watches state
+  const WATCH_FOLLOW_UP_TRIGGER_OPTIONS = [
+    'done',
+    'failed',
+    'needs_you',
+    'canceled',
+    'ci_passed',
+    'ci_failed',
+    'merged',
+    'closed',
+  ] as const;
   let watches = $state<WatchRecord[]>([]);
   let watchKindFilter = $state<WatchKind | ''>('');
   let watchStatusFilter = $state<'active' | 'all'>('active');
@@ -121,6 +131,9 @@
   let newWatchTarget = $state('');
   let newWatchLabel = $state('');
   let newWatchLogPath = $state('');
+  let newWatchFollowUpPrompt = $state('');
+  let newWatchFollowUpOn = $state<string[]>(['done', 'failed', 'needs_you']);
+  let newWatchFollowUpMaxRuns = $state<number>(1);
 
   const activeWatchCount = $derived(watches.filter((w) => w.status === 'active').length);
 
@@ -324,6 +337,14 @@
     }
   }
 
+  function toggleWatchFollowUpTrigger(trigger: string) {
+    if (newWatchFollowUpOn.includes(trigger)) {
+      newWatchFollowUpOn = newWatchFollowUpOn.filter((t) => t !== trigger);
+    } else {
+      newWatchFollowUpOn = [...newWatchFollowUpOn, trigger];
+    }
+  }
+
   async function handleAddWatch() {
     if (!newWatchTarget.trim()) return;
     busyKey = 'add-watch';
@@ -333,16 +354,30 @@
       if (newWatchKind === 'systemd_unit' && newWatchLogPath.trim()) {
         options.log_path = newWatchLogPath.trim();
       }
+      const trimmedFollowUp = newWatchFollowUpPrompt.trim();
       const res = await createWatch({
         kind: newWatchKind,
         target: newWatchTarget.trim(),
         thread_id: activeThreadId,
         label: newWatchLabel.trim() || undefined,
         options,
+        ...(trimmedFollowUp
+          ? {
+              follow_up_prompt: trimmedFollowUp,
+              follow_up_on:
+                newWatchFollowUpOn.length > 0
+                  ? newWatchFollowUpOn
+                  : ['done', 'failed', 'needs_you'],
+              follow_up_max_runs: newWatchFollowUpMaxRuns,
+            }
+          : {}),
       });
       newWatchTarget = '';
       newWatchLabel = '';
       newWatchLogPath = '';
+      newWatchFollowUpPrompt = '';
+      newWatchFollowUpOn = ['done', 'failed', 'needs_you'];
+      newWatchFollowUpMaxRuns = 1;
       showAddWatch = false;
       feedback = {
         tone: 'ok',
@@ -1684,6 +1719,64 @@
                 />
               {/if}
             </div>
+            <div class="space-y-2 rounded-xl border border-slate-800 bg-[#121721]/60 p-2.5">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <label
+                  for="watch-followup-prompt-input"
+                  class="text-[11px] font-semibold uppercase tracking-wide text-slate-300"
+                >
+                  Optional Follow-up Action
+                </label>
+                <div class="flex items-center gap-1.5">
+                  <label for="watch-followup-max-runs" class="text-[11px] text-slate-400">
+                    Max runs
+                  </label>
+                  <select
+                    id="watch-followup-max-runs"
+                    bind:value={newWatchFollowUpMaxRuns}
+                    aria-label="Follow-up max runs"
+                    data-testid="watch-add-followup-max-runs"
+                    class="mobile-safe-input rounded-lg border border-slate-700 bg-[#0b0e13] px-2 py-1 text-slate-100"
+                  >
+                    <option value={1}>1</option>
+                    <option value={2}>2</option>
+                    <option value={3}>3</option>
+                  </select>
+                </div>
+              </div>
+              <textarea
+                id="watch-followup-prompt-input"
+                rows={2}
+                bind:value={newWatchFollowUpPrompt}
+                placeholder="Optional follow-up prompt to run as a Meridian turn on trigger (e.g. Review this PR and report blockers)..."
+                aria-label="Follow-up prompt"
+                data-testid="watch-add-followup-prompt"
+                class="mobile-safe-input w-full rounded-xl border border-slate-700 bg-[#0b0e13] px-3 py-2 text-slate-100 placeholder-slate-400"
+              ></textarea>
+              <div class="space-y-1">
+                <div class="text-[11px] text-slate-400">Trigger states</div>
+                <div
+                  class="flex flex-wrap gap-1.5"
+                  data-testid="watch-add-followup-triggers"
+                >
+                  {#each WATCH_FOLLOW_UP_TRIGGER_OPTIONS as trig}
+                    <button
+                      type="button"
+                      data-testid={`watch-trigger-${trig}`}
+                      aria-pressed={newWatchFollowUpOn.includes(trig)}
+                      class="touch-target rounded-lg border px-2.5 font-mono text-[11px] font-medium transition {newWatchFollowUpOn.includes(
+                        trig,
+                      )
+                        ? 'border-violet-400/60 bg-violet-500/20 text-violet-100'
+                        : 'border-slate-700/80 bg-[#0b0e13] text-slate-400'}"
+                      onclick={() => toggleWatchFollowUpTrigger(trig)}
+                    >
+                      {trig}
+                    </button>
+                  {/each}
+                </div>
+              </div>
+            </div>
             <button
               type="submit"
               data-testid="watch-add-submit-btn"
@@ -1725,6 +1818,20 @@
                     <span class="rounded-full border border-slate-700/80 bg-slate-900/70 px-2 py-0.5 text-[10px] text-slate-400">
                       {w.status} · {w.source}
                     </span>
+                    {#if w.follow_up_prompt}
+                      <span
+                        data-testid="watch-followup-badge"
+                        class="rounded-full border px-2 py-0.5 text-[10px] font-semibold {w.follow_up_runs_count > 0
+                          ? 'border-amber-400/50 bg-amber-500/15 text-amber-200'
+                          : 'border-violet-400/50 bg-violet-500/15 text-violet-200'}"
+                      >
+                        {#if w.follow_up_runs_count > 0}
+                          follow-up triggered ({w.follow_up_runs_count}/{w.follow_up_max_runs})
+                        {:else}
+                          follow-up configured
+                        {/if}
+                      </span>
+                    {/if}
                   </div>
                   <div class="font-mono text-xs font-semibold text-slate-100 break-all">
                     {w.target}
@@ -1748,6 +1855,24 @@
                   </button>
                 {/if}
               </div>
+
+              {#if w.follow_up_prompt}
+                <div
+                  data-testid="watch-followup-details"
+                  class="rounded-xl border border-violet-500/25 bg-violet-500/5 px-2.5 py-2 space-y-1 text-[11px] text-slate-300"
+                >
+                  <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10px] text-violet-200">
+                    <span>on: {(w.follow_up_on ?? []).join(', ') || 'done, failed, needs_you'}</span>
+                    <span>runs: {w.follow_up_runs_count}/{w.follow_up_max_runs}</span>
+                    {#if w.follow_up_last_run_id}
+                      <span data-testid="watch-followup-last-run" class="text-amber-200 break-all">
+                        last run: {w.follow_up_last_run_id}
+                      </span>
+                    {/if}
+                  </div>
+                  <p class="break-words text-slate-300">{w.follow_up_prompt}</p>
+                </div>
+              {/if}
 
               {#if w.last_summary}
                 <p class="text-xs text-slate-300 break-words">{w.last_summary}</p>
