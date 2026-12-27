@@ -199,6 +199,8 @@ fn systemd_units_preserve_wal_write_access_and_prefix_optional_paths() {
     let daemon_rw = directive_tokens(&daemon, "ReadWritePaths");
     assert!(daemon_rw.iter().any(|p| p == "%h/.local/share/meridian"));
     for opt in [
+        "%h/src",
+        "/data/src",
         "%h/.config/meridian/skills",
         "%h/.gemini",
         "%h/.pi",
@@ -214,6 +216,14 @@ fn systemd_units_preserve_wal_write_access_and_prefix_optional_paths() {
             "optional ReadWritePaths entry '{opt}' must have '-' prefix in meridiand.service"
         );
     }
+
+    // Legacy/root deploy/meridiand.service must stay in parity for optional project roots
+    let root_unit_raw = std::fs::read_to_string(workspace_root.join("deploy/meridiand.service"))
+        .expect("read deploy/meridiand.service");
+    let root_unit = parse_systemd_service_directives(&root_unit_raw);
+    let root_rw = directive_tokens(&root_unit, "ReadWritePaths");
+    assert!(root_rw.iter().any(|p| p == "-%h/src"));
+    assert!(root_rw.iter().any(|p| p == "-/data/src"));
 }
 
 #[test]
@@ -287,7 +297,7 @@ fn meridiand_check_config_validates_example_config_and_rejects_bad_harness_polic
         .expect("workspace root");
     let bin = env!("CARGO_BIN_EXE_meridiand");
 
-    // 1. Reference example config parses cleanly as strict default
+    // 1. Reference example config parses cleanly as unsandboxed default (with strict critic)
     let example_path = workspace_root.join("config/meridian.example.toml");
     let ok = Command::new(bin)
         .args(["--check-config", "--config", example_path.to_str().unwrap()])
@@ -301,9 +311,9 @@ fn meridiand_check_config_validates_example_config_and_rejects_bad_harness_polic
     let ok_stderr = String::from_utf8_lossy(&ok.stderr);
     let plain_stderr = strip_ansi(&ok_stderr);
     assert!(
-        plain_stderr.contains("execution_mode=\"strict\"")
-            || plain_stderr.contains("execution_mode=strict"),
-        "expected execution_mode=strict in check-config output, got: {plain_stderr}"
+        plain_stderr.contains("execution_mode=\"unsandboxed\"")
+            || plain_stderr.contains("execution_mode=unsandboxed"),
+        "expected execution_mode=unsandboxed in check-config output, got: {plain_stderr}"
     );
 
     let dir = tempdir().unwrap();

@@ -53,6 +53,8 @@ const THREAD_TITLE_SOURCE_SCHEMA_SQL: &str =
 const DECISION_INBOX_SCHEMA_SQL: &str = include_str!("../../../migrations/0010_decision_inbox.sql");
 const DECISION_FOLLOWUPS_SCHEMA_SQL: &str =
     include_str!("../../../migrations/0011_decision_followups.sql");
+const TURN_RELIABILITY_SCHEMA_SQL: &str =
+    include_str!("../../../migrations/0012_turn_reliability.sql");
 const READER_POOL_SIZE: usize = 8;
 
 const NOTIFICATION_SELECT_SQL: &str =
@@ -165,6 +167,37 @@ pub struct PushSubscriptionRecord {
     pub auth_b64: String,
     pub created_at_ms: TimestampMs,
     pub last_success_ms: Option<TimestampMs>,
+}
+
+/// Persisted FIFO entry for a user message queued behind an active background turn on a thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedMessageRecord {
+    pub queue_id: String,
+    pub thread_id: ThreadId,
+    pub text: String,
+    pub media_ids: Vec<String>,
+    pub harness_override: Option<HarnessKind>,
+    pub device_id: String,
+    pub status: String,
+    pub turn_id: Option<TurnId>,
+    pub created_at_ms: TimestampMs,
+    pub updated_at_ms: TimestampMs,
+}
+
+/// Persisted per-(thread_id, external_conv_id) tracker of context hashes already delivered to a
+/// resumed harness conversation so unchanged context is not resent and new/changed context always is.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ConversationContextDelivery {
+    pub thread_id: String,
+    pub external_conv_id: String,
+    pub harness_kind: String,
+    pub system_prompt_hash: Option<String>,
+    pub role_prompt_hash: Option<String>,
+    pub skill_hashes: std::collections::BTreeMap<String, String>,
+    pub pinned_claim_hashes: std::collections::BTreeSet<String>,
+    pub memory_hashes: std::collections::BTreeSet<String>,
+    pub mounted_tool_hashes: std::collections::BTreeMap<String, String>,
+    pub updated_at_ms: TimestampMs,
 }
 
 /// Disables SQLite global `SQLITE_CONFIG_MEMSTATUS` accounting before the first connection opens.
@@ -350,6 +383,8 @@ impl Storage {
             "PRAGMA foreign_keys = OFF;
              DELETE FROM message_media_links;
              DELETE FROM media_attachments;
+             DELETE FROM thread_queued_messages;
+             DELETE FROM conversation_context_deliveries;
              DELETE FROM reflector_proposals;
              DELETE FROM feedback_signals;
              DELETE FROM artifacts;
@@ -765,7 +800,8 @@ impl Storage {
         self.with_reader(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT turn_id, thread_id, trace_id, state, budget_json, spent_json, revision_count,
-                        prefix_hash_t0, prefix_hash_t1, prefix_hash_t2, reason, started_at_ms, updated_at_ms
+                        prefix_hash_t0, prefix_hash_t1, prefix_hash_t2, reason,
+                        backgrounded, backgrounded_at_ms, worker_pgid, started_at_ms, updated_at_ms
                  FROM turns WHERE thread_id = ?1 ORDER BY started_at_ms ASC, turn_id ASC",
             )?;
             let rows = stmt
@@ -783,7 +819,10 @@ impl Storage {
                         row.get::<_, Option<String>>(9)?,
                         row.get::<_, Option<String>>(10)?,
                         row.get::<_, i64>(11)?,
-                        row.get::<_, i64>(12)?,
+                        row.get::<_, Option<i64>>(12)?,
+                        row.get::<_, Option<i64>>(13)?,
+                        row.get::<_, i64>(14)?,
+                        row.get::<_, i64>(15)?,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -801,6 +840,9 @@ impl Storage {
                 h1,
                 h2,
                 reason,
+                backgrounded,
+                backgrounded_at_ms,
+                worker_pgid,
                 started_at_ms,
                 updated_at_ms,
             ) in rows
@@ -829,6 +871,9 @@ impl Storage {
                     steering_directives: Vec::new(),
                     last_event_id: None,
                     reason,
+                    backgrounded: backgrounded != 0,
+                    backgrounded_at_ms,
+                    worker_pgid,
                     started_at_ms,
                     updated_at_ms,
                 });
@@ -3958,6 +4003,362 @@ impl Storage {
             Ok(None)
         })
     }
+
+    // =========================================================================
+    // Turn Reliability: Per-Thread FIFO Queue, Context Delivery & Orphan Reap
+    // =========================================================================
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_thread_message(
+        &self,
+        queue_id: &str,
+        thread_id: ThreadId,
+        text: &str,
+        media_ids: &[String],
+        harness_override: Option<HarnessKind>,
+        device_id: &str,
+        now_ms: TimestampMs,
+    ) -> Result<(QueuedMessageRecord, usize), StorageError> {
+        let media_ids_json = serde_json::to_string(media_ids)?;
+        let harness_str = harness_override.map(|h| h.as_str().to_string());
+        let conn = self.writer.lock().expect("writer mutex poisoned");
+        conn.execute(
+            "INSERT INTO thread_queued_messages
+             (queue_id, thread_id, text, media_ids_json, harness_override, device_id, status, turn_id, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', NULL, ?7, ?7)",
+            params![
+                queue_id,
+                thread_id.to_string(),
+                text,
+                media_ids_json,
+                harness_str,
+                device_id,
+                now_ms,
+            ],
+        )?;
+        let pos: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM thread_queued_messages WHERE thread_id = ?1 AND status = 'queued'",
+            params![thread_id.to_string()],
+            |r| r.get(0),
+        )?;
+        Ok((
+            QueuedMessageRecord {
+                queue_id: queue_id.to_string(),
+                thread_id,
+                text: text.to_string(),
+                media_ids: media_ids.to_vec(),
+                harness_override,
+                device_id: device_id.to_string(),
+                status: "queued".to_string(),
+                turn_id: None,
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+            },
+            pos.max(1) as usize,
+        ))
+    }
+
+    pub fn list_queued_messages(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<Vec<QueuedMessageRecord>, StorageError> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT queue_id, thread_id, text, media_ids_json, harness_override, device_id,
+                        status, turn_id, created_at_ms, updated_at_ms
+                 FROM thread_queued_messages
+                 WHERE thread_id = ?1 AND status = 'queued'
+                 ORDER BY created_at_ms ASC, queue_id ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![thread_id.to_string()], parse_queued_message_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.into_iter().map(decode_queued_message_row).collect()
+        })
+    }
+
+    pub fn peek_next_queued_message(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<Option<QueuedMessageRecord>, StorageError> {
+        self.with_reader(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT queue_id, thread_id, text, media_ids_json, harness_override, device_id,
+                            status, turn_id, created_at_ms, updated_at_ms
+                     FROM thread_queued_messages
+                     WHERE thread_id = ?1 AND status = 'queued'
+                     ORDER BY created_at_ms ASC, queue_id ASC
+                     LIMIT 1",
+                    params![thread_id.to_string()],
+                    parse_queued_message_row,
+                )
+                .optional()?;
+            match row {
+                Some(r) => Ok(Some(decode_queued_message_row(r)?)),
+                None => Ok(None),
+            }
+        })
+    }
+
+    pub fn mark_queued_message_dispatched(
+        &self,
+        queue_id: &str,
+        turn_id: TurnId,
+        now_ms: TimestampMs,
+    ) -> Result<bool, StorageError> {
+        let conn = self.writer.lock().expect("writer mutex poisoned");
+        let n = conn.execute(
+            "UPDATE thread_queued_messages
+             SET status = 'dispatched', turn_id = ?1, updated_at_ms = ?2
+             WHERE queue_id = ?3 AND status = 'queued'",
+            params![turn_id.to_string(), now_ms, queue_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn cancel_queued_message(
+        &self,
+        thread_id: ThreadId,
+        queue_id: &str,
+        now_ms: TimestampMs,
+    ) -> Result<bool, StorageError> {
+        let conn = self.writer.lock().expect("writer mutex poisoned");
+        let n = conn.execute(
+            "UPDATE thread_queued_messages
+             SET status = 'cancelled', updated_at_ms = ?1
+             WHERE thread_id = ?2 AND queue_id = ?3 AND status = 'queued'",
+            params![now_ms, thread_id.to_string(), queue_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn cancel_all_queued_messages_for_thread(
+        &self,
+        thread_id: ThreadId,
+        now_ms: TimestampMs,
+    ) -> Result<Vec<QueuedMessageRecord>, StorageError> {
+        let existing = self.list_queued_messages(thread_id)?;
+        if existing.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.writer.lock().expect("writer mutex poisoned");
+        conn.execute(
+            "UPDATE thread_queued_messages
+             SET status = 'cancelled', updated_at_ms = ?1
+             WHERE thread_id = ?2 AND status = 'queued'",
+            params![now_ms, thread_id.to_string()],
+        )?;
+        Ok(existing)
+    }
+
+    pub fn get_conversation_context_delivery(
+        &self,
+        thread_id: ThreadId,
+        external_conv_id: &str,
+    ) -> Result<Option<ConversationContextDelivery>, StorageError> {
+        self.with_reader(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT thread_id, external_conv_id, harness_kind, system_prompt_hash,
+                            role_prompt_hash, skill_hashes_json, pinned_claim_hashes_json,
+                            memory_hashes_json, mounted_tool_hashes_json, updated_at_ms
+                     FROM conversation_context_deliveries
+                     WHERE thread_id = ?1 AND external_conv_id = ?2",
+                    params![thread_id.to_string(), external_conv_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                            r.get::<_, Option<String>>(4)?,
+                            r.get::<_, String>(5)?,
+                            r.get::<_, String>(6)?,
+                            r.get::<_, String>(7)?,
+                            r.get::<_, String>(8)?,
+                            r.get::<_, i64>(9)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((
+                tid,
+                cid,
+                harness_kind,
+                system_prompt_hash,
+                role_prompt_hash,
+                skill_hashes_json,
+                pinned_claim_hashes_json,
+                memory_hashes_json,
+                mounted_tool_hashes_json,
+                updated_at_ms,
+            )) = row
+            else {
+                return Ok(None);
+            };
+            Ok(Some(ConversationContextDelivery {
+                thread_id: tid,
+                external_conv_id: cid,
+                harness_kind,
+                system_prompt_hash,
+                role_prompt_hash,
+                skill_hashes: serde_json::from_str(&skill_hashes_json).unwrap_or_default(),
+                pinned_claim_hashes: serde_json::from_str(&pinned_claim_hashes_json)
+                    .unwrap_or_default(),
+                memory_hashes: serde_json::from_str(&memory_hashes_json).unwrap_or_default(),
+                mounted_tool_hashes: serde_json::from_str(&mounted_tool_hashes_json)
+                    .unwrap_or_default(),
+                updated_at_ms,
+            }))
+        })
+    }
+
+    pub fn upsert_conversation_context_delivery(
+        &self,
+        rec: &ConversationContextDelivery,
+    ) -> Result<(), StorageError> {
+        let skill_hashes_json = serde_json::to_string(&rec.skill_hashes)?;
+        let pinned_claim_hashes_json = serde_json::to_string(&rec.pinned_claim_hashes)?;
+        let memory_hashes_json = serde_json::to_string(&rec.memory_hashes)?;
+        let mounted_tool_hashes_json = serde_json::to_string(&rec.mounted_tool_hashes)?;
+        let conn = self.writer.lock().expect("writer mutex poisoned");
+        conn.execute(
+            "INSERT INTO conversation_context_deliveries
+             (thread_id, external_conv_id, harness_kind, system_prompt_hash, role_prompt_hash,
+              skill_hashes_json, pinned_claim_hashes_json, memory_hashes_json,
+              mounted_tool_hashes_json, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(thread_id, external_conv_id) DO UPDATE SET
+               harness_kind = excluded.harness_kind,
+               system_prompt_hash = excluded.system_prompt_hash,
+               role_prompt_hash = excluded.role_prompt_hash,
+               skill_hashes_json = excluded.skill_hashes_json,
+               pinned_claim_hashes_json = excluded.pinned_claim_hashes_json,
+               memory_hashes_json = excluded.memory_hashes_json,
+               mounted_tool_hashes_json = excluded.mounted_tool_hashes_json,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                rec.thread_id,
+                rec.external_conv_id,
+                rec.harness_kind,
+                rec.system_prompt_hash,
+                rec.role_prompt_hash,
+                skill_hashes_json,
+                pinned_claim_hashes_json,
+                memory_hashes_json,
+                mounted_tool_hashes_json,
+                rec.updated_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Lists recorded process group IDs for non-terminal turns and active worker nodes so daemon
+    /// startup recovery can reap orphaned harness subprocess groups cleanly.
+    pub fn list_active_process_groups(&self) -> Result<Vec<i64>, StorageError> {
+        self.with_reader(|conn| {
+            let mut pgids = HashSet::new();
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT worker_pgid FROM turns
+                     WHERE worker_pgid IS NOT NULL AND worker_pgid > 1
+                       AND state NOT IN ('completed', 'interrupted', 'budget_exhausted', 'failed')",
+                )?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, i64>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                for p in rows {
+                    pgids.insert(p);
+                }
+            }
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT worker_pgid FROM task_nodes
+                     WHERE worker_pgid IS NOT NULL AND worker_pgid > 1
+                       AND state IN ('provisioning', 'running', 'verifying')",
+                )?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, i64>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                for p in rows {
+                    pgids.insert(p);
+                }
+            }
+            Ok(pgids.into_iter().collect())
+        })
+    }
+}
+
+type RawQueuedMessageRow = (
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+    String,
+    Option<String>,
+    i64,
+    i64,
+);
+
+fn parse_queued_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawQueuedMessageRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+    ))
+}
+
+fn decode_queued_message_row(
+    row: RawQueuedMessageRow,
+) -> Result<QueuedMessageRecord, StorageError> {
+    let (
+        queue_id,
+        thread_s,
+        text,
+        media_ids_json,
+        harness_s,
+        device_id,
+        status,
+        turn_s,
+        created_at_ms,
+        updated_at_ms,
+    ) = row;
+    let thread_id = ThreadId::from_str(&thread_s)
+        .map_err(|e| StorageError::CorruptRow(format!("queued thread_id: {e}")))?;
+    let media_ids: Vec<String> = serde_json::from_str(&media_ids_json).unwrap_or_default();
+    let harness_override = match harness_s {
+        Some(h) => Some(serde_json::from_str::<HarnessKind>(&format!("\"{h}\""))?),
+        None => None,
+    };
+    let turn_id = match turn_s {
+        Some(t) => Some(
+            TurnId::from_str(&t)
+                .map_err(|e| StorageError::CorruptRow(format!("queued turn_id: {e}")))?,
+        ),
+        None => None,
+    };
+    Ok(QueuedMessageRecord {
+        queue_id,
+        thread_id,
+        text,
+        media_ids,
+        harness_override,
+        device_id,
+        status,
+        turn_id,
+        created_at_ms,
+        updated_at_ms,
+    })
 }
 
 fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
@@ -4132,6 +4533,46 @@ fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
             [],
         )?;
     }
+    let has_v12: bool = conn
+        .query_row(
+            "SELECT 1 FROM schema_migrations WHERE version = 12",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if !has_v12 {
+        apply_migration_0012(conn)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (12, 0)",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+fn apply_migration_0012(conn: &Connection) -> Result<(), StorageError> {
+    let mut existing_cols = HashSet::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(turns)")?;
+        let cols = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for col in cols {
+            existing_cols.insert(col);
+        }
+    }
+    let alter_defs: &[(&str, &str)] = &[
+        ("backgrounded", "INTEGER NOT NULL DEFAULT 0"),
+        ("backgrounded_at_ms", "INTEGER"),
+        ("worker_pgid", "INTEGER"),
+    ];
+    for (col, ddl) in alter_defs {
+        if !existing_cols.contains(*col) {
+            conn.execute_batch(&format!("ALTER TABLE turns ADD COLUMN {col} {ddl};"))?;
+        }
+    }
+    conn.execute_batch(TURN_RELIABILITY_SCHEMA_SQL)?;
     Ok(())
 }
 
@@ -5119,6 +5560,50 @@ fn apply_projection_tx(tx: &Transaction<'_>, ev: &EventEnvelope) -> Result<(), S
                     params![ev.occurred_at_ms, turn_id.to_string()],
                 )?;
             }
+        }
+
+        EventPayload::TurnBackgrounded { turn_id, .. } => {
+            tx.execute(
+                "UPDATE turns SET backgrounded = 1, backgrounded_at_ms = ?1, updated_at_ms = ?1 WHERE turn_id = ?2",
+                params![ev.occurred_at_ms, turn_id.to_string()],
+            )?;
+        }
+
+        EventPayload::TurnProcessLinked { turn_id, pgid } => {
+            tx.execute(
+                "UPDATE turns SET worker_pgid = ?1, updated_at_ms = ?2 WHERE turn_id = ?3",
+                params![*pgid, ev.occurred_at_ms, turn_id.to_string()],
+            )?;
+        }
+
+        EventPayload::SystemNoticeRecorded {
+            turn_id,
+            message_id,
+            text,
+            notice_kind,
+        } => {
+            let tid = ev.thread_id.ok_or_else(|| {
+                StorageError::CorruptRow("SystemNoticeRecorded missing thread_id".into())
+            })?;
+            let model = format!("system:{notice_kind}");
+            tx.execute(
+                "INSERT INTO messages
+                 (message_id, thread_id, turn_id, role, content_text, content_cas_hash, harness_kind, model, stream_seq, created_at_ms)
+                 VALUES (?1, ?2, ?3, 'system', ?4, NULL, NULL, ?5, ?6, ?7)",
+                params![
+                    message_id.to_string(),
+                    tid.to_string(),
+                    turn_id.to_string(),
+                    text,
+                    model,
+                    ev.stream_seq.unwrap_or(0) as i64,
+                    ev.occurred_at_ms,
+                ],
+            )?;
+            tx.execute(
+                "UPDATE turns SET updated_at_ms = ?1 WHERE turn_id = ?2",
+                params![ev.occurred_at_ms, turn_id.to_string()],
+            )?;
         }
 
         EventPayload::ContextCompiled {
@@ -6538,7 +7023,10 @@ mod tests {
         let rec = Kernel::step(&mut recovered_state, KernelInput::CrashRecover, 5_000).unwrap();
         recovered_storage.commit_events(&rec.events).unwrap();
         assert!(recovered_state.threads[&thread_id].active_turn_id.is_none());
-        assert_eq!(recovered_storage.list_messages(thread_id).unwrap().len(), 1);
+        let msgs = recovered_storage.list_messages(thread_id).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[1].role, "system");
+        assert!(msgs[1].content_text.contains("restarted"));
     }
 
     #[test]
@@ -6621,7 +7109,7 @@ mod tests {
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
-            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
         }
 
         // 2. Existing DB stuck at version 5 upgrades cleanly through versions 6 and 7.
@@ -6660,7 +7148,7 @@ mod tests {
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
-            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
 
             // Idempotent re-run of run_migrations + SQL batch succeeds cleanly.
             run_migrations(&conn).unwrap();
@@ -6850,7 +7338,7 @@ mod tests {
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
-            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
         }
 
         // 2. Existing v7 DB with legacy notifications upgrades cleanly and backfills targets & last_seen_at.

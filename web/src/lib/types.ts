@@ -87,6 +87,11 @@ export interface HealthResponse {
   execution_mode?: HarnessExecutionMode;
   background_execution_mode?: HarnessExecutionMode;
   role_execution_modes?: Record<string, HarnessExecutionMode>;
+  turn_idle_timeout_secs?: number;
+  turn_max_duration_secs?: number;
+  background_promote_after_secs?: number;
+  worker_idle_timeout_secs?: number;
+  worker_max_duration_secs?: number;
   system_prompt_file?: string | null;
   system_prompt_loaded?: boolean;
   system_prompt_bytes?: number;
@@ -146,8 +151,32 @@ export interface TurnSummary {
   usage?: BudgetUsage;
   revision_count?: number;
   reason: string | null;
+  backgrounded?: boolean;
+  backgrounded_at_ms?: number | null;
   started_at_ms: number;
   updated_at_ms: number;
+}
+
+export interface QueuedMessage {
+  queue_id: string;
+  thread_id: string;
+  text: string;
+  media_ids?: string[];
+  harness_override?: HarnessKind | null;
+  device_id?: string;
+  status: string;
+  turn_id?: string | null;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface SendMessageResponse {
+  thread_id?: string;
+  turn_id?: string;
+  queued?: boolean;
+  queue_id?: string;
+  queue_position?: number;
+  active_turn_id?: string;
 }
 
 export type MediaKind = 'image' | 'audio_in' | 'audio_out';
@@ -203,6 +232,7 @@ export interface ThreadDetailResponse {
   turns: TurnSummary[];
   messages: ChatMessage[];
   tool_calls: ToolCallTrace[];
+  queued_messages?: QueuedMessage[];
 }
 
 export interface OutboxIntentRecord {
@@ -385,7 +415,10 @@ export interface StreamFrame {
     | 'delta'
     | 'thinking'
     | 'turn_state'
+    | 'turn_backgrounded'
     | 'turn_steered'
+    | 'queue_updated'
+    | 'queue_dispatched'
     | 'message'
     | 'tool_call'
     | 'approval_updated'
@@ -404,6 +437,9 @@ export interface StreamFrame {
   skipped?: number;
   thread_id?: string;
   turn_id?: string;
+  queue_id?: string;
+  queued_messages?: QueuedMessage[];
+  backgrounded?: boolean;
   delta?: string;
   state?: TurnState;
   reason?: string | null;

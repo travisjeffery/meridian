@@ -12,6 +12,8 @@
 #   install -Dm644 deploy/systemd/meridiand.service ~/.config/systemd/user/meridiand.service
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now meridiand.service
+#   # Post-deploy smoke test (runs an isolated 2-turn conversation + mount/tool checks):
+#   mrd smoke-test --unit ~/.config/systemd/user/meridiand.service
 #
 # Encrypted Credentials Guidance (systemd-creds, systemd >= 250 / 262):
 #   mkdir -p ~/.config/meridian/creds && chmod 700 ~/.config/meridian/creds
@@ -75,8 +77,9 @@ UMask=0077
 # Note: MemoryDenyWriteExecute=no is required when loading ONNX Runtime / Node-based CLI harnesses (agy/pi).
 MemoryDenyWriteExecute=no
 
-# Explicit writable directories only (meridian data + optional skills & agy/pi worker state)
-ReadWritePaths=%h/.local/share/meridian -%h/.config/meridian/skills -%h/.gemini -%h/.pi -%h/.cache
+# Explicit writable directories only (meridian data, optional user project roots, skills & agy/pi state).
+# ~/src often contains symlinks into /data/src, so both optional roots must be listed under ProtectSystem=strict.
+ReadWritePaths=%h/.local/share/meridian -%h/src -/data/src -%h/.config/meridian/skills -%h/.gemini -%h/.pi -%h/.cache
 
 # Resource discipline (protects desktop responsiveness on 16C/32T + 61 GiB RAM)
 MemoryHigh=2G

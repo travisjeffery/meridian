@@ -7,16 +7,17 @@ use crate::web_tools::WebToolsService;
 use meridian_harness::{HarnessAttachment, HarnessEvent, HarnessRouter, LlmPriority, StepRequest};
 use meridian_kernel::{
     AUTO_TITLE_SYSTEM_PROMPT, AgentRole, COMPACTION_SUMMARIZER_SYSTEM_PROMPT, CompactableTurnItem,
-    CompactionPolicy, ContextBudgetConfig, ContextBuildRequest, CriticVerdictRecord,
-    DEFAULT_OUTBOX_LEASE_TTL_MS, Effect, HistoryEntry, Kernel, KernelError, KernelInput,
-    KernelState, MAX_OUTBOX_ATTEMPTS, MerkleContextBuilder, ModelDirective, NotificationRecord,
-    OutboxIntentRecord, PrecomputedCompactionSummary, QuartermasterAction,
-    StagedQuartermasterDispatch, StepOutcome, TaskEdgeRecord, TaskNodeRecord, ThreadRecord,
+    CompactionPolicy, ContextBuildRequest, CriticVerdictRecord, DEFAULT_OUTBOX_LEASE_TTL_MS,
+    Effect, HistoryEntry, Kernel, KernelError, KernelInput, KernelState, MAX_OUTBOX_ATTEMPTS,
+    MerkleContextBuilder, ModelDirective, NotificationRecord, OutboxIntentRecord,
+    PrecomputedCompactionSummary, QuartermasterAction, StagedQuartermasterDispatch, StepOutcome,
+    TIER0_IDENTITY_AND_SAFETY_CONTRACT, TaskEdgeRecord, TaskNodeRecord, ThreadRecord,
     TurnContextBundle, WorkGraphEdgeSpec, WorkGraphNodeSpec, build_auto_title_prompt,
-    build_compaction_summarization_prompt, compose_critic_prompt, compose_explorer_prompt,
-    compose_planner_prompt, compose_worker_prompt, is_qm_slash_command,
-    parse_and_validate_structured_summary, parse_model_directives, parse_qm_slash_command,
-    plan_compaction, role_system_prompt, sanitize_auto_thread_title, strip_model_directives,
+    build_compaction_summarization_prompt, classify_multi_step_background_request,
+    compose_critic_prompt, compose_explorer_prompt, compose_planner_prompt, compose_worker_prompt,
+    is_qm_slash_command, parse_and_validate_structured_summary, parse_model_directives,
+    parse_qm_slash_command, plan_compaction, role_system_prompt, sanitize_auto_thread_title,
+    strip_model_directives,
 };
 use meridian_mcp::{
     ApprovedOutboxDispatch, McpMuxClient, McpPolicyError, ReconcileProbeRequest,
@@ -29,17 +30,19 @@ use meridian_types::{
     CompactionId, CriticVerdict, DeadLetterResolution, DecisionDeliveryMode,
     DecisionDeliveryStatus, EventEnvelope, EventPayload, HarnessKind, HarnessRole, LeaseId,
     MediaAttachmentDto, MediaId, MediaKind, MeridianConfig, ModelFamily, ModelTier, NodeId,
-    NodeKind, NotificationId, NotificationTriageAction, NotificationTriageState, OutboxIntentId,
-    OutboxState, ReconcileOutcome, ResolvedAgyModelConfig, SecretScrubber, SecurityLayer, ThreadId,
-    TimestampMs, TurnId, TurnState, WatchId, WatchKind, WatchSource, WatchStatus,
-    derive_notification_target, is_snooze_expired, supports_remote_idempotency_key,
+    NodeKind, NotificationId, NotificationTriageAction, NotificationTriageState,
+    NotificationUrgency, OutboxIntentId, OutboxState, ReconcileOutcome, ResolvedAgyModelConfig,
+    SecretScrubber, SecurityLayer, ThreadId, TimestampMs, TurnId, TurnState, WatchId, WatchKind,
+    WatchSource, WatchStatus, WorkerState, derive_notification_target, is_snooze_expired,
+    supports_remote_idempotency_key,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -97,6 +100,12 @@ pub struct StreamFrame {
     pub tool: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queued_messages: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backgrounded: Option<bool>,
 }
 
 impl StreamFrame {
@@ -120,8 +129,24 @@ impl StreamFrame {
             server: None,
             tool: None,
             rule: None,
+            queue_id: None,
+            queued_messages: None,
+            backgrounded: None,
         }
     }
+}
+
+/// Result of submitting a user message to a thread that may have an active backgrounded turn.
+#[derive(Debug, Clone, Serialize)]
+pub enum SubmitMessageResult {
+    Started {
+        turn_id: TurnId,
+    },
+    Queued {
+        queue_id: String,
+        queue_position: usize,
+        active_turn_id: TurnId,
+    },
 }
 
 #[derive(Debug, Error)]
@@ -144,6 +169,12 @@ pub enum RuntimeError {
 enum ControlCommand {
     CancelTurn {
         thread_id: ThreadId,
+        reason: String,
+        reply: oneshot::Sender<Result<(), RuntimeError>>,
+    },
+    CancelTurnById {
+        thread_id: ThreadId,
+        turn_id: TurnId,
         reason: String,
         reply: oneshot::Sender<Result<(), RuntimeError>>,
     },
@@ -198,8 +229,38 @@ enum DataCommand {
     SnapshotWork {
         reply: oneshot::Sender<WorkSnapshot>,
     },
+    CreateBackgroundWorkerGraph {
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        nodes: Vec<WorkGraphNodeSpec>,
+        edges: Vec<WorkGraphEdgeSpec>,
+        delivered_skills: Vec<(String, String)>,
+        reply: oneshot::Sender<Result<Vec<NodeId>, RuntimeError>>,
+    },
+    DrainThreadQueue {
+        thread_id: ThreadId,
+    },
     #[cfg(test)]
-    SnapshotKernelState { reply: oneshot::Sender<KernelState> },
+    SnapshotKernelState {
+        reply: oneshot::Sender<KernelState>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct BackgroundWorkerTurnMeta {
+    thread_id: ThreadId,
+    node_id: NodeId,
+    delivered_skills: Vec<(String, String)>,
+}
+
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            h.abort();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -331,6 +392,17 @@ impl RuntimeHandle {
             "hydrated deterministic kernel from SQLite WAL"
         );
 
+        // Best-effort reap any orphaned harness/worker process groups recorded before restart.
+        if let Ok(pgids) = storage.list_active_process_groups() {
+            for pgid in pgids {
+                warn!(
+                    pgid,
+                    "reaping orphaned harness process group from prior daemon run"
+                );
+                meridian_harness::process::kill_recorded_pgid(pgid);
+            }
+        }
+
         let rec = step_and_commit(
             &mut kernel_state,
             &storage,
@@ -342,6 +414,43 @@ impl RuntimeHandle {
                 recovered_events = rec.events.len(),
                 "recovered in-flight turns, workers, and outbox intents after restart"
             );
+            // If any interrupted turn had queued follow-up messages waiting on it, cancel them
+            // and record a clear notice in the thread so nothing runs silently out of order.
+            for ev in &rec.events {
+                if let EventPayload::TurnStateChanged {
+                    turn_id,
+                    to: TurnState::Interrupted,
+                    reason: Some(reason),
+                    ..
+                } = &ev.payload
+                    && reason == "daemon_restarted"
+                    && let Some(tid) = ev.thread_id
+                    && let Ok(cancelled) =
+                        storage.cancel_all_queued_messages_for_thread(tid, now_ms())
+                    && !cancelled.is_empty()
+                {
+                    let notice = format!(
+                        "{} queued follow-up message{} cleared because the daemon restarted while an earlier turn was running. Please resend if still needed.",
+                        cancelled.len(),
+                        if cancelled.len() == 1 {
+                            " was"
+                        } else {
+                            "s were"
+                        },
+                    );
+                    let _ = step_and_commit(
+                        &mut kernel_state,
+                        &storage,
+                        KernelInput::RecordTurnSystemNotice {
+                            thread_id: tid,
+                            turn_id: *turn_id,
+                            text: notice,
+                            notice_kind: "daemon_restart_queue_cleared".to_string(),
+                        },
+                        now_ms(),
+                    );
+                }
+            }
         }
 
         let (control_tx, control_rx) = mpsc::channel::<ControlCommand>(64);
@@ -412,6 +521,8 @@ impl RuntimeHandle {
             turn_attachments: HashMap::new(),
             pending_standalone_tools: HashMap::new(),
             auto_title_attempted: HashSet::new(),
+            background_worker_turns: HashMap::new(),
+            draining_threads: Arc::new(StdMutex::new(HashSet::new())),
             boot_effects: rec.effects,
         };
 
@@ -547,6 +658,141 @@ impl RuntimeHandle {
             .ok_or_else(|| RuntimeError::Kernel(KernelError::ThreadNotFound(thread_id)))
     }
 
+    pub fn broadcast_queue_updated(&self, thread_id: ThreadId) {
+        let queued = self
+            .storage
+            .list_queued_messages(thread_id)
+            .unwrap_or_default();
+        let mut frame = StreamFrame::empty("queue_updated");
+        frame.thread_id = Some(thread_id);
+        frame.queued_messages = serde_json::to_value(&queued).ok();
+        let _ = self.stream_tx.send(frame);
+    }
+
+    pub async fn submit_or_queue_user_message(
+        &self,
+        thread_id: ThreadId,
+        text: String,
+        media_ids: Vec<String>,
+        harness_override: Option<HarnessKind>,
+        device_id: String,
+        queue_if_busy: bool,
+    ) -> Result<SubmitMessageResult, RuntimeError> {
+        if text.trim().is_empty() && media_ids.is_empty() {
+            return Err(RuntimeError::Kernel(KernelError::InvalidInput(
+                "user message text cannot be empty".to_string(),
+            )));
+        }
+        let thread = self
+            .storage
+            .list_threads(true)?
+            .into_iter()
+            .find(|t| t.thread_id == thread_id)
+            .ok_or(RuntimeError::Kernel(KernelError::ThreadNotFound(thread_id)))?;
+
+        if let Some(active_turn_id) = thread.active_turn_id {
+            let active_is_bg = self
+                .storage
+                .list_turns(thread_id)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|t| t.turn_id == active_turn_id)
+                .map(|t| t.backgrounded)
+                .unwrap_or(false);
+            if active_is_bg || queue_if_busy {
+                let queue_id = Ulid::new().to_string();
+                let (rec, pos) = self.storage.enqueue_thread_message(
+                    &queue_id,
+                    thread_id,
+                    &text,
+                    &media_ids,
+                    harness_override,
+                    &device_id,
+                    now_ms(),
+                )?;
+                self.broadcast_queue_updated(thread_id);
+                let _ = self
+                    .data_tx
+                    .send(DataCommand::DrainThreadQueue { thread_id })
+                    .await;
+                return Ok(SubmitMessageResult::Queued {
+                    queue_id: rec.queue_id,
+                    queue_position: pos,
+                    active_turn_id,
+                });
+            }
+            return Err(RuntimeError::Kernel(KernelError::ThreadBusy {
+                thread_id,
+                active_turn_id,
+            }));
+        }
+
+        match self
+            .submit_user_message_with_media(
+                thread_id,
+                text.clone(),
+                media_ids.clone(),
+                harness_override,
+                device_id.clone(),
+            )
+            .await
+        {
+            Ok(turn_id) => Ok(SubmitMessageResult::Started { turn_id }),
+            Err(RuntimeError::Kernel(KernelError::ThreadBusy { active_turn_id, .. })) => {
+                let active_is_bg = self
+                    .storage
+                    .list_turns(thread_id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|t| t.turn_id == active_turn_id)
+                    .map(|t| t.backgrounded)
+                    .unwrap_or(false);
+                if active_is_bg || queue_if_busy {
+                    let queue_id = Ulid::new().to_string();
+                    let (rec, pos) = self.storage.enqueue_thread_message(
+                        &queue_id,
+                        thread_id,
+                        &text,
+                        &media_ids,
+                        harness_override,
+                        &device_id,
+                        now_ms(),
+                    )?;
+                    self.broadcast_queue_updated(thread_id);
+                    let _ = self
+                        .data_tx
+                        .send(DataCommand::DrainThreadQueue { thread_id })
+                        .await;
+                    Ok(SubmitMessageResult::Queued {
+                        queue_id: rec.queue_id,
+                        queue_position: pos,
+                        active_turn_id,
+                    })
+                } else {
+                    Err(RuntimeError::Kernel(KernelError::ThreadBusy {
+                        thread_id,
+                        active_turn_id,
+                    }))
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn cancel_queued_message(
+        &self,
+        thread_id: ThreadId,
+        queue_id: &str,
+    ) -> Result<bool, RuntimeError> {
+        let cancelled = self
+            .storage
+            .cancel_queued_message(thread_id, queue_id, now_ms())?;
+        if cancelled {
+            self.broadcast_queue_updated(thread_id);
+        }
+        Ok(cancelled)
+    }
+
     pub async fn submit_user_message(
         &self,
         thread_id: ThreadId,
@@ -582,6 +828,23 @@ impl RuntimeHandle {
         if media_ids.is_empty() && is_watch_slash_command(&text) {
             return self
                 .submit_watch_slash_command(thread_id, text, device_id)
+                .await;
+        }
+
+        // Route big multi-step engineering/batch requests (e.g., "build the next 10 Blood packages")
+        // directly to a Meridian-owned background worker with its own much longer limit so chat
+        // stays usable and the final result posts back to this same thread.
+        if media_ids.is_empty()
+            && let Some(bg_class) = classify_multi_step_background_request(&text)
+        {
+            return self
+                .submit_multi_step_background_turn(
+                    thread_id,
+                    text,
+                    bg_class.reason,
+                    harness_override,
+                    device_id,
+                )
                 .await;
         }
 
@@ -649,6 +912,10 @@ impl RuntimeHandle {
                 .unwrap_or(false);
 
         let context = if can_prepare {
+            // Refresh skill files and custom system prompt file atomically between turns if changed on disk.
+            let _ = self.atlas.refresh_skills_if_changed();
+            let _ = self.atlas.refresh_system_prompt_if_changed();
+
             // 1. Stage-1 deterministic read-only entity pre-mounter
             let pre_mounted = self
                 .atlas
@@ -664,8 +931,8 @@ impl RuntimeHandle {
                     .await;
             }
 
-            // 2. Deterministic skill auto-matching before the turn (emitted as causal SkillLoaded
-            //    events inside SubmitUserMessage and rendered under Tier-1 "Loaded Skills:")
+            // 2. Deterministic skill auto-matching before the turn (delivered to the harness and
+            //    recorded via SkillLoaded once actually sent)
             let auto_skills = self
                 .atlas
                 .auto_match_skills(&self.storage, thread_id, &text);
@@ -681,12 +948,10 @@ impl RuntimeHandle {
                     .await;
             }
 
-            // 4. Refresh custom system prompt file atomically between turns if changed on disk,
-            //    then gather deterministic TurnContextBundle (Tier-0 operator instructions & skill
+            // 4. Gather deterministic TurnContextBundle (Tier-0 operator instructions & skill
             //    catalog, auto-matched skills, pinned profile claims, bi-temporal memory snippets,
             //    mounted tool JSON schemas, loaded skill docs, prior prefix checkpoint) so
             //    Kernel::step compiles the exact prompt dispatched to the harness and telemetry.
-            let _ = self.atlas.refresh_system_prompt_if_changed();
             self.atlas
                 .prepare_turn_context(&self.storage, thread_id, &text, &auto_skills, now_ms())
         } else {
@@ -697,7 +962,7 @@ impl RuntimeHandle {
             thread_id,
             text,
             attachment_hashes,
-            budget: BudgetEnvelope::default(),
+            budget: BudgetEnvelope::for_chat_turn(self.config.harness.turn_max_duration_secs),
             device_id,
             harness_override,
             context,
@@ -968,11 +1233,22 @@ impl RuntimeHandle {
         text: String,
         device_id: String,
     ) -> Result<TurnId, RuntimeError> {
+        self.start_direct_turn_with_budget(thread_id, text, BudgetEnvelope::default(), device_id)
+            .await
+    }
+
+    pub async fn start_direct_turn_with_budget(
+        &self,
+        thread_id: ThreadId,
+        text: String,
+        budget: BudgetEnvelope,
+        device_id: String,
+    ) -> Result<TurnId, RuntimeError> {
         let events = self
             .send_data(KernelInput::StartDirectTurn {
                 thread_id,
                 text,
-                budget: BudgetEnvelope::default(),
+                budget,
                 device_id,
             })
             .await?;
@@ -982,6 +1258,144 @@ impl RuntimeHandle {
             }
         }
         Err(RuntimeError::Closed)
+    }
+
+    async fn submit_multi_step_background_turn(
+        &self,
+        thread_id: ThreadId,
+        text: String,
+        classification_reason: String,
+        harness_override: Option<HarnessKind>,
+        device_id: String,
+    ) -> Result<TurnId, RuntimeError> {
+        let thread = self
+            .storage
+            .list_threads(true)?
+            .into_iter()
+            .find(|t| t.thread_id == thread_id)
+            .ok_or(RuntimeError::Kernel(KernelError::ThreadNotFound(thread_id)))?;
+        if let Some(active_turn_id) = thread.active_turn_id {
+            return Err(RuntimeError::Kernel(KernelError::ThreadBusy {
+                thread_id,
+                active_turn_id,
+            }));
+        }
+
+        let _ = self.atlas.refresh_skills_if_changed();
+        let _ = self.atlas.refresh_system_prompt_if_changed();
+        let auto_skills = self
+            .atlas
+            .auto_match_skills(&self.storage, thread_id, &text);
+        let bundle = self.atlas.prepare_turn_context(
+            &self.storage,
+            thread_id,
+            &text,
+            &auto_skills,
+            now_ms(),
+        );
+
+        let worker_max_secs = self.config.harness.worker_max_duration_secs.max(60);
+        let worker_budget = BudgetEnvelope::for_background_worker(worker_max_secs);
+
+        let turn_id = self
+            .start_direct_turn_with_budget(thread_id, text.clone(), worker_budget, device_id)
+            .await?;
+
+        let notice = format!(
+            "Running this multi-step request in a Meridian background worker (up to {} min) so chat stays usable. I'll post the final result here when it finishes — you can keep sending messages or cancel it anytime.",
+            (worker_max_secs / 60).max(1),
+        );
+        self.send_data(KernelInput::PromoteTurnToBackground {
+            thread_id,
+            turn_id,
+            reason: classification_reason,
+            notice_text: notice,
+        })
+        .await?;
+
+        // Build full worker prompt including operator instructions, matched skills, pinned claims,
+        // thread history, and bi-temporal memories so the Meridian background worker has complete context.
+        let mut effective_skills = thread.mounted_skills.clone();
+        let mut delivered_skills = Vec::new();
+        for sid in &auto_skills {
+            let clean = sid.trim();
+            if !clean.is_empty() && !effective_skills.iter().any(|s| s == clean) {
+                effective_skills.push(clean.to_string());
+                delivered_skills.push((clean.to_string(), "auto".to_string()));
+            }
+        }
+        let compactions = self
+            .storage
+            .list_compaction_nodes(thread_id)
+            .unwrap_or_default();
+        let latest_compaction = compactions.last();
+        let compacted_up_to = latest_compaction.map(|c| c.span_end_seq).unwrap_or(0);
+        let history: Vec<HistoryEntry> = self
+            .storage
+            .list_messages(thread_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| m.stream_seq > compacted_up_to && m.role != "system")
+            .map(|m| HistoryEntry {
+                role: m.role,
+                content: m.content_text,
+            })
+            .collect();
+        let compiled = MerkleContextBuilder::build_v3(
+            &ContextBuildRequest {
+                allowed_servers: &self.config.mcp.allowed_servers,
+                operator_instructions: bundle.operator_instructions.as_deref(),
+                skill_catalog_block: bundle.skill_catalog_block.as_deref(),
+                pinned_profile_claims: &bundle.pinned_profile_claims,
+                mounted_tools: &thread.mounted_tools,
+                mounted_tool_schemas: bundle.mounted_tool_schemas.as_deref(),
+                loaded_skills: &effective_skills,
+                loaded_skill_docs: bundle.loaded_skill_docs.as_deref(),
+                latest_compaction,
+                history: &history,
+                retrieved_memory_snippets: &bundle.retrieved_memory_snippets,
+                active_work_summary: Some(
+                    "Executing inside a dedicated Meridian background worker for a multi-step request. Complete the request thoroughly and report the concrete outcome.",
+                ),
+                steers: &[],
+                current_user_message: &text,
+                now_ms: now_ms(),
+                budget: bundle.context_budget.unwrap_or_default(),
+            },
+            bundle.prev_prefix_checkpoint.as_ref(),
+        );
+
+        let worker_harness = harness_override.unwrap_or(thread.harness_kind);
+        let node = WorkGraphNodeSpec {
+            key: "background_worker".to_string(),
+            parent_key: None,
+            priority: 100,
+            group_id: Some("background_turn".to_string()),
+            node_kind: NodeKind::Subagent {
+                harness: worker_harness,
+                objective: compiled.full_prompt,
+                caps: CapabilityMask::ORCHESTRATOR,
+                model_family: None,
+            },
+            speculative: false,
+            require_verification: false,
+            budget_lease: worker_budget,
+        };
+
+        let (tx, rx) = oneshot::channel();
+        self.data_tx
+            .send(DataCommand::CreateBackgroundWorkerGraph {
+                thread_id,
+                turn_id,
+                nodes: vec![node],
+                edges: Vec::new(),
+                delivered_skills,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| RuntimeError::Closed)?;
+        rx.await.map_err(|_| RuntimeError::Closed)??;
+        Ok(turn_id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1370,11 +1784,13 @@ impl RuntimeHandle {
             system_prompt: system_prompt.to_string(),
             compiled_prompt,
             user_message,
+            resumed_prompt: None,
             attachments: Vec::new(),
             external_conversation_id: None,
             model_override: None,
             effort_override: None,
             timeout_secs: timeout.as_secs().max(1),
+            idle_timeout_secs: None,
             scratch_cwd,
             capability_mask: CapabilityMask::READ_ONLY,
         };
@@ -1809,6 +2225,25 @@ impl RuntimeHandle {
         self.control_tx
             .send(ControlCommand::CancelTurn {
                 thread_id,
+                reason,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| RuntimeError::Closed)?;
+        rx.await.map_err(|_| RuntimeError::Closed)?
+    }
+
+    pub async fn cancel_turn_by_id(
+        &self,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        reason: String,
+    ) -> Result<(), RuntimeError> {
+        let (tx, rx) = oneshot::channel();
+        self.control_tx
+            .send(ControlCommand::CancelTurnById {
+                thread_id,
+                turn_id,
                 reason,
                 reply: tx,
             })
@@ -2253,6 +2688,8 @@ struct RuntimeActor {
     pending_standalone_tools:
         HashMap<CallId, oneshot::Sender<Result<StandaloneToolOutcome, RuntimeError>>>,
     auto_title_attempted: HashSet<ThreadId>,
+    background_worker_turns: HashMap<TurnId, BackgroundWorkerTurnMeta>,
+    draining_threads: Arc<StdMutex<HashSet<ThreadId>>>,
     boot_effects: Vec<Effect>,
 }
 
@@ -2265,6 +2702,25 @@ impl RuntimeActor {
         let initial_effects = std::mem::take(&mut self.boot_effects);
         for eff in initial_effects {
             self.dispatch_effect(eff, false).await;
+        }
+        // Drain any leftover queued messages on threads that are currently idle after boot.
+        let idle_threads: Vec<ThreadId> = self
+            .kernel_state
+            .threads
+            .values()
+            .filter(|t| !t.archived && t.active_turn_id.is_none())
+            .map(|t| t.thread_id)
+            .collect();
+        for tid in idle_threads {
+            if self
+                .storage
+                .peek_next_queued_message(tid)
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                self.spawn_drain_thread_queue(tid);
+            }
         }
 
         let mut wheel_tick = tokio::time::interval_at(
@@ -2296,6 +2752,10 @@ impl RuntimeActor {
                     match ctrl {
                         ControlCommand::CancelTurn { thread_id, reason, reply } => {
                             let res = self.handle_cancel(thread_id, reason).await;
+                            let _ = reply.send(res);
+                        }
+                        ControlCommand::CancelTurnById { thread_id, turn_id, reason, reply } => {
+                            let res = self.handle_cancel_by_id(thread_id, turn_id, reason).await;
                             let _ = reply.send(res);
                         }
                         ControlCommand::SteerTurn { thread_id, directive, preemptive, reply } => {
@@ -2362,6 +2822,28 @@ impl RuntimeActor {
                                 critic_verdicts: self.kernel_state.critic_verdicts.clone(),
                             };
                             let _ = reply.send(snap);
+                        }
+                        DataCommand::CreateBackgroundWorkerGraph {
+                            thread_id,
+                            turn_id,
+                            nodes,
+                            edges,
+                            delivered_skills,
+                            reply,
+                        } => {
+                            let res = self
+                                .handle_create_background_worker_graph(
+                                    thread_id,
+                                    turn_id,
+                                    nodes,
+                                    edges,
+                                    delivered_skills,
+                                )
+                                .await;
+                            let _ = reply.send(res);
+                        }
+                        DataCommand::DrainThreadQueue { thread_id } => {
+                            self.spawn_drain_thread_queue(thread_id);
                         }
                         #[cfg(test)]
                         DataCommand::SnapshotKernelState { reply } => {
@@ -2497,6 +2979,329 @@ impl RuntimeActor {
         )
         .await?;
         Ok(())
+    }
+
+    async fn handle_cancel_by_id(
+        &mut self,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        reason: String,
+    ) -> Result<(), RuntimeError> {
+        let Some(turn) = self.kernel_state.turns.get(&turn_id) else {
+            return Err(RuntimeError::Kernel(KernelError::TurnNotFound(turn_id)));
+        };
+        if turn.thread_id != thread_id {
+            return Err(RuntimeError::Kernel(KernelError::TurnNotFound(turn_id)));
+        }
+        if turn.state.is_terminal() {
+            return Ok(());
+        }
+        self.apply_step(
+            KernelInput::CancelTurn {
+                thread_id,
+                turn_id,
+                reason,
+            },
+            None,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn handle_create_background_worker_graph(
+        &mut self,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        mut nodes: Vec<WorkGraphNodeSpec>,
+        edges: Vec<WorkGraphEdgeSpec>,
+        delivered_skills: Vec<(String, String)>,
+    ) -> Result<Vec<NodeId>, RuntimeError> {
+        // Ensure each node's token/cost lease fits within the turn's remaining headroom so
+        // `carve_lease` succeeds even when handed off from a chat turn, while preserving the
+        // node's full worker wall-clock timeout!
+        if let Some(turn) = self.kernel_state.turns.get(&turn_id) {
+            let rem_in = turn.budget.max_input_tokens.saturating_sub(
+                turn.usage
+                    .input_tokens
+                    .saturating_add(turn.usage.reserved_input_tokens),
+            );
+            let rem_out = turn.budget.max_output_tokens.saturating_sub(
+                turn.usage
+                    .output_tokens
+                    .saturating_add(turn.usage.reserved_output_tokens),
+            );
+            let rem_cost = turn.budget.max_cost_microdollars.saturating_sub(
+                turn.usage
+                    .cost_microdollars
+                    .saturating_add(turn.usage.reserved_cost_microdollars),
+            );
+            let rem_tools = turn.budget.max_tool_calls.saturating_sub(
+                turn.usage
+                    .tool_calls
+                    .saturating_add(turn.usage.reserved_tool_calls),
+            );
+            for node in &mut nodes {
+                node.budget_lease.max_input_tokens = node.budget_lease.max_input_tokens.min(rem_in);
+                node.budget_lease.max_output_tokens =
+                    node.budget_lease.max_output_tokens.min(rem_out);
+                node.budget_lease.max_cost_microdollars =
+                    node.budget_lease.max_cost_microdollars.min(rem_cost);
+                node.budget_lease.max_tool_calls = node.budget_lease.max_tool_calls.min(rem_tools);
+            }
+        }
+
+        let now = now_ms();
+        let outcome = step_and_commit(
+            &mut self.kernel_state,
+            &self.storage,
+            KernelInput::CreateWorkGraph {
+                thread_id,
+                turn_id,
+                nodes,
+                edges,
+            },
+            now,
+        )?;
+        let ids: Vec<NodeId> = outcome
+            .events
+            .iter()
+            .filter_map(|e| match &e.payload {
+                EventPayload::WorkGraphNodeAdded { node_id, .. } => Some(*node_id),
+                _ => None,
+            })
+            .collect();
+        // Register ownership BEFORE dispatching `SpawnWorkerNode` so even an instantaneous mock
+        // worker completion always finds this turn in `background_worker_turns`.
+        if let Some(&first_node_id) = ids.first() {
+            self.background_worker_turns.insert(
+                turn_id,
+                BackgroundWorkerTurnMeta {
+                    thread_id,
+                    node_id: first_node_id,
+                    delivered_skills,
+                },
+            );
+        }
+        self.broadcast_events(&outcome.events);
+        for eff in outcome.effects {
+            self.dispatch_effect(eff, false).await;
+        }
+        if !ids.is_empty() {
+            self.watches.register_auto_meridian_run(
+                &self.runtime_self,
+                turn_id,
+                thread_id,
+                ids.len(),
+                now,
+            );
+        }
+        Ok(ids)
+    }
+
+    fn spawn_drain_thread_queue(&self, thread_id: ThreadId) {
+        let Some(thread) = self.kernel_state.threads.get(&thread_id) else {
+            return;
+        };
+        if thread.archived || thread.active_turn_id.is_some() {
+            return;
+        }
+        {
+            let mut guard = self.draining_threads.lock().expect("draining lock");
+            if !guard.insert(thread_id) {
+                return;
+            }
+        }
+        let draining = self.draining_threads.clone();
+        let storage = self.storage.clone();
+        let runtime = self.runtime_self.clone();
+        let stream_tx = self.stream_tx.clone();
+        let data_tx = self.data_tx.clone();
+
+        tokio::spawn(async move {
+            struct DrainGuard {
+                set: Arc<StdMutex<HashSet<ThreadId>>>,
+                thread_id: ThreadId,
+            }
+            impl Drop for DrainGuard {
+                fn drop(&mut self) {
+                    if let Ok(mut g) = self.set.lock() {
+                        g.remove(&self.thread_id);
+                    }
+                }
+            }
+            let _guard = DrainGuard {
+                set: draining,
+                thread_id,
+            };
+
+            let Ok(Some(next)) = storage.peek_next_queued_message(thread_id) else {
+                return;
+            };
+            match runtime
+                .submit_user_message_with_media(
+                    thread_id,
+                    next.text.clone(),
+                    next.media_ids.clone(),
+                    next.harness_override,
+                    next.device_id.clone(),
+                )
+                .await
+            {
+                Ok(turn_id) => {
+                    let _ =
+                        storage.mark_queued_message_dispatched(&next.queue_id, turn_id, now_ms());
+                    let remaining = storage.list_queued_messages(thread_id).unwrap_or_default();
+                    let mut frame = StreamFrame::empty("queue_dispatched");
+                    frame.thread_id = Some(thread_id);
+                    frame.turn_id = Some(turn_id);
+                    frame.queue_id = Some(next.queue_id);
+                    frame.queued_messages = serde_json::to_value(&remaining).ok();
+                    let _ = stream_tx.send(frame);
+                }
+                Err(RuntimeError::Kernel(KernelError::ThreadBusy { .. })) => {
+                    // Another turn grabbed the thread first; remain queued until it finishes.
+                }
+                Err(err) => {
+                    warn!(
+                        %thread_id,
+                        queue_id = %next.queue_id,
+                        %err,
+                        "dropping queued message that failed validation on dispatch"
+                    );
+                    let _ = storage.cancel_queued_message(thread_id, &next.queue_id, now_ms());
+                    runtime.broadcast_queue_updated(thread_id);
+                    let _ = data_tx
+                        .send(DataCommand::DrainThreadQueue { thread_id })
+                        .await;
+                }
+            }
+        });
+    }
+
+    fn spawn_finalize_background_worker_turn(
+        &self,
+        turn_id: TurnId,
+        meta: BackgroundWorkerTurnMeta,
+    ) {
+        let Some(node) = self.kernel_state.task_nodes.get(&meta.node_id).cloned() else {
+            return;
+        };
+        let storage = self.storage.clone();
+        let data_tx = self.data_tx.clone();
+        let runtime = self.runtime_self.clone();
+        let scrubber = self.scrubber.clone();
+        let thread_id = meta.thread_id;
+
+        tokio::spawn(async move {
+            let harness_kind = match node.node_kind {
+                NodeKind::Subagent { harness, .. } => harness,
+                _ => HarnessKind::Mock,
+            };
+            let succeeded = node.outcome_state == Some(WorkerState::Succeeded);
+            if succeeded {
+                // Emit skill_loaded for skills actually delivered to the background worker.
+                for (sid, reason) in &meta.delivered_skills {
+                    let (tx, rx) = oneshot::channel();
+                    let _ = data_tx
+                        .send(DataCommand::Step {
+                            input: KernelInput::LoadThreadSkill {
+                                thread_id,
+                                turn_id: Some(turn_id),
+                                skill_id: sid.clone(),
+                                reason: Some(reason.clone()),
+                            },
+                            tool_error_kind: None,
+                            reply: Some(tx),
+                        })
+                        .await;
+                    let _ = rx.await;
+                }
+
+                let full_text = node
+                    .output_cas_hash
+                    .and_then(|h| storage.get_cas_blob(&h).ok())
+                    .and_then(|(bytes, _)| String::from_utf8(bytes).ok())
+                    .or_else(|| node.output_preview.clone())
+                    .unwrap_or_else(|| "Background worker completed.".to_string());
+                let clean = scrubber.scrub(&full_text);
+                let resp_hash = storage
+                    .put_cas_blob("text/markdown; charset=utf-8", clean.as_bytes(), now_ms())
+                    .map(|m| m.hash)
+                    .unwrap_or_else(|_| CasHash::from_bytes(clean.as_bytes()));
+                let _ = data_tx
+                    .send(DataCommand::Step {
+                        input: KernelInput::LlmStepFinished {
+                            thread_id,
+                            turn_id,
+                            harness: harness_kind,
+                            model: format!("background-worker:{}", harness_kind.as_str()),
+                            response_text: clean,
+                            response_cas_hash: resp_hash,
+                            input_tokens: 0,
+                            cached_input_tokens: 0,
+                            output_tokens: 0,
+                            cost_microdollars: 0,
+                            needs_continuation: false,
+                        },
+                        tool_error_kind: None,
+                        reply: None,
+                    })
+                    .await;
+                runtime
+                    .emit_notification(
+                        NotificationUrgency::P2Digest,
+                        "meridian-background",
+                        "Background turn finished",
+                        "Your background worker finished and posted the result to the thread.",
+                        Some(format!("/threads/{thread_id}")),
+                        &format!("bg_done:{turn_id}"),
+                        false,
+                        now_ms(),
+                    )
+                    .await;
+            } else {
+                let err_msg = scrubber.scrub(
+                    node.error_text
+                        .as_deref()
+                        .unwrap_or("background worker failed without an error message"),
+                );
+                let _ = data_tx
+                    .send(DataCommand::Step {
+                        input: KernelInput::LlmStepFailed {
+                            thread_id,
+                            turn_id,
+                            error: err_msg.clone(),
+                        },
+                        tool_error_kind: None,
+                        reply: None,
+                    })
+                    .await;
+                let _ = data_tx
+                    .send(DataCommand::Step {
+                        input: KernelInput::RecordTurnSystemNotice {
+                            thread_id,
+                            turn_id,
+                            text: format!("Background worker failed: {err_msg}"),
+                            notice_kind: "background_failed".to_string(),
+                        },
+                        tool_error_kind: None,
+                        reply: None,
+                    })
+                    .await;
+                runtime
+                    .emit_notification(
+                        NotificationUrgency::P1Action,
+                        "meridian-background",
+                        "Background turn failed",
+                        &err_msg,
+                        Some(format!("/threads/{thread_id}")),
+                        &format!("bg_failed:{turn_id}"),
+                        false,
+                        now_ms(),
+                    )
+                    .await;
+            }
+        });
     }
 
     async fn handle_steer(
@@ -2793,15 +3598,30 @@ impl RuntimeActor {
                     }
                 }
             }
-            if let EventPayload::TurnStateChanged { turn_id, to, .. } = &ev.payload {
+            if let EventPayload::TurnStateChanged {
+                turn_id,
+                from,
+                to,
+                reason,
+            } = &ev.payload
+            {
+                if *from == TurnState::WaitingWorkers
+                    && *to == TurnState::Running
+                    && reason.as_deref() == Some("all_required_nodes_terminal")
+                    && let Some(meta) = self.background_worker_turns.remove(turn_id)
+                {
+                    self.spawn_finalize_background_worker_turn(*turn_id, meta);
+                }
                 if to.is_terminal() {
+                    self.background_worker_turns.remove(turn_id);
                     if let Some(scope) = self.scopes.remove(turn_id) {
                         tokio::spawn(scope.cancel_and_reap());
                     }
-                    if *to == TurnState::Completed
-                        && let Some(thread_id) = ev.thread_id
-                    {
-                        self.maybe_spawn_auto_title(thread_id, *turn_id);
+                    if let Some(thread_id) = ev.thread_id {
+                        if *to == TurnState::Completed {
+                            self.maybe_spawn_auto_title(thread_id, *turn_id);
+                        }
+                        self.spawn_drain_thread_queue(thread_id);
                     }
                 }
             }
@@ -3227,11 +4047,17 @@ impl RuntimeActor {
                 let scrubber = self.scrubber.clone();
                 let scratch_cwd = self.scratch_dir.clone();
                 let boot_epoch = self.boot_epoch.clone();
-                let default_timeout = self.config.harness.turn_timeout_secs;
+                let worker_idle_secs = self.config.harness.worker_idle_timeout_secs.max(1);
+                let worker_max_secs = self
+                    .config
+                    .harness
+                    .worker_max_duration_secs
+                    .max(worker_idle_secs);
 
                 scope.tasks.spawn(async move {
-                    let timeout_secs =
-                        (budget_lease.max_wall_clock_ms / 1_000).clamp(5, default_timeout.max(30));
+                    let lease_secs = (budget_lease.max_wall_clock_ms / 1_000).max(5);
+                    let timeout_secs = lease_secs.min(worker_max_secs.max(60));
+                    let idle_timeout_secs = Some(worker_idle_secs.min(timeout_secs));
 
                     match node_kind {
                         NodeKind::ToolBatch { calls } => {
@@ -3350,11 +4176,25 @@ impl RuntimeActor {
                             } else {
                                 AgentRole::Worker
                             };
-                            let prompt = match role {
-                                AgentRole::Explorer => {
-                                    compose_explorer_prompt(&objective, &steering_directives)
+                            let prompt = if objective.starts_with(TIER0_IDENTITY_AND_SAFETY_CONTRACT)
+                            {
+                                if steering_directives.is_empty() {
+                                    objective.clone()
+                                } else {
+                                    let steers = steering_directives
+                                        .iter()
+                                        .map(|s| format!("- {s}"))
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    format!("{objective}\n\n[Live Steering Directives]\n{steers}")
                                 }
-                                _ => compose_worker_prompt(&objective, &steering_directives),
+                            } else {
+                                match role {
+                                    AgentRole::Explorer => {
+                                        compose_explorer_prompt(&objective, &steering_directives)
+                                    }
+                                    _ => compose_worker_prompt(&objective, &steering_directives),
+                                }
                             };
                             let (ev_tx, mut ev_rx) = mpsc::channel::<HarnessEvent>(64);
                             let data_tx_pgid = data_tx.clone();
@@ -3385,11 +4225,13 @@ impl RuntimeActor {
                                 system_prompt: role_system_prompt(role).to_string(),
                                 compiled_prompt: prompt,
                                 user_message: objective,
+                                resumed_prompt: None,
                                 attachments: Vec::new(),
                                 external_conversation_id: None,
                                 model_override: None,
                                 effort_override: None,
                                 timeout_secs,
+                                idle_timeout_secs,
                                 scratch_cwd,
                                 capability_mask: caps,
                             };
@@ -3455,6 +4297,27 @@ impl RuntimeActor {
                                         })
                                         .await;
                                 }
+                                Err(meridian_harness::HarnessError::IdleTimedOut {
+                                    idle_secs,
+                                    elapsed_secs,
+                                }) => {
+                                    let _ = data_tx
+                                        .send(DataCommand::Step {
+                                            input: KernelInput::WorkerNodeFailed {
+                                                thread_id,
+                                                turn_id,
+                                                node_id,
+                                                error: format!(
+                                                    "worker idle timeout: no progress for {idle_secs}s (elapsed {elapsed_secs}s)"
+                                                ),
+                                                timed_out: true,
+                                                budget_spent: BudgetUsage::default(),
+                                            },
+                                            tool_error_kind: None,
+                                            reply: None,
+                                        })
+                                        .await;
+                                }
                                 Err(e) => {
                                     let _ = data_tx
                                         .send(DataCommand::Step {
@@ -3509,11 +4372,13 @@ impl RuntimeActor {
                                 system_prompt: role_system_prompt(AgentRole::Planner).to_string(),
                                 compiled_prompt,
                                 user_message: prompt,
+                                resumed_prompt: None,
                                 attachments: Vec::new(),
                                 external_conversation_id: None,
                                 model_override: None,
                                 effort_override: None,
                                 timeout_secs,
+                                idle_timeout_secs,
                                 scratch_cwd,
                                 capability_mask: CapabilityMask::READ_ONLY,
                             };
@@ -3679,11 +4544,13 @@ impl RuntimeActor {
                                 system_prompt: role_system_prompt(AgentRole::Critic).to_string(),
                                 compiled_prompt: critic_prompt.clone(),
                                 user_message: critic_prompt,
+                                resumed_prompt: None,
                                 attachments: Vec::new(),
                                 external_conversation_id: None,
                                 model_override: None,
                                 effort_override: None,
                                 timeout_secs: 45,
+                                idle_timeout_secs: None,
                                 scratch_cwd,
                                 capability_mask: CapabilityMask::READ_ONLY,
                             };
@@ -3803,7 +4670,9 @@ impl RuntimeActor {
                 tier,
                 external_conversation_id,
                 compiled_prompt,
+                tier0_system,
                 user_message,
+                planned_auto_skills,
                 telemetry,
                 prefix_checkpoint,
                 ..
@@ -3833,16 +4702,25 @@ impl RuntimeActor {
                 let runtime_self = self.runtime_self.clone();
                 let allowed_servers = self.config.mcp.allowed_servers.clone();
                 let scrubber = self.scrubber.clone();
-                let timeout_secs = self.config.harness.turn_timeout_secs;
+                let turn_idle_timeout_secs = self.config.harness.turn_idle_timeout_secs.max(1);
+                let turn_max_duration_secs = self
+                    .config
+                    .harness
+                    .turn_max_duration_secs
+                    .max(turn_idle_timeout_secs);
+                let promote_after_secs = self.config.harness.background_promote_after_secs;
+                let worker_max_secs = self.config.harness.worker_max_duration_secs.max(60);
                 let scratch_cwd = self.scratch_dir.clone();
                 let step_attachments = self.turn_attachments.remove(&turn_id).unwrap_or_default();
-                // Snapshot the turn's exact operator instructions so any directive continuation
-                // keeps a byte-identical Tier-0 prefix even if system_prompt_file changes mid-turn.
-                let turn_operator_instructions = self
+                let carried_turn_ctx = self
                     .kernel_state
                     .active_turn_contexts
                     .get(&turn_id)
-                    .and_then(|c| c.operator_instructions.clone());
+                    .cloned()
+                    .unwrap_or_default();
+                // Snapshot the turn's exact operator instructions so any directive continuation
+                // keeps a byte-identical Tier-0 prefix even if system_prompt_file changes mid-turn.
+                let turn_operator_instructions = carried_turn_ctx.operator_instructions.clone();
 
                 scope.tasks.spawn(async move {
                     let Ok(_llm_permit) = router
@@ -3879,11 +4757,65 @@ impl RuntimeActor {
                         }
                     };
 
+                    let role_prompt = "You are Meridian, a local-first personal assistant.";
+                    let mut delta_plan = atlas.compute_conversation_context_delta(
+                        &storage,
+                        thread_id,
+                        external_conversation_id.as_deref(),
+                        backend.kind(),
+                        backend.capabilities().supports_conversation_resume,
+                        &tier0_system,
+                        role_prompt,
+                        &planned_auto_skills,
+                        &carried_turn_ctx,
+                        &user_message,
+                        now_ms(),
+                    );
+
+                    // Arm background promotion timer: if this turn keeps working past
+                    // `background_promote_after_secs`, move it to background, inform the user in
+                    // the thread, keep chat usable, and post the final result (or failure) here.
+                    let is_backgrounded = Arc::new(AtomicBool::new(false));
+                    let mut _promote_guard = AbortOnDrop(if promote_after_secs > 0 {
+                        let cancel_bg = cancel.clone();
+                        let data_tx_bg = data_tx.clone();
+                        let is_bg_flag = is_backgrounded.clone();
+                        Some(tokio::spawn(async move {
+                            tokio::select! {
+                                _ = cancel_bg.cancelled() => {}
+                                _ = tokio::time::sleep(Duration::from_secs(promote_after_secs)) => {
+                                    is_bg_flag.store(true, Ordering::SeqCst);
+                                    let notice = format!(
+                                        "Still working on this turn (past {}s) — moved it to the background so you can keep chatting. I'll post the final result in this thread when it finishes.",
+                                        promote_after_secs
+                                    );
+                                    let _ = data_tx_bg
+                                        .send(DataCommand::Step {
+                                            input: KernelInput::PromoteTurnToBackground {
+                                                thread_id,
+                                                turn_id,
+                                                reason: "elapsed_threshold".to_string(),
+                                                notice_text: notice,
+                                            },
+                                            tool_error_kind: None,
+                                            reply: None,
+                                        })
+                                        .await;
+                                }
+                            }
+                        }))
+                    } else {
+                        None
+                    });
+
                     let (ev_tx, mut ev_rx) = mpsc::channel::<HarnessEvent>(256);
+                    let linked_conv_id: Arc<StdMutex<Option<String>>> =
+                        Arc::new(StdMutex::new(None));
 
                     // 30 Hz (33ms) coalescing SSE delta forwarder that suppresses raw directive fences
                     let stream_tx_coalesce = stream_tx.clone();
                     let data_tx_link = data_tx.clone();
+                    let linked_conv_capture = linked_conv_id.clone();
                     let forwarder = tokio::spawn(async move {
                         let mut filter = DirectiveStreamFilter::new();
                         let mut text_buf = String::new();
@@ -3905,6 +4837,9 @@ impl RuntimeActor {
                                             thinking_buf.push_str(&delta);
                                         }
                                         Some(HarnessEvent::ConversationLinked { conversation_id }) => {
+                                            if let Ok(mut g) = linked_conv_capture.lock() {
+                                                *g = Some(conversation_id.clone());
+                                            }
                                             let _ = data_tx_link.send(DataCommand::Step {
                                                 input: KernelInput::LinkExternalConversation {
                                                     thread_id,
@@ -3915,8 +4850,18 @@ impl RuntimeActor {
                                                 reply: None,
                                             }).await;
                                         }
-                                        Some(HarnessEvent::ProcessSpawned { .. })
-                                        | Some(HarnessEvent::Status { .. }) => {}
+                                        Some(HarnessEvent::ProcessSpawned { pgid, .. }) => {
+                                            let _ = data_tx_link.send(DataCommand::Step {
+                                                input: KernelInput::LinkTurnProcess {
+                                                    thread_id,
+                                                    turn_id,
+                                                    pgid,
+                                                },
+                                                tool_error_kind: None,
+                                                reply: None,
+                                            }).await;
+                                        }
+                                        Some(HarnessEvent::Status { .. }) => {}
                                         None => {
                                             filter.finish(&mut text_buf);
                                             flush_deltas(&stream_tx_coalesce, thread_id, turn_id, &mut text_buf, &mut thinking_buf);
@@ -3933,15 +4878,16 @@ impl RuntimeActor {
                         thread_id,
                         turn_id,
                         tier,
-                        system_prompt: "You are Meridian, a local-first personal assistant."
-                            .to_string(),
+                        system_prompt: role_prompt.to_string(),
                         compiled_prompt,
                         user_message,
+                        resumed_prompt: delta_plan.resumed_prompt.clone(),
                         attachments: step_attachments,
                         external_conversation_id: external_conversation_id.clone(),
                         model_override: None,
                         effort_override: None,
-                        timeout_secs,
+                        timeout_secs: turn_max_duration_secs,
+                        idle_timeout_secs: Some(turn_idle_timeout_secs),
                         scratch_cwd: scratch_cwd.clone(),
                         capability_mask: CapabilityMask::READ_ONLY,
                     };
@@ -3954,20 +4900,78 @@ impl RuntimeActor {
                         Err(meridian_harness::HarnessError::Cancelled) => return,
                         Err(err) => {
                             error!(%err, "harness execution failed");
+                            let err_clean = scrubber.scrub(&err.to_string());
                             let _ = data_tx
                                 .send(DataCommand::Step {
                                     input: KernelInput::LlmStepFailed {
                                         thread_id,
                                         turn_id,
-                                        error: scrubber.scrub(&err.to_string()),
+                                        error: err_clean.clone(),
                                     },
                                     tool_error_kind: None,
                                     reply: None,
                                 })
                                 .await;
+                            if is_backgrounded.load(Ordering::SeqCst) {
+                                let _ = data_tx
+                                    .send(DataCommand::Step {
+                                        input: KernelInput::RecordTurnSystemNotice {
+                                            thread_id,
+                                            turn_id,
+                                            text: format!("Background turn failed: {err_clean}"),
+                                            notice_kind: "background_failed".to_string(),
+                                        },
+                                        tool_error_kind: None,
+                                        reply: None,
+                                    })
+                                    .await;
+                                runtime_self
+                                    .emit_notification(
+                                        NotificationUrgency::P1Action,
+                                        "meridian-background",
+                                        "Background turn failed",
+                                        &err_clean,
+                                        Some(format!("/threads/{thread_id}")),
+                                        &format!("bg_failed:{turn_id}"),
+                                        false,
+                                        now_ms(),
+                                    )
+                                    .await;
+                            }
                             return;
                         }
                     };
+
+                    // Persist delivered context ledger for resumed conversations and emit
+                    // `skill_loaded` strictly for skills actually delivered to the harness.
+                    let effective_conv_id = usage
+                        .external_conversation_id
+                        .clone()
+                        .or_else(|| linked_conv_id.lock().ok().and_then(|g| g.clone()))
+                        .or_else(|| external_conversation_id.clone());
+                    if let Some(ref cid) = effective_conv_id
+                        && !cid.is_empty()
+                    {
+                        delta_plan.next_delivery.external_conv_id = cid.clone();
+                        delta_plan.next_delivery.updated_at_ms = now_ms();
+                        let _ = storage.upsert_conversation_context_delivery(&delta_plan.next_delivery);
+                    }
+                    for (sid, reason) in &delta_plan.delivered_skills {
+                        let (sk_tx, sk_rx) = oneshot::channel();
+                        let _ = data_tx
+                            .send(DataCommand::Step {
+                                input: KernelInput::LoadThreadSkill {
+                                    thread_id,
+                                    turn_id: Some(turn_id),
+                                    skill_id: sid.clone(),
+                                    reason: Some(reason.clone()),
+                                },
+                                tool_error_kind: None,
+                                reply: Some(sk_tx),
+                            })
+                            .await;
+                        let _ = sk_rx.await;
+                    }
 
                     let clean_text = scrubber.scrub(&usage.full_text);
                     if clean_text.trim().is_empty() {
@@ -3979,20 +4983,35 @@ impl RuntimeActor {
                             output_tokens = usage.output_tokens,
                             "harness step returned an empty assistant response"
                         );
+                        let err_msg = format!(
+                            "The assistant harness ({:?}, {}) returned an empty response ({} output tokens) and no reply text was saved.",
+                            usage.harness, usage.model, usage.output_tokens
+                        );
                         let _ = data_tx
                             .send(DataCommand::Step {
                                 input: KernelInput::LlmStepFailed {
                                     thread_id,
                                     turn_id,
-                                    error: format!(
-                                        "The assistant harness ({:?}, {}) returned an empty response ({} output tokens) and no reply text was saved.",
-                                        usage.harness, usage.model, usage.output_tokens
-                                    ),
+                                    error: err_msg.clone(),
                                 },
                                 tool_error_kind: None,
                                 reply: None,
                             })
                             .await;
+                        if is_backgrounded.load(Ordering::SeqCst) {
+                            let _ = data_tx
+                                .send(DataCommand::Step {
+                                    input: KernelInput::RecordTurnSystemNotice {
+                                        thread_id,
+                                        turn_id,
+                                        text: format!("Background turn failed: {err_msg}"),
+                                        notice_kind: "background_failed".to_string(),
+                                    },
+                                    tool_error_kind: None,
+                                    reply: None,
+                                })
+                                .await;
+                        }
                         return;
                     }
                     let parsed = parse_model_directives(&clean_text);
@@ -4026,6 +5045,20 @@ impl RuntimeActor {
                                 reply: None,
                             })
                             .await;
+                        if is_backgrounded.load(Ordering::SeqCst) {
+                            runtime_self
+                                .emit_notification(
+                                    NotificationUrgency::P2Digest,
+                                    "meridian-background",
+                                    "Background turn finished",
+                                    "Your background turn finished and posted its response to the thread.",
+                                    Some(format!("/threads/{thread_id}")),
+                                    &format!("bg_done:{turn_id}"),
+                                    false,
+                                    now_ms(),
+                                )
+                                .await;
+                        }
                         return;
                     }
 
@@ -4077,9 +5110,146 @@ impl RuntimeActor {
                         return;
                     }
 
+                    // If the model explicitly requested a Meridian background worker handoff
+                    // (`meridian-bg`), promote this turn to background and spawn a long-running
+                    // Meridian Subagent node that posts its final output back to this same thread.
+                    if let Some((bg_objective, bg_summary)) = parsed.directives.iter().find_map(|d| {
+                        match d {
+                            ModelDirective::BackgroundWork { objective, summary } => {
+                                Some((objective.clone(), summary.clone()))
+                            }
+                            _ => None,
+                        }
+                    }) {
+                        drop(_promote_guard);
+                        is_backgrounded.store(true, Ordering::SeqCst);
+                        let notice = bg_summary.unwrap_or_else(|| {
+                            format!(
+                                "Handed off to a Meridian background worker (up to {} min) so chat stays usable. I'll post the result in this thread when it finishes.",
+                                (worker_max_secs / 60).max(1)
+                            )
+                        });
+                        let (bg_tx, bg_rx) = oneshot::channel();
+                        let _ = data_tx
+                            .send(DataCommand::Step {
+                                input: KernelInput::PromoteTurnToBackground {
+                                    thread_id,
+                                    turn_id,
+                                    reason: "model_background_handoff".to_string(),
+                                    notice_text: notice,
+                                },
+                                tool_error_kind: None,
+                                reply: Some(bg_tx),
+                            })
+                            .await;
+                        let _ = bg_rx.await;
+
+                        let fresh_bundle = atlas.prepare_turn_context(
+                            &storage,
+                            thread_id,
+                            &orig_user_message,
+                            &[],
+                            now_ms(),
+                        );
+                        let thread_rec = storage
+                            .list_threads(true)
+                            .ok()
+                            .and_then(|l| l.into_iter().find(|t| t.thread_id == thread_id));
+                        let mounted_tools = thread_rec
+                            .as_ref()
+                            .map(|t| t.mounted_tools.clone())
+                            .unwrap_or_default();
+                        let mounted_skills = thread_rec
+                            .as_ref()
+                            .map(|t| t.mounted_skills.clone())
+                            .unwrap_or_default();
+                        let compactions =
+                            storage.list_compaction_nodes(thread_id).unwrap_or_default();
+                        let latest_compaction = compactions.last();
+                        let compacted_up_to =
+                            latest_compaction.map(|c| c.span_end_seq).unwrap_or(0);
+                        let history: Vec<HistoryEntry> = storage
+                            .list_messages(thread_id)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|m| m.stream_seq > compacted_up_to && m.role != "system")
+                            .map(|m| HistoryEntry {
+                                role: m.role,
+                                content: m.content_text,
+                            })
+                            .collect();
+                        let worker_compiled = MerkleContextBuilder::build_v3(
+                            &ContextBuildRequest {
+                                allowed_servers: &allowed_servers,
+                                operator_instructions: turn_operator_instructions.as_deref(),
+                                skill_catalog_block: fresh_bundle.skill_catalog_block.as_deref(),
+                                pinned_profile_claims: &fresh_bundle.pinned_profile_claims,
+                                mounted_tools: &mounted_tools,
+                                mounted_tool_schemas: fresh_bundle.mounted_tool_schemas.as_deref(),
+                                loaded_skills: &mounted_skills,
+                                loaded_skill_docs: fresh_bundle.loaded_skill_docs.as_deref(),
+                                latest_compaction,
+                                history: &history,
+                                retrieved_memory_snippets: &fresh_bundle.retrieved_memory_snippets,
+                                active_work_summary: Some(
+                                    "Executing inside a dedicated Meridian background worker. Complete the objective thoroughly and report the outcome.",
+                                ),
+                                steers: &[],
+                                current_user_message: &bg_objective,
+                                now_ms: now_ms(),
+                                budget: fresh_bundle
+                                    .context_budget
+                                    .unwrap_or_default(),
+                            },
+                            fresh_bundle.prev_prefix_checkpoint.as_ref(),
+                        );
+                        let node = WorkGraphNodeSpec {
+                            key: "background_worker".to_string(),
+                            parent_key: None,
+                            priority: 100,
+                            group_id: Some("background_turn".to_string()),
+                            node_kind: NodeKind::Subagent {
+                                harness: backend.kind(),
+                                objective: worker_compiled.full_prompt,
+                                caps: CapabilityMask::ORCHESTRATOR,
+                                model_family: None,
+                            },
+                            speculative: false,
+                            require_verification: false,
+                            budget_lease: BudgetEnvelope::for_background_worker(worker_max_secs),
+                        };
+                        let (wg_tx, wg_rx) = oneshot::channel();
+                        let _ = data_tx
+                            .send(DataCommand::CreateBackgroundWorkerGraph {
+                                thread_id,
+                                turn_id,
+                                nodes: vec![node],
+                                edges: Vec::new(),
+                                delivered_skills: Vec::new(),
+                                reply: wg_tx,
+                            })
+                            .await;
+                        if let Ok(Err(err)) = wg_rx.await {
+                            let err_clean = scrubber.scrub(&err.to_string());
+                            let _ = data_tx
+                                .send(DataCommand::Step {
+                                    input: KernelInput::LlmStepFailed {
+                                        thread_id,
+                                        turn_id,
+                                        error: err_clean,
+                                    },
+                                    tool_error_kind: None,
+                                    reply: None,
+                                })
+                                .await;
+                        }
+                        return;
+                    }
+
                     // 2. Execute each validated directive (capped at MAX_DIRECTIVES_PER_TURN = 3).
                     let mut tool_outputs: Vec<String> = Vec::new();
                     let mut newly_loaded_skill_docs: Vec<String> = Vec::new();
+                    let mut pending_model_loaded_skills: Vec<(String, String)> = Vec::new();
 
                     for directive in parsed.directives {
                         if cancel.is_cancelled() {
@@ -4090,24 +5260,14 @@ impl RuntimeActor {
                                 let skill_doc = atlas.skills().get(&skill_id).cloned();
                                 match skill_doc {
                                     Some(doc) => {
-                                        let (sk_tx, sk_rx) = oneshot::channel();
-                                        let _ = data_tx
-                                            .send(DataCommand::Step {
-                                                input: KernelInput::LoadThreadSkill {
-                                                    thread_id,
-                                                    turn_id: Some(turn_id),
-                                                    skill_id: doc.skill_id.clone(),
-                                                    reason: Some("model_requested".to_string()),
-                                                },
-                                                tool_error_kind: None,
-                                                reply: Some(sk_tx),
-                                            })
-                                            .await;
-                                        let _ = sk_rx.await;
-                                        newly_loaded_skill_docs.push(format!(
+                                        let rendered = format!(
                                             "SKILL {} ({}):\n{}",
                                             doc.skill_id, doc.title, doc.body_markdown
-                                        ));
+                                        );
+                                        let hash = CasHash::from_bytes(rendered.as_bytes()).to_hex();
+                                        pending_model_loaded_skills
+                                            .push((doc.skill_id.clone(), hash));
+                                        newly_loaded_skill_docs.push(rendered);
                                         tool_outputs.push(format!(
                                             "[meridian-skill: loaded '{}']\nTitle: {}\n{}",
                                             doc.skill_id, doc.title, doc.body_markdown
@@ -4120,6 +5280,7 @@ impl RuntimeActor {
                                     }
                                 }
                             }
+                            ModelDirective::BackgroundWork { .. } => {}
                             ModelDirective::Quartermaster(action) => {
                                 let action_name = action.action_name();
                                 let cap = if action.is_write() {
@@ -4399,7 +5560,7 @@ impl RuntimeActor {
                         .list_messages(thread_id)
                         .unwrap_or_default()
                         .into_iter()
-                        .filter(|m| m.stream_seq > compacted_up_to)
+                        .filter(|m| m.stream_seq > compacted_up_to && m.role != "system")
                         .map(|m| HistoryEntry {
                             role: m.role,
                             content: m.content_text,
@@ -4441,7 +5602,7 @@ impl RuntimeActor {
                             now_ms: now_ms(),
                             budget: fresh_bundle
                                 .context_budget
-                                .unwrap_or_else(ContextBudgetConfig::default),
+                                .unwrap_or_default(),
                         },
                         fresh_bundle.prev_prefix_checkpoint.as_ref(),
                     );
@@ -4480,8 +5641,18 @@ impl RuntimeActor {
                                                 reply: None,
                                             }).await;
                                         }
-                                        Some(HarnessEvent::ProcessSpawned { .. })
-                                        | Some(HarnessEvent::Status { .. }) => {}
+                                        Some(HarnessEvent::ProcessSpawned { pgid, .. }) => {
+                                            let _ = data_tx_cont_link.send(DataCommand::Step {
+                                                input: KernelInput::LinkTurnProcess {
+                                                    thread_id,
+                                                    turn_id,
+                                                    pgid,
+                                                },
+                                                tool_error_kind: None,
+                                                reply: None,
+                                            }).await;
+                                        }
+                                        Some(HarnessEvent::Status { .. }) => {}
                                         None => {
                                             filter.finish(&mut text_buf);
                                             flush_deltas(&stream_tx_cont, thread_id, turn_id, &mut text_buf, &mut thinking_buf);
@@ -4497,18 +5668,16 @@ impl RuntimeActor {
                         thread_id,
                         turn_id,
                         tier,
-                        system_prompt: "You are Meridian, a local-first personal assistant."
-                            .to_string(),
+                        system_prompt: role_prompt.to_string(),
                         compiled_prompt: cont_compiled.full_prompt,
-                        user_message: cont_user_msg,
+                        user_message: cont_user_msg.clone(),
+                        resumed_prompt: Some(cont_user_msg),
                         attachments: Vec::new(),
-                        external_conversation_id: usage
-                            .external_conversation_id
-                            .clone()
-                            .or(external_conversation_id),
+                        external_conversation_id: effective_conv_id.clone(),
                         model_override: None,
                         effort_override: None,
-                        timeout_secs,
+                        timeout_secs: turn_max_duration_secs,
+                        idle_timeout_secs: Some(turn_idle_timeout_secs),
                         scratch_cwd,
                         capability_mask: CapabilityMask::READ_ONLY,
                     };
@@ -4520,6 +5689,39 @@ impl RuntimeActor {
 
                     match cont_res {
                         Ok(cont_usage) => {
+                            // Emit `skill_loaded` and update context delivery ledger ONLY now that
+                            // Step 2 actually delivered the model-requested skills to the harness.
+                            if !pending_model_loaded_skills.is_empty() {
+                                for (sid, hash) in &pending_model_loaded_skills {
+                                    delta_plan.next_delivery.skill_hashes.insert(sid.clone(), hash.clone());
+                                    let (sk_tx, sk_rx) = oneshot::channel();
+                                    let _ = data_tx
+                                        .send(DataCommand::Step {
+                                            input: KernelInput::LoadThreadSkill {
+                                                thread_id,
+                                                turn_id: Some(turn_id),
+                                                skill_id: sid.clone(),
+                                                reason: Some("model_requested".to_string()),
+                                            },
+                                            tool_error_kind: None,
+                                            reply: Some(sk_tx),
+                                        })
+                                        .await;
+                                    let _ = sk_rx.await;
+                                }
+                                let cont_conv_id = cont_usage
+                                    .external_conversation_id
+                                    .clone()
+                                    .or(effective_conv_id);
+                                if let Some(cid) = cont_conv_id
+                                    && !cid.is_empty()
+                                {
+                                    delta_plan.next_delivery.external_conv_id = cid;
+                                    delta_plan.next_delivery.updated_at_ms = now_ms();
+                                    let _ = storage
+                                        .upsert_conversation_context_delivery(&delta_plan.next_delivery);
+                                }
+                            }
                             // Never execute directives on continuation step; strip any stray fences.
                             let raw_cont = scrubber.scrub(&cont_usage.full_text);
                             let mut final_text = strip_model_directives(&raw_cont);
@@ -4531,17 +5733,32 @@ impl RuntimeActor {
                                 };
                             }
                             if final_text.trim().is_empty() {
+                                let err_msg = "The assistant harness returned an empty continuation response and no reply text was saved.".to_string();
                                 let _ = data_tx
                                     .send(DataCommand::Step {
                                         input: KernelInput::LlmStepFailed {
                                             thread_id,
                                             turn_id,
-                                            error: "The assistant harness returned an empty continuation response and no reply text was saved.".to_string(),
+                                            error: err_msg.clone(),
                                         },
                                         tool_error_kind: None,
                                         reply: None,
                                     })
                                     .await;
+                                if is_backgrounded.load(Ordering::SeqCst) {
+                                    let _ = data_tx
+                                        .send(DataCommand::Step {
+                                            input: KernelInput::RecordTurnSystemNotice {
+                                                thread_id,
+                                                turn_id,
+                                                text: format!("Background turn failed: {err_msg}"),
+                                                notice_kind: "background_failed".to_string(),
+                                            },
+                                            tool_error_kind: None,
+                                            reply: None,
+                                        })
+                                        .await;
+                                }
                                 return;
                             }
                             let resp_hash = storage
@@ -4571,21 +5788,62 @@ impl RuntimeActor {
                                     reply: None,
                                 })
                                 .await;
+                            if is_backgrounded.load(Ordering::SeqCst) {
+                                runtime_self
+                                    .emit_notification(
+                                        NotificationUrgency::P2Digest,
+                                        "meridian-background",
+                                        "Background turn finished",
+                                        "Your background turn finished and posted its response to the thread.",
+                                        Some(format!("/threads/{thread_id}")),
+                                        &format!("bg_done:{turn_id}"),
+                                        false,
+                                        now_ms(),
+                                    )
+                                    .await;
+                            }
                         }
                         Err(meridian_harness::HarnessError::Cancelled) => {}
                         Err(err) => {
                             error!(%err, "continuation harness execution failed");
+                            let err_clean = scrubber.scrub(&err.to_string());
                             let _ = data_tx
                                 .send(DataCommand::Step {
                                     input: KernelInput::LlmStepFailed {
                                         thread_id,
                                         turn_id,
-                                        error: scrubber.scrub(&err.to_string()),
+                                        error: err_clean.clone(),
                                     },
                                     tool_error_kind: None,
                                     reply: None,
                                 })
                                 .await;
+                            if is_backgrounded.load(Ordering::SeqCst) {
+                                let _ = data_tx
+                                    .send(DataCommand::Step {
+                                        input: KernelInput::RecordTurnSystemNotice {
+                                            thread_id,
+                                            turn_id,
+                                            text: format!("Background turn failed: {err_clean}"),
+                                            notice_kind: "background_failed".to_string(),
+                                        },
+                                        tool_error_kind: None,
+                                        reply: None,
+                                    })
+                                    .await;
+                                runtime_self
+                                    .emit_notification(
+                                        NotificationUrgency::P1Action,
+                                        "meridian-background",
+                                        "Background turn failed",
+                                        &err_clean,
+                                        Some(format!("/threads/{thread_id}")),
+                                        &format!("bg_failed:{turn_id}"),
+                                        false,
+                                        now_ms(),
+                                    )
+                                    .await;
+                            }
                         }
                     }
                 });
@@ -5028,7 +6286,7 @@ fn is_directive_fence_start(line: &str) -> Option<usize> {
     }
     let fence_len = line.bytes().take_while(|&b| b == b'`').count();
     let info = line[fence_len..].trim();
-    if matches!(info, "meridian-qm" | "meridian-skill") {
+    if matches!(info, "meridian-qm" | "meridian-skill" | "meridian-bg") {
         Some(fence_len)
     } else {
         None
@@ -5145,6 +6403,39 @@ pub fn event_to_stream_frame(state: &KernelState, ev: &EventEnvelope) -> Option<
             f.turn_id = Some(*turn_id);
             f.state = Some(*to);
             f.reason = reason.clone();
+            Some(f)
+        }
+        EventPayload::TurnBackgrounded { turn_id, reason } => {
+            let mut f = StreamFrame::empty("turn_backgrounded");
+            f.global_seq = Some(ev.global_seq);
+            f.thread_id = ev.thread_id;
+            f.turn_id = Some(*turn_id);
+            f.reason = Some(reason.clone());
+            f.backgrounded = Some(true);
+            Some(f)
+        }
+        EventPayload::SystemNoticeRecorded {
+            turn_id,
+            message_id,
+            text,
+            notice_kind,
+        } => {
+            let mut f = StreamFrame::empty("message");
+            f.global_seq = Some(ev.global_seq);
+            f.thread_id = ev.thread_id;
+            f.turn_id = Some(*turn_id);
+            f.message = Some(serde_json::json!({
+                "message_id": message_id,
+                "thread_id": ev.thread_id,
+                "turn_id": turn_id,
+                "role": "system",
+                "content_text": text,
+                "harness_kind": null,
+                "model": format!("system:{notice_kind}"),
+                "stream_seq": ev.stream_seq.unwrap_or(0),
+                "created_at_ms": ev.occurred_at_ms,
+                "attachments": [],
+            }));
             Some(f)
         }
         EventPayload::SteeringInjected {
@@ -5357,6 +6648,39 @@ pub fn event_to_replay_frame(ev: &EventEnvelope) -> Option<StreamFrame> {
             f.turn_id = Some(*turn_id);
             f.state = Some(*to);
             f.reason = reason.clone();
+            Some(f)
+        }
+        EventPayload::TurnBackgrounded { turn_id, reason } => {
+            let mut f = StreamFrame::empty("turn_backgrounded");
+            f.global_seq = Some(ev.global_seq);
+            f.thread_id = ev.thread_id;
+            f.turn_id = Some(*turn_id);
+            f.reason = Some(reason.clone());
+            f.backgrounded = Some(true);
+            Some(f)
+        }
+        EventPayload::SystemNoticeRecorded {
+            turn_id,
+            message_id,
+            text,
+            notice_kind,
+        } => {
+            let mut f = StreamFrame::empty("message");
+            f.global_seq = Some(ev.global_seq);
+            f.thread_id = ev.thread_id;
+            f.turn_id = Some(*turn_id);
+            f.message = Some(serde_json::json!({
+                "message_id": message_id,
+                "thread_id": ev.thread_id,
+                "turn_id": turn_id,
+                "role": "system",
+                "content_text": text,
+                "harness_kind": null,
+                "model": format!("system:{notice_kind}"),
+                "stream_seq": ev.stream_seq.unwrap_or(0),
+                "created_at_ms": ev.occurred_at_ms,
+                "attachments": [],
+            }));
             Some(f)
         }
         EventPayload::OutboxIntentStaged { intent_id, .. }

@@ -155,6 +155,14 @@ pub fn build_router(state: AppState) -> Router {
             get(get_thread).patch(patch_thread).delete(delete_thread),
         )
         .route("/threads/{id}/messages", post(post_message))
+        .route(
+            "/threads/{id}/queue/{queue_id}",
+            delete(delete_queued_message),
+        )
+        .route(
+            "/threads/{id}/turns/{turn_id}/cancel",
+            post(post_cancel_turn),
+        )
         .route("/threads/{id}/stop", post(post_stop))
         .route("/threads/{id}/steer", post(post_steer))
         .route("/approvals", get(list_approvals))
@@ -448,6 +456,11 @@ struct HealthResponse {
     proactive_agy_model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     proactive_agy_effort: Option<String>,
+    turn_idle_timeout_secs: u64,
+    turn_max_duration_secs: u64,
+    background_promote_after_secs: u64,
+    worker_idle_timeout_secs: u64,
+    worker_max_duration_secs: u64,
     system_prompt_file: Option<String>,
     system_prompt_loaded: bool,
     system_prompt_bytes: usize,
@@ -516,6 +529,11 @@ async fn get_health(State(state): State<AppState>, req_headers: HeaderMap) -> im
         } else {
             None
         },
+        turn_idle_timeout_secs: state.runtime.config().harness.turn_idle_timeout_secs,
+        turn_max_duration_secs: state.runtime.config().harness.turn_max_duration_secs,
+        background_promote_after_secs: state.runtime.config().harness.background_promote_after_secs,
+        worker_idle_timeout_secs: state.runtime.config().harness.worker_idle_timeout_secs,
+        worker_max_duration_secs: state.runtime.config().harness.worker_max_duration_secs,
         system_prompt_file: prompt_meta.system_prompt_file,
         system_prompt_loaded: prompt_meta.system_prompt_loaded,
         system_prompt_bytes: prompt_meta.system_prompt_bytes,
@@ -735,6 +753,7 @@ async fn get_thread(State(state): State<AppState>, Path(id): Path<String>) -> Re
     let tool_calls = storage
         .list_tool_calls_for_thread(thread_id)
         .unwrap_or_default();
+    let queued_messages = storage.list_queued_messages(thread_id).unwrap_or_default();
 
     (
         StatusCode::OK,
@@ -743,6 +762,7 @@ async fn get_thread(State(state): State<AppState>, Path(id): Path<String>) -> Re
             "turns": turns,
             "messages": messages_json,
             "tool_calls": tool_calls,
+            "queued_messages": queued_messages,
         })),
     )
         .into_response()
@@ -790,6 +810,8 @@ struct PostMessageReq {
     harness_override: Option<HarnessKind>,
     #[serde(default = "default_device")]
     device_id: String,
+    #[serde(default)]
+    queue_if_busy: bool,
 }
 
 fn default_device() -> String {
@@ -806,22 +828,93 @@ async fn post_message(
     };
     match state
         .runtime
-        .submit_user_message_with_media(
+        .submit_or_queue_user_message(
             thread_id,
             req.text,
             req.media_ids,
             req.harness_override,
             req.device_id,
+            req.queue_if_busy,
         )
         .await
     {
-        Ok(turn_id) => (
+        Ok(runtime::SubmitMessageResult::Started { turn_id }) => (
             StatusCode::ACCEPTED,
-            Json(json!({ "thread_id": thread_id, "turn_id": turn_id })),
+            Json(json!({
+                "thread_id": thread_id,
+                "turn_id": turn_id,
+                "queued": false,
+            })),
+        )
+            .into_response(),
+        Ok(runtime::SubmitMessageResult::Queued {
+            queue_id,
+            queue_position,
+            active_turn_id,
+        }) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "thread_id": thread_id,
+                "queued": true,
+                "queue_id": queue_id,
+                "queue_position": queue_position,
+                "active_turn_id": active_turn_id,
+            })),
         )
             .into_response(),
         Err(RuntimeError::Kernel(KernelError::ThreadBusy { .. })) => {
             api_error(StatusCode::CONFLICT, "thread already has an active turn")
+        }
+        Err(e) => api_error(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn delete_queued_message(
+    State(state): State<AppState>,
+    Path((id, queue_id)): Path<(String, String)>,
+) -> Response {
+    let Ok(thread_id) = ThreadId::from_str(&id) else {
+        return api_error(StatusCode::BAD_REQUEST, "invalid thread_id");
+    };
+    match state
+        .runtime
+        .cancel_queued_message(thread_id, &queue_id)
+        .await
+    {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "cancelled": true, "queue_id": queue_id })),
+        )
+            .into_response(),
+        Ok(false) => api_error(StatusCode::NOT_FOUND, "queued message not found"),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn post_cancel_turn(
+    State(state): State<AppState>,
+    Path((id, tid)): Path<(String, String)>,
+    body: Option<Json<StopReq>>,
+) -> Response {
+    let Ok(thread_id) = ThreadId::from_str(&id) else {
+        return api_error(StatusCode::BAD_REQUEST, "invalid thread_id");
+    };
+    let Ok(turn_id) = TurnId::from_str(&tid) else {
+        return api_error(StatusCode::BAD_REQUEST, "invalid turn_id");
+    };
+    let reason = body.map(|b| b.0.reason).unwrap_or_else(default_stop_reason);
+    match state
+        .runtime
+        .cancel_turn_by_id(thread_id, turn_id, reason)
+        .await
+    {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "thread_id": thread_id, "turn_id": turn_id })),
+        )
+            .into_response(),
+        Err(RuntimeError::Kernel(KernelError::TurnNotFound(_))) => {
+            api_error(StatusCode::NOT_FOUND, "turn not found")
         }
         Err(e) => api_error(StatusCode::BAD_REQUEST, e.to_string()),
     }

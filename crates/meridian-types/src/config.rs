@@ -641,12 +641,34 @@ pub struct HarnessConfig {
     /// Optional model for pi (e.g. "muse-spark-1.2").
     #[serde(default = "default_pi_model")]
     pub pi_model: Option<String>,
-    /// Per-turn timeout in seconds.
+    /// Legacy per-turn timeout in seconds (deprecated; kept for backwards compatibility with
+    /// existing `meridian.toml` files). Prefer `turn_idle_timeout_secs` and
+    /// `turn_max_duration_secs` instead.
     #[serde(default = "default_turn_timeout_secs")]
     pub turn_timeout_secs: u64,
+    /// No-progress (idle) timeout in seconds for interactive chat turns, reset whenever the
+    /// harness emits stream activity (default: 300s = 5 minutes).
+    #[serde(default = "default_turn_idle_timeout_secs")]
+    pub turn_idle_timeout_secs: u64,
+    /// Generous overall wall-clock ceiling in seconds for a chat turn so a runaway turn still
+    /// terminates (default: 1800s = 30 minutes).
+    #[serde(default = "default_turn_max_duration_secs")]
+    pub turn_max_duration_secs: u64,
+    /// Seconds of ongoing foreground turn work after which Meridian promotes the turn to the
+    /// background, notifies the user in-thread, and keeps chat usable (default: 120s; 0 disables).
+    #[serde(default = "default_background_promote_after_secs")]
+    pub background_promote_after_secs: u64,
+    /// No-progress (idle) timeout in seconds for Meridian background worker nodes
+    /// (default: 600s = 10 minutes).
+    #[serde(default = "default_worker_idle_timeout_secs")]
+    pub worker_idle_timeout_secs: u64,
+    /// Overall wall-clock ceiling in seconds for Meridian background worker nodes
+    /// (default: 3600s = 60 minutes; never clamped to `turn_timeout_secs`).
+    #[serde(default = "default_worker_max_duration_secs")]
+    pub worker_max_duration_secs: u64,
     /// Generic execution policy mode applied across all harness adapters:
-    /// `"strict"` (default), `"liberal"`, or `"unsandboxed"`.
-    #[serde(default)]
+    /// `"unsandboxed"` (default), `"liberal"`, or `"strict"`.
+    #[serde(default = "default_harness_execution_mode")]
     pub execution_mode: HarnessExecutionMode,
     /// Additional allowed tool names/patterns (harness-side MCP and `admitter` remain forbidden).
     #[serde(default)]
@@ -694,7 +716,12 @@ impl Default for HarnessConfig {
             pi_provider: default_pi_provider(),
             pi_model: default_pi_model(),
             turn_timeout_secs: default_turn_timeout_secs(),
-            execution_mode: HarnessExecutionMode::Strict,
+            turn_idle_timeout_secs: default_turn_idle_timeout_secs(),
+            turn_max_duration_secs: default_turn_max_duration_secs(),
+            background_promote_after_secs: default_background_promote_after_secs(),
+            worker_idle_timeout_secs: default_worker_idle_timeout_secs(),
+            worker_max_duration_secs: default_worker_max_duration_secs(),
+            execution_mode: default_harness_execution_mode(),
             allow_tools: Vec::new(),
             deny_tools: Vec::new(),
             allow_commands: Vec::new(),
@@ -712,6 +739,48 @@ impl HarnessConfig {
     /// Validates `[harness]`, `[harness.background]`, and `[harness.roles.*]` against security
     /// invariants (no `admitter`, no harness-side MCP allowlisting, no secret `inherit_env`, valid roles).
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.turn_idle_timeout_secs == 0 || self.turn_idle_timeout_secs > 86_400 {
+            return Err(ConfigError::Invalid(format!(
+                "harness.turn_idle_timeout_secs '{}' must be in 1..=86400",
+                self.turn_idle_timeout_secs
+            )));
+        }
+        if self.turn_max_duration_secs == 0 || self.turn_max_duration_secs > 86_400 {
+            return Err(ConfigError::Invalid(format!(
+                "harness.turn_max_duration_secs '{}' must be in 1..=86400",
+                self.turn_max_duration_secs
+            )));
+        }
+        if self.turn_max_duration_secs < self.turn_idle_timeout_secs {
+            return Err(ConfigError::Invalid(format!(
+                "harness.turn_max_duration_secs ({}) must be >= harness.turn_idle_timeout_secs ({})",
+                self.turn_max_duration_secs, self.turn_idle_timeout_secs
+            )));
+        }
+        if self.background_promote_after_secs > 86_400 {
+            return Err(ConfigError::Invalid(format!(
+                "harness.background_promote_after_secs '{}' must be in 0..=86400",
+                self.background_promote_after_secs
+            )));
+        }
+        if self.worker_idle_timeout_secs == 0 || self.worker_idle_timeout_secs > 86_400 {
+            return Err(ConfigError::Invalid(format!(
+                "harness.worker_idle_timeout_secs '{}' must be in 1..=86400",
+                self.worker_idle_timeout_secs
+            )));
+        }
+        if self.worker_max_duration_secs == 0 || self.worker_max_duration_secs > 86_400 {
+            return Err(ConfigError::Invalid(format!(
+                "harness.worker_max_duration_secs '{}' must be in 1..=86400",
+                self.worker_max_duration_secs
+            )));
+        }
+        if self.worker_max_duration_secs < self.worker_idle_timeout_secs {
+            return Err(ConfigError::Invalid(format!(
+                "harness.worker_max_duration_secs ({}) must be >= harness.worker_idle_timeout_secs ({})",
+                self.worker_max_duration_secs, self.worker_idle_timeout_secs
+            )));
+        }
         validate_policy_fields(
             "harness",
             &self.allow_tools,
@@ -1031,7 +1100,31 @@ fn default_pi_model() -> Option<String> {
 }
 
 fn default_turn_timeout_secs() -> u64 {
+    300
+}
+
+fn default_turn_idle_timeout_secs() -> u64 {
+    300
+}
+
+fn default_turn_max_duration_secs() -> u64 {
+    1_800
+}
+
+fn default_background_promote_after_secs() -> u64 {
     120
+}
+
+fn default_worker_idle_timeout_secs() -> u64 {
+    600
+}
+
+fn default_worker_max_duration_secs() -> u64 {
+    3_600
+}
+
+fn default_harness_execution_mode() -> HarnessExecutionMode {
+    HarnessExecutionMode::Unsandboxed
 }
 
 fn default_mcp_base_url() -> String {
@@ -2257,9 +2350,33 @@ mod tests {
     }
 
     #[test]
-    fn harness_execution_mode_defaults_to_strict_and_rejects_unknown() {
+    fn harness_execution_mode_defaults_to_unsandboxed_with_strict_critic_and_rejects_unknown() {
         let cfg: MeridianConfig = serde_json::from_str("{}").expect("empty config parses");
-        assert_eq!(cfg.harness.execution_mode, HarnessExecutionMode::Strict);
+        assert_eq!(
+            cfg.harness.execution_mode,
+            HarnessExecutionMode::Unsandboxed
+        );
+        assert_eq!(
+            cfg.harness.resolve_policy(HarnessRole::Chat).execution_mode,
+            HarnessExecutionMode::Unsandboxed
+        );
+        assert_eq!(
+            cfg.harness
+                .resolve_policy(HarnessRole::Background)
+                .execution_mode,
+            HarnessExecutionMode::Unsandboxed
+        );
+        assert_eq!(
+            cfg.harness
+                .resolve_policy(HarnessRole::Critic)
+                .execution_mode,
+            HarnessExecutionMode::Strict
+        );
+        assert_eq!(cfg.harness.turn_idle_timeout_secs, 300);
+        assert_eq!(cfg.harness.turn_max_duration_secs, 1_800);
+        assert_eq!(cfg.harness.background_promote_after_secs, 120);
+        assert_eq!(cfg.harness.worker_idle_timeout_secs, 600);
+        assert_eq!(cfg.harness.worker_max_duration_secs, 3_600);
         assert!(cfg.harness.allow_tools.is_empty());
         assert!(cfg.harness.deny_tools.is_empty());
         assert!(cfg.harness.allow_commands.is_empty());
@@ -2267,6 +2384,21 @@ mod tests {
         assert!(cfg.harness.background.is_none());
         assert!(cfg.harness.roles.is_empty());
         assert!(cfg.validate().is_ok());
+
+        // Legacy turn_timeout_secs = 120 parses cleanly without constraining idle/ceiling timeouts
+        let legacy: MeridianConfig =
+            serde_json::from_str(r#"{"harness": {"turn_timeout_secs": 120}}"#)
+                .expect("legacy turn_timeout_secs config parses");
+        assert_eq!(legacy.harness.turn_timeout_secs, 120);
+        assert_eq!(legacy.harness.turn_idle_timeout_secs, 300);
+        assert_eq!(legacy.harness.turn_max_duration_secs, 1_800);
+        assert!(legacy.validate().is_ok());
+
+        // Ceiling < idle rejected
+        let mut bad_timeouts = MeridianConfig::default();
+        bad_timeouts.harness.turn_idle_timeout_secs = 300;
+        bad_timeouts.harness.turn_max_duration_secs = 60;
+        assert!(bad_timeouts.validate().is_err());
 
         for bad in ["yolo", "STRICT", "permissive", "unrestricted", ""] {
             let err = serde_json::from_str::<HarnessExecutionMode>(&format!("\"{bad}\""))

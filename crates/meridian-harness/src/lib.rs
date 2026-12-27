@@ -45,7 +45,9 @@ pub enum HarnessError {
     },
     #[error("harness cancelled")]
     Cancelled,
-    #[error("harness timed out after {0}s")]
+    #[error("harness made no progress for {idle_secs}s (elapsed {elapsed_secs}s)")]
+    IdleTimedOut { idle_secs: u64, elapsed_secs: u64 },
+    #[error("harness exceeded overall time limit of {0}s")]
     TimedOut(u64),
     #[error("harness exited with status {code:?}: {stderr}")]
     ProcessFailed { code: Option<i32>, stderr: String },
@@ -84,12 +86,19 @@ pub struct StepRequest {
     pub tier: ModelTier,
     pub system_prompt: String,
     pub compiled_prompt: String,
+    /// Optional prompt payload used when resuming an existing external conversation
+    /// (contains newly selected/updated skills, new memories, prompt changes, and user message).
+    pub resumed_prompt: Option<String>,
     pub user_message: String,
     pub attachments: Vec<HarnessAttachment>,
     pub external_conversation_id: Option<String>,
     pub model_override: Option<String>,
     pub effort_override: Option<String>,
+    /// Overall wall-clock ceiling in seconds.
     pub timeout_secs: u64,
+    /// Optional no-progress (idle) timeout in seconds, reset on harness stream activity.
+    /// When `None`, falls back to `timeout_secs`.
+    pub idle_timeout_secs: Option<u64>,
     pub scratch_cwd: PathBuf,
     pub capability_mask: CapabilityMask,
 }
@@ -590,12 +599,14 @@ mod tests {
             tier: ModelTier::T1Balanced,
             system_prompt: "sys".into(),
             compiled_prompt: "hi".into(),
+            resumed_prompt: None,
             user_message: "hi".into(),
             attachments: Vec::new(),
             external_conversation_id: None,
             model_override: None,
             effort_override: None,
             timeout_secs: 10,
+            idle_timeout_secs: None,
             scratch_cwd: tmp.path().to_path_buf(),
             capability_mask: CapabilityMask::READ_ONLY,
         };
@@ -755,12 +766,14 @@ mod tests {
             tier: ModelTier::T1Balanced,
             system_prompt: "sys".into(),
             compiled_prompt: "hi".into(),
+            resumed_prompt: None,
             user_message: "hi".into(),
             attachments: Vec::new(),
             external_conversation_id: None,
             model_override: None,
             effort_override: None,
             timeout_secs: 10,
+            idle_timeout_secs: None,
             scratch_cwd: tmp.path().to_path_buf(),
             capability_mask: CapabilityMask::READ_ONLY,
         };
@@ -856,12 +869,14 @@ log.close()
             tier: ModelTier::T1Balanced,
             system_prompt: "sys".into(),
             compiled_prompt: "hello".into(),
+            resumed_prompt: None,
             user_message: "hello".into(),
             attachments: Vec::new(),
             external_conversation_id: None,
             model_override: None,
             effort_override: None,
             timeout_secs: 15,
+            idle_timeout_secs: None,
             scratch_cwd: tmp.path().to_path_buf(),
             capability_mask: CapabilityMask::READ_ONLY,
         };
@@ -985,12 +1000,14 @@ log.close()
             tier: ModelTier::T1Balanced,
             system_prompt: "sys".into(),
             compiled_prompt: "hi".into(),
+            resumed_prompt: None,
             user_message: "hi".into(),
             attachments: Vec::new(),
             external_conversation_id: None,
             model_override: None,
             effort_override: None,
             timeout_secs: 10,
+            idle_timeout_secs: None,
             scratch_cwd: tmp.path().to_path_buf(),
             capability_mask: CapabilityMask::READ_ONLY,
         };
@@ -1104,12 +1121,14 @@ mod audit_regression_tests {
             tier: ModelTier::T1Balanced,
             system_prompt: "sys".into(),
             compiled_prompt: "hi".into(),
+            resumed_prompt: None,
             user_message: "hi".into(),
             attachments: Vec::new(),
             external_conversation_id: None,
             model_override: None,
             effort_override: None,
             timeout_secs: 5,
+            idle_timeout_secs: None,
             scratch_cwd: tmp.path().to_path_buf(),
             capability_mask: CapabilityMask::READ_ONLY,
         };

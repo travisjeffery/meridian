@@ -22,10 +22,10 @@ use meridian_memory::{
     SubmitProposalInput, build_embedder,
 };
 use meridian_notify::is_in_quiet_hours;
-use meridian_storage::Storage;
+use meridian_storage::{ConversationContextDelivery, Storage};
 use meridian_types::{
-    BudgetEnvelope, CadenceId, CadenceSpec, CapabilityClass, CapabilityMask, ClaimId, EntityKind,
-    EventActor, EventPayload, HarnessKind, KvCacheTelemetry, MemoryProposalStatus,
+    BudgetEnvelope, CadenceId, CadenceSpec, CapabilityClass, CapabilityMask, CasHash, ClaimId,
+    EntityKind, EventActor, EventPayload, HarnessKind, KvCacheTelemetry, MemoryProposalStatus,
     MemorySourceKind, MeridianConfig, MisfirePolicy, ModelTier, NotificationUrgency,
     ProactiveRunId, ProactiveRunRecord, ProposalId, QuietHoursPolicy, RecallCasRequest,
     ResolvedAgyModelConfig, ScheduleExpr, SentinelId, SentinelPredicate, SentinelProbeKind,
@@ -34,7 +34,7 @@ use meridian_types::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, RwLock};
@@ -95,6 +95,59 @@ fn log_system_prompt_load(phase: &str, loaded: &LoadedSystemPrompt) {
     }
 }
 
+/// Computed prompt delta and delivery ledger update for a single harness step.
+#[derive(Debug, Clone)]
+pub struct ConversationContextDeltaPlan {
+    /// When `Some`, the prompt payload to send on a resumed conversation (`--conversation <id>`):
+    /// contains ONLY new/changed context blocks plus `user_message` (or plain `user_message` if
+    /// nothing changed). When `None`, the adapter sends the full `compiled_prompt`.
+    pub resumed_prompt: Option<String>,
+    /// Skills whose actual Markdown docs were included in the payload dispatched to the harness:
+    /// `(skill_id, reason)` where `reason` is `"auto"` or `"updated"`.
+    pub delivered_skills: Vec<(String, String)>,
+    /// Full delivery snapshot to persist to SQLite once the harness step completes successfully.
+    pub next_delivery: ConversationContextDelivery,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SkillDirEntryFingerprint {
+    name: String,
+    len: u64,
+    mtime_nanos: i128,
+}
+
+fn snapshot_skills_dir_fingerprint(dir: &std::path::Path) -> Vec<SkillDirEntryFingerprint> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_md = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("md"));
+        if !is_md {
+            continue;
+        }
+        if let Ok(meta) = std::fs::metadata(&path) {
+            let mtime_nanos = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as i128)
+                .unwrap_or(0);
+            out.push(SkillDirEntryFingerprint {
+                name: entry.file_name().to_string_lossy().into_owned(),
+                len: meta.len(),
+                mtime_nanos,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
 /// Sprint 3 Atlas Services owned by `RuntimeHandle`:
 /// - Bi-Temporal Memory Graph (`meridian-memory`)
 /// - 3-Stage Progressive Tool Catalog & Skill Registry
@@ -105,6 +158,8 @@ pub struct AtlasServices {
     memory: MemoryGraph,
     catalog: Arc<RwLock<ProgressiveToolCatalog>>,
     skills: Arc<RwLock<SkillRegistry>>,
+    skills_dir: PathBuf,
+    skills_dir_fingerprint: Arc<Mutex<Vec<SkillDirEntryFingerprint>>>,
     system_prompt: Arc<RwLock<LoadedSystemPrompt>>,
     system_prompt_file: Option<PathBuf>,
     system_prompt_max_bytes: usize,
@@ -129,7 +184,9 @@ impl AtlasServices {
         let catalog = Arc::new(RwLock::new(ProgressiveToolCatalog::with_defaults(
             config.mcp.allowed_servers.clone(),
         )));
-        let skills_reg = SkillRegistry::load(Some(&config.skills.skills_dir));
+        let skills_dir = config.skills.skills_dir.clone();
+        let initial_skills_fp = snapshot_skills_dir_fingerprint(&skills_dir);
+        let skills_reg = SkillRegistry::load(Some(&skills_dir));
         let skill_catalog_block = skills_reg.render_tier0_catalog_block();
         let initial_prompt = load_system_prompt(
             config.system_prompt_file.as_deref(),
@@ -151,6 +208,8 @@ impl AtlasServices {
             memory,
             catalog,
             skills,
+            skills_dir,
+            skills_dir_fingerprint: Arc::new(Mutex::new(initial_skills_fp)),
             system_prompt,
             system_prompt_file: config.system_prompt_file.clone(),
             system_prompt_max_bytes: config.system_prompt_max_bytes,
@@ -241,11 +300,33 @@ impl AtlasServices {
     }
 
     pub fn reload_skills(&self, skills_dir: &std::path::Path) {
+        let fp = snapshot_skills_dir_fingerprint(skills_dir);
         let fresh = SkillRegistry::load(Some(skills_dir));
         *self.skills.write().expect("skills lock") = fresh;
+        *self.skills_dir_fingerprint.lock().expect("skills fp lock") = fp;
         if self.system_prompt_file.is_some() {
             let _ = self.reload_system_prompt();
         }
+    }
+
+    /// Checks whether any Markdown skill file in `skills_dir` was added, removed, or modified
+    /// on disk and reloads `SkillRegistry` atomically between turns when changed.
+    pub fn refresh_skills_if_changed(&self) -> bool {
+        let current = snapshot_skills_dir_fingerprint(&self.skills_dir);
+        let changed = {
+            let guard = self.skills_dir_fingerprint.lock().expect("skills fp lock");
+            *guard != current
+        };
+        if !changed {
+            return false;
+        }
+        let fresh = SkillRegistry::load(Some(&self.skills_dir));
+        *self.skills.write().expect("skills lock") = fresh;
+        *self.skills_dir_fingerprint.lock().expect("skills fp lock") = current;
+        if self.system_prompt_file.is_some() {
+            let _ = self.reload_system_prompt();
+        }
+        true
     }
 
     pub fn wheel_stats(&self) -> TimingWheelStats {
@@ -724,6 +805,261 @@ impl AtlasServices {
             active_work_summary: None,
             context_budget: None,
             prev_prefix_checkpoint,
+        }
+    }
+
+    /// Computes what context is new or changed for a harness step against the persisted
+    /// per-conversation delivery ledger so resumed conversations receive newly selected or edited
+    /// skills, new memories, new mounted tools, and system/role prompt changes without resending
+    /// unchanged context every turn.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_conversation_context_delta(
+        &self,
+        storage: &Storage,
+        thread_id: ThreadId,
+        external_conversation_id: Option<&str>,
+        harness_kind: HarnessKind,
+        supports_resume: bool,
+        tier0_system: &str,
+        role_prompt: &str,
+        planned_auto_skills: &[String],
+        carried_ctx: &TurnContextBundle,
+        user_message: &str,
+        now_ms: TimestampMs,
+    ) -> ConversationContextDeltaPlan {
+        let thread = storage
+            .list_threads(true)
+            .ok()
+            .and_then(|list| list.into_iter().find(|t| t.thread_id == thread_id));
+        let mounted_tools = thread
+            .as_ref()
+            .map(|t| t.mounted_tools.clone())
+            .unwrap_or_default();
+        let mut effective_skills = thread
+            .as_ref()
+            .map(|t| t.mounted_skills.clone())
+            .unwrap_or_default();
+        for sid in planned_auto_skills {
+            let clean = sid.trim();
+            if !clean.is_empty() && !effective_skills.iter().any(|s| s == clean) {
+                effective_skills.push(clean.to_string());
+            }
+        }
+
+        let sys_hash = CasHash::from_bytes(tier0_system.as_bytes()).to_hex();
+        let role_hash = CasHash::from_bytes(role_prompt.as_bytes()).to_hex();
+
+        let mut skill_entries: Vec<(String, String, String)> = Vec::new();
+        {
+            let skills_guard = self.skills.read().expect("skills lock");
+            for sid in &effective_skills {
+                if let Some(doc) = skills_guard.get(sid) {
+                    let rendered = format!(
+                        "SKILL {} ({}):\n{}",
+                        doc.skill_id, doc.title, doc.body_markdown
+                    );
+                    let hash = CasHash::from_bytes(rendered.as_bytes()).to_hex();
+                    skill_entries.push((doc.skill_id.clone(), rendered, hash));
+                }
+            }
+        }
+
+        let mut tool_entries: Vec<(String, String, String)> = Vec::new();
+        {
+            let cat = self.catalog.read().expect("catalog lock");
+            for tid in &mounted_tools {
+                let rendered = match cat.get_tool(tid) {
+                    Some(entry) => entry.render_tier1_schema(),
+                    None => format!("TOOL {tid} (schema pending discovery)"),
+                };
+                let hash = CasHash::from_bytes(rendered.as_bytes()).to_hex();
+                tool_entries.push((tid.clone(), rendered, hash));
+            }
+        }
+
+        let pinned_entries: Vec<(String, String)> = carried_ctx
+            .pinned_profile_claims
+            .iter()
+            .map(|c| (c.clone(), CasHash::from_bytes(c.as_bytes()).to_hex()))
+            .collect();
+        let memory_entries: Vec<(String, String)> = carried_ctx
+            .retrieved_memory_snippets
+            .iter()
+            .map(|m| (m.clone(), CasHash::from_bytes(m.as_bytes()).to_hex()))
+            .collect();
+
+        let prev = if supports_resume {
+            external_conversation_id.and_then(|cid| {
+                storage
+                    .get_conversation_context_delivery(thread_id, cid)
+                    .ok()
+                    .flatten()
+            })
+        } else {
+            None
+        };
+
+        // Accumulate delivery ledger monotonically across turns for this conversation.
+        let mut next_skill_hashes: BTreeMap<String, String> = prev
+            .as_ref()
+            .map(|p| p.skill_hashes.clone())
+            .unwrap_or_default();
+        for (sid, _, hash) in &skill_entries {
+            next_skill_hashes.insert(sid.clone(), hash.clone());
+        }
+        let mut next_pinned_hashes: BTreeSet<String> = prev
+            .as_ref()
+            .map(|p| p.pinned_claim_hashes.clone())
+            .unwrap_or_default();
+        for (_, hash) in &pinned_entries {
+            next_pinned_hashes.insert(hash.clone());
+        }
+        let mut next_memory_hashes: BTreeSet<String> = prev
+            .as_ref()
+            .map(|p| p.memory_hashes.clone())
+            .unwrap_or_default();
+        for (_, hash) in &memory_entries {
+            next_memory_hashes.insert(hash.clone());
+        }
+        let mut next_tool_hashes: BTreeMap<String, String> = prev
+            .as_ref()
+            .map(|p| p.mounted_tool_hashes.clone())
+            .unwrap_or_default();
+        for (tid, _, hash) in &tool_entries {
+            next_tool_hashes.insert(tid.clone(), hash.clone());
+        }
+
+        let next_delivery = ConversationContextDelivery {
+            thread_id: thread_id.to_string(),
+            external_conv_id: external_conversation_id.unwrap_or_default().to_string(),
+            harness_kind: harness_kind.as_str().to_string(),
+            system_prompt_hash: Some(sys_hash.clone()),
+            role_prompt_hash: Some(role_hash.clone()),
+            skill_hashes: next_skill_hashes,
+            pinned_claim_hashes: next_pinned_hashes,
+            memory_hashes: next_memory_hashes,
+            mounted_tool_hashes: next_tool_hashes,
+            updated_at_ms: now_ms,
+        };
+
+        if !(supports_resume && external_conversation_id.is_some()) {
+            // Fresh conversation or non-resuming adapter (e.g. pi_json / pi_rpc):
+            // full `compiled_prompt` is sent; report every planned auto-skill that actually exists
+            // and was rendered into the prompt.
+            let mut delivered_skills = Vec::new();
+            let existing_skill_ids: HashSet<&str> =
+                skill_entries.iter().map(|(id, _, _)| id.as_str()).collect();
+            for sid in planned_auto_skills {
+                let clean = sid.trim();
+                if existing_skill_ids.contains(clean)
+                    && !delivered_skills.iter().any(|(id, _)| id == clean)
+                {
+                    delivered_skills.push((clean.to_string(), "auto".to_string()));
+                }
+            }
+            return ConversationContextDeltaPlan {
+                resumed_prompt: None,
+                delivered_skills,
+                next_delivery,
+            };
+        }
+
+        // Resumed conversation: send ONLY what is new or changed since the previous turn!
+        let mut sections: Vec<String> = Vec::new();
+        let mut delivered_skills: Vec<(String, String)> = Vec::new();
+
+        let sys_changed =
+            prev.as_ref().and_then(|p| p.system_prompt_hash.as_deref()) != Some(sys_hash.as_str());
+        if sys_changed && !tier0_system.trim().is_empty() {
+            sections.push(format!("[Updated System Instructions]\n{tier0_system}"));
+        }
+
+        let role_changed =
+            prev.as_ref().and_then(|p| p.role_prompt_hash.as_deref()) != Some(role_hash.as_str());
+        if role_changed && !role_prompt.trim().is_empty() {
+            sections.push(format!("[Updated Role Instructions]\n{role_prompt}"));
+        }
+
+        let mut new_skill_docs = Vec::new();
+        for (sid, rendered, hash) in &skill_entries {
+            let prev_hash = prev.as_ref().and_then(|p| p.skill_hashes.get(sid));
+            if prev_hash.map(String::as_str) != Some(hash.as_str()) {
+                let reason = if prev_hash.is_some() {
+                    "updated"
+                } else {
+                    "auto"
+                };
+                new_skill_docs.push(rendered.clone());
+                delivered_skills.push((sid.clone(), reason.to_string()));
+            }
+        }
+        if !new_skill_docs.is_empty() {
+            sections.push(format!(
+                "[New or Updated Skills]\n{}",
+                new_skill_docs.join("\n\n")
+            ));
+        }
+
+        let new_tools: Vec<String> = tool_entries
+            .iter()
+            .filter(|(tid, _, hash)| {
+                prev.as_ref()
+                    .and_then(|p| p.mounted_tool_hashes.get(tid))
+                    .map(String::as_str)
+                    != Some(hash.as_str())
+            })
+            .map(|(_, rendered, _)| rendered.clone())
+            .collect();
+        if !new_tools.is_empty() {
+            sections.push(format!("[Newly Mounted Tools]\n{}", new_tools.join("\n")));
+        }
+
+        let new_pinned: Vec<String> = pinned_entries
+            .iter()
+            .filter(|(_, hash)| {
+                !prev
+                    .as_ref()
+                    .is_some_and(|p| p.pinned_claim_hashes.contains(hash))
+            })
+            .map(|(text, _)| format!("- {text}"))
+            .collect();
+        if !new_pinned.is_empty() {
+            sections.push(format!(
+                "[New Pinned Profile Claims]\n{}",
+                new_pinned.join("\n")
+            ));
+        }
+
+        let new_memories: Vec<String> = memory_entries
+            .iter()
+            .filter(|(_, hash)| {
+                !prev
+                    .as_ref()
+                    .is_some_and(|p| p.memory_hashes.contains(hash))
+            })
+            .map(|(text, _)| format!("- {text}"))
+            .collect();
+        if !new_memories.is_empty() {
+            sections.push(format!(
+                "[New Retrieved Bi-Temporal Memories]\n{}",
+                new_memories.join("\n")
+            ));
+        }
+
+        let resumed_prompt = if sections.is_empty() {
+            user_message.to_string()
+        } else {
+            format!(
+                "[New Context For This Turn]\n{}\n\nUser:\n{}",
+                sections.join("\n\n"),
+                user_message
+            )
+        };
+
+        ConversationContextDeltaPlan {
+            resumed_prompt: Some(resumed_prompt),
+            delivered_skills,
+            next_delivery,
         }
     }
 

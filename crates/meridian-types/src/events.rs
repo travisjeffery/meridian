@@ -139,6 +139,20 @@ pub enum EventPayload {
         to: TurnState,
         reason: Option<String>,
     },
+    TurnBackgrounded {
+        turn_id: TurnId,
+        reason: String,
+    },
+    TurnProcessLinked {
+        turn_id: TurnId,
+        pgid: i64,
+    },
+    SystemNoticeRecorded {
+        turn_id: TurnId,
+        message_id: MessageId,
+        text: String,
+        notice_kind: String,
+    },
     SteeringInjected {
         turn_id: TurnId,
         directive: String,
@@ -509,6 +523,9 @@ impl EventPayload {
             Self::ThreadExternalConversationLinked { .. } => "thread_external_conversation_linked",
             Self::UserMessageReceived { .. } => "user_message_received",
             Self::TurnStateChanged { .. } => "turn_state_changed",
+            Self::TurnBackgrounded { .. } => "turn_backgrounded",
+            Self::TurnProcessLinked { .. } => "turn_process_linked",
+            Self::SystemNoticeRecorded { .. } => "system_notice_recorded",
             Self::SteeringInjected { .. } => "steering_injected",
             Self::ContextCompiled { .. } => "context_compiled",
             Self::AssistantMessageCompleted { .. } => "assistant_message_completed",

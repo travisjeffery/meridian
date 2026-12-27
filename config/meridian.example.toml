@@ -41,22 +41,32 @@ agy_bin = "agy"
 pi_bin = "pi"
 pi_provider = "meta"
 pi_model = "muse-spark-1.2"
-turn_timeout_secs = 120
+
+# Progress-based turn timeouts and automatic background continuation:
+# - turn_idle_timeout_secs: fail only when the harness produces zero stream activity for this long
+# - turn_max_duration_secs: generous overall wall-clock ceiling for a chat turn
+# - background_promote_after_secs: move an ongoing turn to the background after ~2 min (0 disables)
+# - worker_idle_timeout_secs / worker_max_duration_secs: independent limits for Meridian workers
+turn_idle_timeout_secs = 300
+turn_max_duration_secs = 1800
+background_promote_after_secs = 120
+worker_idle_timeout_secs = 600
+worker_max_duration_secs = 3600
 
 # Generic execution policy applied across all harness adapters (agy_stream_json, agy_acp,
 # pi_json, pi_rpc) and background DAG workers.
 #
-# execution_mode: "strict" (default) | "liberal" | "unsandboxed"
-#   - "strict":      Read-only / sandboxed default. agy runs with --sandbox and denies
-#                    command(*) and mcp(*); pi disables tools (--no-tools; pi_rpc gets
-#                    read,edit,write only when W1 local is granted).
-#   - "liberal":     Broad developer allowlist (git, rg, cargo, pnpm, quartermaster-rs, etc.)
-#                    with agy --sandbox + toolPermission="proceed-in-sandbox" and pi built-in
-#                    tools enabled, while destructive/secret-exfil commands stay denied.
+# execution_mode: "unsandboxed" (default) | "liberal" | "strict"
 #   - "unsandboxed": Full local tool access without --sandbox (agy toolPermission="always-proceed",
-#                    agy acp omits --sandbox and policy-approves prompts, pi enables default tools).
+#                    allowNonWorkspaceAccess=true; agy acp omits --sandbox; pi enables default tools).
+#                    Intended default for interactive chat and background workers so ~/src, /data/src,
+#                    ~/.config/meridian/skills, ~/.blood/bin, Quartermaster, and loopback Meridian
+#                    are reachable.
+#   - "liberal":     Broad developer allowlist with agy --sandbox + toolPermission="proceed-in-sandbox".
+#   - "strict":      Read-only / sandboxed mode. agy runs with --sandbox and denies command(*) and
+#                    mcp(*); pi disables tools (--no-tools). Critic role remains strict by default.
 #
-# SECURITY CAVEAT: "liberal" and "unsandboxed" allow prompt-injected content processed by a
+# SECURITY CAVEAT: "unsandboxed" and "liberal" allow prompt-injected content processed by a
 # harness to execute local commands (in "unsandboxed", outside the agy terminal sandbox).
 #
 # HARD INVARIANTS (NEVER weakened in any mode):
@@ -65,8 +75,7 @@ turn_timeout_secs = 120
 #   - --dangerously-skip-permissions is NEVER passed to agy or agy acp
 #   - Meridian-brokered W2 external MCP writes (Slack, Linear, etc.) and Quartermaster
 #     dispatch (require_approval_for_dispatch) remain approval-gated.
-#
-# execution_mode = "strict"
+execution_mode = "unsandboxed"
 # allow_tools = []
 # deny_tools = []
 # allow_commands = []
@@ -77,15 +86,15 @@ turn_timeout_secs = 120
 # inherit_env = []
 #
 # # Optional override for background DAG workers (subagent, llm_step, critic).
-# # Unset fields inherit from [harness]; deny lists merge with [harness].
+# # Unset fields inherit from [harness] ("unsandboxed"); deny lists merge with [harness].
 # [harness.background]
-# execution_mode = "liberal"
+# execution_mode = "unsandboxed"
 # allow_commands = []
 # deny_commands = []
-#
-# # Optional per-role overrides (valid roles: chat, background, subagent, llm_step, critic).
-# [harness.roles.critic]
-# execution_mode = "strict"
+
+# Cross-family critic stays strict (read-only sandboxed verification) by default.
+[harness.roles.critic]
+execution_mode = "strict"
 
 [mcp]
 base_url = "http://127.0.0.1:9444"

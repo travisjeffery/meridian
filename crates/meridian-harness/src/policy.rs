@@ -1122,12 +1122,14 @@ mod tests {
             tier: ModelTier::T1Balanced,
             system_prompt: "sys".into(),
             compiled_prompt: "compiled".into(),
+            resumed_prompt: None,
             user_message: "hello".into(),
             attachments: Vec::new(),
             external_conversation_id: None,
             model_override: None,
             effort_override: None,
             timeout_secs: 30,
+            idle_timeout_secs: None,
             scratch_cwd: PathBuf::from("/tmp/meridian-scratch"),
             capability_mask: mask,
         }
@@ -1203,7 +1205,7 @@ mod tests {
                 "--settings",
                 AGY_READ_ONLY_SETTINGS_JSON,
                 "--print-timeout",
-                "30s",
+                "0s",
                 "--print",
                 "compiled",
             ]
