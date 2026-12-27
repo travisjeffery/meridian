@@ -1068,8 +1068,241 @@ fn next_flag_value<'a>(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelDirective {
     Quartermaster(QuartermasterAction),
-    LoadSkill { skill_id: String },
-    Rejected { kind: String, error: String },
+    LoadSkill {
+        skill_id: String,
+    },
+    /// Hands off a large multi-step request to a Meridian-owned background worker running on the
+    /// same thread with the longer worker timeout (never bypasses Quartermaster or W2 approvals).
+    BackgroundWork {
+        objective: String,
+        summary: Option<String>,
+    },
+    Rejected {
+        kind: String,
+        error: String,
+    },
+}
+
+/// Deterministic classification for user chat messages that represent large multi-step
+/// engineering/build requests better executed in a Meridian-owned background worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundWorkClassification {
+    pub reason: String,
+    pub objective: String,
+}
+
+/// Inspects a user prompt and returns `Some(BackgroundWorkClassification)` when it clearly asks
+/// for a large multi-step build/implementation/migration batch (for example "build the next 10
+/// Blood packages" or "implement 5 new crates") that should run in a Meridian background worker
+/// instead of a short foreground chat turn.
+///
+/// Read-only questions ("list the next 10 packages", "what are the 5 crates?", "explain 4 ways")
+/// intentionally return `None` so quick answers stay in foreground chat.
+pub fn classify_multi_step_background_request(raw: &str) -> Option<BackgroundWorkClassification> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.len() < 3 {
+        return None;
+    }
+
+    // Explicit user opt-in to background execution
+    if lower.contains("in the background")
+        || lower.contains("as a background worker")
+        || lower.contains("as a background job")
+        || lower.contains("run in background")
+        || lower.contains("background worker")
+    {
+        return Some(BackgroundWorkClassification {
+            reason: "explicit_background_request".to_string(),
+            objective: trimmed.to_string(),
+        });
+    }
+
+    // Read-only / informational questions should stay foreground even if they mention counts.
+    const READ_ONLY_PREFIXES: &[&str] = &[
+        "what",
+        "which",
+        "list",
+        "show",
+        "explain",
+        "describe",
+        "compare",
+        "summarize",
+        "how",
+        "why",
+        "where",
+        "when",
+        "who",
+        "check",
+        "status",
+        "tell",
+        "find",
+        "search",
+        "count",
+        "inspect",
+        "view",
+        "read",
+    ];
+    let starts_read_only = words
+        .first()
+        .is_some_and(|w| READ_ONLY_PREFIXES.contains(w));
+    if starts_read_only && trimmed.ends_with('?') {
+        return None;
+    }
+
+    const BUILD_VERBS: &[&str] = &[
+        "build",
+        "implement",
+        "create",
+        "write",
+        "develop",
+        "scaffold",
+        "port",
+        "migrate",
+        "refactor",
+        "ship",
+        "generate",
+        "convert",
+        "rewrite",
+        "upgrade",
+        "add",
+        "make",
+        "do",
+        "finish",
+        "complete",
+        "continue",
+        "start",
+    ];
+    const WORK_NOUNS: &[&str] = &[
+        "package",
+        "packages",
+        "library",
+        "libraries",
+        "lib",
+        "libs",
+        "crate",
+        "crates",
+        "repo",
+        "repos",
+        "repository",
+        "repositories",
+        "service",
+        "services",
+        "module",
+        "modules",
+        "component",
+        "components",
+        "endpoint",
+        "endpoints",
+        "project",
+        "projects",
+        "plugin",
+        "plugins",
+        "app",
+        "apps",
+        "tool",
+        "tools",
+        "sprint",
+        "sprints",
+        "milestone",
+        "milestones",
+        "pr",
+        "prs",
+    ];
+
+    let has_strong_build_verb = words.iter().any(|w| {
+        matches!(
+            *w,
+            "build"
+                | "implement"
+                | "create"
+                | "develop"
+                | "scaffold"
+                | "port"
+                | "migrate"
+                | "refactor"
+                | "ship"
+                | "rewrite"
+                | "generate"
+                | "convert"
+        )
+    });
+    let has_any_build_verb = words.iter().any(|w| BUILD_VERBS.contains(w));
+    if !has_any_build_verb {
+        return None;
+    }
+    if starts_read_only && !has_strong_build_verb {
+        return None;
+    }
+
+    let has_work_noun = words.iter().any(|w| WORK_NOUNS.contains(w));
+    if !has_work_noun {
+        return None;
+    }
+
+    // Look for a batch quantity >= 3 ("next 10", "10 blood packages", "five crates", "all remaining")
+    let mut detected_count: Option<u32> = None;
+    for w in &words {
+        if let Ok(n) = w.parse::<u32>() {
+            if (3..=500).contains(&n) {
+                detected_count = Some(detected_count.map_or(n, |prev| prev.max(n)));
+            }
+        } else if let Some(n) = parse_batch_number_word(w) {
+            detected_count = Some(detected_count.map_or(n, |prev| prev.max(n)));
+        }
+    }
+
+    if let Some(count) = detected_count {
+        return Some(BackgroundWorkClassification {
+            reason: format!("multi_step_batch_request(count={count})"),
+            objective: trimmed.to_string(),
+        });
+    }
+
+    if has_strong_build_verb
+        && (lower.contains("all remaining")
+            || lower.contains("all the ")
+            || lower.contains("every repo")
+            || lower.contains("every package")
+            || lower.contains("across all")
+            || lower.contains("next batch")
+            || lower.contains("batch of")
+            || lower.contains("multi-step")
+            || lower.contains("step by step across"))
+    {
+        return Some(BackgroundWorkClassification {
+            reason: "multi_step_bulk_request".to_string(),
+            objective: trimmed.to_string(),
+        });
+    }
+
+    None
+}
+
+fn parse_batch_number_word(word: &str) -> Option<u32> {
+    match word {
+        "three" => Some(3),
+        "four" => Some(4),
+        "five" => Some(5),
+        "six" => Some(6),
+        "seven" => Some(7),
+        "eight" => Some(8),
+        "nine" => Some(9),
+        "ten" => Some(10),
+        "eleven" => Some(11),
+        "twelve" => Some(12),
+        "dozen" => Some(12),
+        "fifteen" => Some(15),
+        "twenty" => Some(20),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1085,6 +1318,14 @@ struct SkillDirectivePayload {
     skill_id: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BackgroundWorkDirectivePayload {
+    objective: String,
+    #[serde(default)]
+    summary: Option<String>,
+}
+
 /// Compact, deterministic Tier-0 prompt block documenting the directive protocol.
 /// Contains zero timestamps or volatile state so KV-cache prefixes remain stable.
 pub fn render_directive_protocol_block() -> &'static str {
@@ -1097,6 +1338,8 @@ pub fn render_directive_protocol_block() -> &'static str {
        {\"action\":\"dispatch\",\"id\":\"<task-id>\",\"agent\":\"...\",\"model\":\"...\",\"actor\":\"...\",\"ttl\":\"2h\",\"verify\":false,\"candidates\":2} (stages an Inbox approval draft when approval is required)\n\
      - Skill loader (request any skill_id from the Skill Catalog below):\n\
        Emit a top-level ```meridian-skill fenced JSON block: {\"skill_id\":\"<skill-id>\"}\n\
+     - Meridian background worker (for large multi-step work that should run asynchronously and post back here):\n\
+       Emit a top-level ```meridian-bg fenced JSON block: {\"objective\":\"<task>\",\"summary\":\"<short notice>\"}\n\
      - Only emit directives when needed; never put directives inside blockquotes or nested code fences.\n"
 }
 
@@ -1212,6 +1455,7 @@ fn parse_top_level_directive_open(line: &str) -> Option<(&'static str, usize)> {
     match info {
         "meridian-qm" => Some(("meridian-qm", fence_len)),
         "meridian-skill" => Some(("meridian-skill", fence_len)),
+        "meridian-bg" => Some(("meridian-bg", fence_len)),
         _ => None,
     }
 }
@@ -1271,6 +1515,28 @@ fn parse_directive_body(kind: &str, body: &str) -> ModelDirective {
             Err(e) => ModelDirective::Rejected {
                 kind: kind.to_string(),
                 error: format!("invalid skill directive JSON: {e}"),
+            },
+        },
+        "meridian-bg" => match serde_json::from_str::<BackgroundWorkDirectivePayload>(body) {
+            Ok(payload) => {
+                let objective = payload.objective.trim().to_string();
+                let summary = payload
+                    .summary
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if objective.is_empty() || objective.chars().count() > 4000 {
+                    ModelDirective::Rejected {
+                        kind: kind.to_string(),
+                        error: "objective must be non-empty and at most 4000 characters"
+                            .to_string(),
+                    }
+                } else {
+                    ModelDirective::BackgroundWork { objective, summary }
+                }
+            }
+            Err(e) => ModelDirective::Rejected {
+                kind: kind.to_string(),
+                error: format!("invalid background directive JSON: {e}"),
             },
         },
         other => ModelDirective::Rejected {

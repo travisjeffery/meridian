@@ -305,6 +305,9 @@ fn extract_turn_id(payload: &EventPayload) -> Option<TurnId> {
     match payload {
         EventPayload::UserMessageReceived { turn_id, .. }
         | EventPayload::TurnStateChanged { turn_id, .. }
+        | EventPayload::TurnBackgrounded { turn_id, .. }
+        | EventPayload::TurnProcessLinked { turn_id, .. }
+        | EventPayload::SystemNoticeRecorded { turn_id, .. }
         | EventPayload::SteeringInjected { turn_id, .. }
         | EventPayload::ContextCompiled { turn_id, .. }
         | EventPayload::AssistantMessageCompleted { turn_id, .. }
@@ -593,6 +596,19 @@ fn build_provenance_node(ev: &EventEnvelope, hop_distance: u32) -> ProvenanceEve
         EventPayload::TurnStateChanged { from, to, .. } => (
             "event",
             format!("Turn state {} -> {}", from.as_str(), to.as_str()),
+        ),
+        EventPayload::TurnBackgrounded { reason, .. } => {
+            ("event", format!("Turn moved to background ({reason})"))
+        }
+        EventPayload::TurnProcessLinked { pgid, .. } => (
+            "event",
+            format!("Turn harness process group linked (pgid={pgid})"),
+        ),
+        EventPayload::SystemNoticeRecorded {
+            notice_kind, text, ..
+        } => (
+            "event",
+            format!("System notice ({notice_kind}): {}", truncate(text, 80)),
         ),
         EventPayload::SkillLoaded {
             skill_id, reason, ..

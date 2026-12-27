@@ -106,10 +106,19 @@ impl PiJsonHarness {
                 image_count += 1;
             }
         }
-        let prompt = if req.compiled_prompt.trim().is_empty() && image_count > 0 {
+        let base_prompt = if self.capabilities().supports_conversation_resume
+            && req.external_conversation_id.is_some()
+        {
+            req.resumed_prompt
+                .as_deref()
+                .unwrap_or(req.user_message.as_str())
+        } else {
+            req.compiled_prompt.as_str()
+        };
+        let prompt = if base_prompt.trim().is_empty() && image_count > 0 {
             "Inspect the attached image(s) and respond.".to_string()
         } else {
-            req.compiled_prompt.clone()
+            base_prompt.to_string()
         };
         args.push(prompt);
         args
@@ -213,8 +222,13 @@ impl AgentHarness for PiJsonHarness {
         };
         let mut provider_error: Option<String> = None;
 
-        let deadline = tokio::time::sleep(Duration::from_secs(req.timeout_secs.max(15)));
-        tokio::pin!(deadline);
+        let started = tokio::time::Instant::now();
+        let overall_secs = req.timeout_secs.max(1);
+        let idle_secs = req.idle_timeout_secs.unwrap_or(overall_secs).max(1);
+        let overall_deadline = tokio::time::sleep(Duration::from_secs(overall_secs));
+        let idle_deadline = tokio::time::sleep(Duration::from_secs(idle_secs));
+        tokio::pin!(overall_deadline);
+        tokio::pin!(idle_deadline);
 
         loop {
             tokio::select! {
@@ -224,15 +238,27 @@ impl AgentHarness for PiJsonHarness {
                     let _ = stderr_task.await;
                     return Err(HarnessError::Cancelled);
                 }
-                _ = &mut deadline => {
+                _ = &mut overall_deadline => {
                     kill_process_group_and_reap(&mut child).await;
                     let _ = stderr_task.await;
-                    return Err(HarnessError::TimedOut(req.timeout_secs));
+                    return Err(HarnessError::TimedOut(overall_secs));
+                }
+                _ = &mut idle_deadline => {
+                    kill_process_group_and_reap(&mut child).await;
+                    let _ = stderr_task.await;
+                    return Err(HarnessError::IdleTimedOut {
+                        idle_secs,
+                        elapsed_secs: started.elapsed().as_secs(),
+                    });
                 }
                 line_res = lines.next_line() => {
                     match line_res? {
                         Some(line) => {
                             let trimmed = line.trim();
+                            if trimmed.is_empty() { continue; }
+                            idle_deadline
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + Duration::from_secs(idle_secs));
                             if !trimmed.starts_with('{') { continue; }
                             if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
                                 handle_pi_event(
@@ -359,16 +385,30 @@ impl PiRpcHarness {
     /// Builds the JSON-RPC `prompt` command sent to `pi --mode rpc` stdin, attaching any verified
     /// image files as base64 `ImageContent` items (verified against `pi 1.10.0` `rpc-types.d.ts`).
     pub fn build_prompt_command(req: &StepRequest) -> Value {
+        Self::build_prompt_command_with_resume(req, false)
+    }
+
+    /// Builds the JSON-RPC `prompt` command; when `supports_resume` is true and an external
+    /// conversation ID is present, sends `resumed_prompt` (delta context + user message) instead
+    /// of resending the full compiled prompt.
+    pub fn build_prompt_command_with_resume(req: &StepRequest, supports_resume: bool) -> Value {
         let images: Vec<Value> = req
             .attachments
             .iter()
             .filter(|a| a.is_image())
             .filter_map(encode_pi_rpc_image)
             .collect();
-        let message = if req.compiled_prompt.trim().is_empty() && !images.is_empty() {
+        let base = if supports_resume && req.external_conversation_id.is_some() {
+            req.resumed_prompt
+                .as_deref()
+                .unwrap_or(req.user_message.as_str())
+        } else {
+            req.compiled_prompt.as_str()
+        };
+        let message = if base.trim().is_empty() && !images.is_empty() {
             "Inspect the attached image(s) and respond.".to_string()
         } else {
-            req.compiled_prompt.clone()
+            base.to_string()
         };
         if images.is_empty() {
             json!({
@@ -498,8 +538,13 @@ impl AgentHarness for PiRpcHarness {
         let mut provider_error: Option<String> = None;
         let mut steer_seq = 0u32;
 
-        let deadline = tokio::time::sleep(Duration::from_secs(req.timeout_secs.max(15)));
-        tokio::pin!(deadline);
+        let started = tokio::time::Instant::now();
+        let overall_secs = req.timeout_secs.max(1);
+        let idle_secs = req.idle_timeout_secs.unwrap_or(overall_secs).max(1);
+        let overall_deadline = tokio::time::sleep(Duration::from_secs(overall_secs));
+        let idle_deadline = tokio::time::sleep(Duration::from_secs(idle_secs));
+        tokio::pin!(overall_deadline);
+        tokio::pin!(idle_deadline);
 
         loop {
             let steer_fut = async {
@@ -527,14 +572,26 @@ impl AgentHarness for PiRpcHarness {
                     let _ = stdin.write_all(format!("{steer_cmd}\n").as_bytes()).await;
                     let _ = stdin.flush().await;
                 }
-                _ = &mut deadline => {
+                _ = &mut overall_deadline => {
                     drop(stdin);
                     kill_process_group_and_reap(&mut child).await;
-                    return Err(HarnessError::TimedOut(req.timeout_secs));
+                    return Err(HarnessError::TimedOut(overall_secs));
+                }
+                _ = &mut idle_deadline => {
+                    drop(stdin);
+                    kill_process_group_and_reap(&mut child).await;
+                    return Err(HarnessError::IdleTimedOut {
+                        idle_secs,
+                        elapsed_secs: started.elapsed().as_secs(),
+                    });
                 }
                 line_res = lines.next_line() => {
                     let Some(line) = line_res? else { break; };
                     let trimmed = line.trim();
+                    if trimmed.is_empty() { continue; }
+                    idle_deadline
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + Duration::from_secs(idle_secs));
                     if !trimmed.starts_with('{') { continue; }
                     let Ok(val) = serde_json::from_str::<Value>(trimmed) else { continue; };
 
@@ -686,12 +743,14 @@ mod tests {
             tier: ModelTier::T1Balanced,
             system_prompt: "sys".into(),
             compiled_prompt: "prompt".into(),
+            resumed_prompt: None,
             user_message: "hi".into(),
             attachments: Vec::new(),
             external_conversation_id: None,
             model_override: None,
             effort_override: None,
             timeout_secs: 30,
+            idle_timeout_secs: None,
             scratch_cwd: PathBuf::from("/tmp"),
             capability_mask: meridian_types::CapabilityMask::READ_ONLY,
         };
@@ -762,6 +821,7 @@ mod tests {
             tier: ModelTier::T1Balanced,
             system_prompt: "sys".into(),
             compiled_prompt: "What color is the sky?".into(),
+            resumed_prompt: None,
             user_message: "What color is the sky?".into(),
             attachments: vec![
                 HarnessAttachment {
@@ -784,6 +844,7 @@ mod tests {
             model_override: None,
             effort_override: None,
             timeout_secs: 30,
+            idle_timeout_secs: None,
             scratch_cwd: PathBuf::from("/tmp"),
             capability_mask: meridian_types::CapabilityMask::READ_ONLY,
         };
@@ -835,12 +896,14 @@ mod extension_flag_tests {
             tier: meridian_types::ModelTier::T1Balanced,
             system_prompt: "sys".into(),
             compiled_prompt: "hi".into(),
+            resumed_prompt: None,
             user_message: "hi".into(),
             attachments: Vec::new(),
             external_conversation_id: None,
             model_override: None,
             effort_override: None,
             timeout_secs: 10,
+            idle_timeout_secs: None,
             scratch_cwd: std::path::PathBuf::from("/tmp"),
             capability_mask: CapabilityMask::READ_ONLY,
         };

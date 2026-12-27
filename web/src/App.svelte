@@ -3,6 +3,8 @@
   import {
     archiveThread,
     callMcpTool,
+    cancelQueuedMessage,
+    cancelTurn,
     compactThread,
     createThread,
     dispatchQuartermaster,
@@ -45,6 +47,7 @@
     OpenNotificationInChatResponse,
     OutboxIntentRecord,
     ProvenanceSlice,
+    QueuedMessage,
     ReflectorProposalRecord,
     StreamFrame,
     TaskEdgeRecord,
@@ -79,6 +82,9 @@
   let messages = $state<ChatMessage[]>([]);
   let turns = $state<TurnSummary[]>([]);
   let toolCalls = $state<ToolCallTrace[]>([]);
+  let queuedMessages = $state<QueuedMessage[]>([]);
+  let backgroundedTurnIds = $state<string[]>([]);
+  let cancellingBackground = $state(false);
 
   // Inbox state
   let approvals = $state<OutboxIntentRecord[]>([]);
@@ -224,9 +230,18 @@
   );
 
   const activeThread = $derived(threads.find((t) => t.thread_id === activeThreadId) ?? null);
-  const isTurnRunning = $derived(
-    Boolean(streamingTurnId) || Boolean(activeThread?.active_turn_id),
+  const activeTurnId = $derived(streamingTurnId ?? activeThread?.active_turn_id ?? null);
+  const activeTurnRecord = $derived(
+    activeTurnId ? turns.find((t) => t.turn_id === activeTurnId) ?? null : null,
   );
+  const isTurnRunning = $derived(Boolean(activeTurnId));
+  const isBackgroundTurn = $derived(
+    Boolean(
+      activeTurnId &&
+        (activeTurnRecord?.backgrounded || backgroundedTurnIds.includes(activeTurnId)),
+    ),
+  );
+  const isForegroundTurnRunning = $derived(isTurnRunning && !isBackgroundTurn);
   const pendingApprovalCount = $derived(
     approvals.filter((a) => a.approval_state === 'pending_review').length,
   );
@@ -511,6 +526,7 @@
       messages = [];
       turns = [];
       toolCalls = [];
+      queuedMessages = [];
       threadContext = null;
       latestKvTelemetry = null;
     }
@@ -528,6 +544,10 @@
       messages = detail.messages;
       turns = detail.turns;
       toolCalls = detail.tool_calls;
+      queuedMessages = detail.queued_messages ?? [];
+      backgroundedTurnIds = detail.turns
+        .filter((t) => t.backgrounded)
+        .map((t) => t.turn_id);
       streamingTurnId = detail.thread.active_turn_id;
       if (!streamingTurnId) {
         streamingText = '';
@@ -941,12 +961,16 @@
         streamingText = '';
         streamingThinking = '';
         const res = await sendMessage(tid, transcript, selectedHarness, mediaIds);
-        if (voiceReplyEnabled) {
+        if (voiceReplyEnabled && res.turn_id) {
           voiceReplyTurns.add(res.turn_id);
         }
-        streamingTurnId = res.turn_id;
+        if (res.turn_id) {
+          streamingTurnId = res.turn_id;
+        }
         await selectThread(tid);
-        streamingTurnId = res.turn_id;
+        if (res.turn_id) {
+          streamingTurnId = res.turn_id;
+        }
         scrollToBottom(true);
       } else {
         // Transcription unavailable/failed: keep stored playable clip attached so user can
@@ -1006,8 +1030,9 @@
 
     bannerError = null;
 
-    // If a turn is running, Enter / submit performs a live Soft Steer
-    if (isTurnRunning && activeThreadId) {
+    // If a foreground turn is running, Enter / submit performs a live Soft Steer.
+    // When a turn is running in the background, submit queues the message safely in order!
+    if (isForegroundTurnRunning && activeThreadId) {
       await handleLiveSteer(false);
       return;
     }
@@ -1104,7 +1129,9 @@
         streamingText = '';
         streamingThinking = '';
         const res = await sendMessage(tid, text, selectedHarness);
-        streamingTurnId = res.turn_id;
+        if (res.turn_id) {
+          streamingTurnId = res.turn_id;
+        }
         await selectThread(tid);
         scrollToBottom(true);
         return;
@@ -1114,21 +1141,56 @@
       composerText = '';
       clearPendingAttachments();
       autoResizeTextarea();
-      streamingText = '';
-      streamingThinking = '';
+      if (!isBackgroundTurn) {
+        streamingText = '';
+        streamingThinking = '';
+      }
 
       const res = await sendMessage(tid, text, selectedHarness, mediaIds);
-      if (wantVoiceForTurn) {
-        voiceReplyTurns.add(res.turn_id);
+      if (res.queued) {
+        notificationToast = {
+          title: 'Message queued',
+          body: `Queued #${res.queue_position ?? 1} — will run automatically once the background turn finishes.`,
+        };
+        await selectThread(tid, { preserveBanner: true });
+        scrollToBottom(true);
+      } else if (res.turn_id) {
+        if (wantVoiceForTurn) {
+          voiceReplyTurns.add(res.turn_id);
+        }
+        streamingTurnId = res.turn_id;
+        await selectThread(tid);
+        streamingTurnId = res.turn_id;
+        scrollToBottom(true);
       }
-      streamingTurnId = res.turn_id;
-      await selectThread(tid);
-      streamingTurnId = res.turn_id;
-      scrollToBottom(true);
     } catch (e) {
       bannerError = e instanceof Error ? e.message : String(e);
     } finally {
       sending = false;
+    }
+  }
+
+  async function handleCancelBackgroundTurn() {
+    if (!activeThreadId || !activeTurnId || cancellingBackground) return;
+    cancellingBackground = true;
+    bannerError = null;
+    try {
+      await cancelTurn(activeThreadId, activeTurnId, 'user_cancel_background');
+    } catch (e) {
+      bannerError = e instanceof Error ? e.message : String(e);
+    } finally {
+      cancellingBackground = false;
+    }
+  }
+
+  async function handleCancelQueuedMessage(queueId: string) {
+    if (!activeThreadId) return;
+    bannerError = null;
+    try {
+      await cancelQueuedMessage(activeThreadId, queueId);
+      queuedMessages = queuedMessages.filter((q) => q.queue_id !== queueId);
+    } catch (e) {
+      bannerError = e instanceof Error ? e.message : String(e);
     }
   }
 
@@ -1240,6 +1302,9 @@
           );
           if (frame.thread_id === activeThreadId) {
             if (isTerminal) {
+              if (frame.turn_id) {
+                backgroundedTurnIds = backgroundedTurnIds.filter((id) => id !== frame.turn_id);
+              }
               streamingTurnId = null;
               streamingText = '';
               streamingThinking = '';
@@ -1256,6 +1321,41 @@
             }
           }
           void refreshWork();
+        }
+        break;
+      }
+      case 'turn_backgrounded': {
+        if (frame.turn_id) {
+          if (!backgroundedTurnIds.includes(frame.turn_id)) {
+            backgroundedTurnIds = [...backgroundedTurnIds, frame.turn_id];
+          }
+          turns = turns.map((t) =>
+            t.turn_id === frame.turn_id ? { ...t, backgrounded: true } : t,
+          );
+          if (frame.thread_id === activeThreadId) {
+            streamingTurnId = frame.turn_id;
+            scrollToBottom();
+          }
+        }
+        break;
+      }
+      case 'queue_updated': {
+        if (frame.thread_id === activeThreadId && Array.isArray(frame.queued_messages)) {
+          queuedMessages = frame.queued_messages;
+        }
+        break;
+      }
+      case 'queue_dispatched': {
+        if (frame.thread_id === activeThreadId) {
+          if (Array.isArray(frame.queued_messages)) {
+            queuedMessages = frame.queued_messages;
+          } else if (frame.queue_id) {
+            queuedMessages = queuedMessages.filter((q) => q.queue_id !== frame.queue_id);
+          }
+          if (frame.turn_id) {
+            streamingTurnId = frame.turn_id;
+          }
+          void selectThread(frame.thread_id, { preserveBanner: true });
         }
         break;
       }
@@ -2025,6 +2125,31 @@
                   </div>
                 </div>
               {/if}
+            {:else if msg.role === 'system'}
+              <div
+                role="status"
+                data-testid="system-notice-card"
+                data-notice-model={msg.model ?? ''}
+                class="w-full max-w-full rounded-2xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs leading-relaxed text-amber-100 break-words"
+              >
+                <div class="flex items-center gap-2 font-semibold text-amber-200 mb-0.5">
+                  <span class="h-2 w-2 shrink-0 rounded-full bg-amber-400"></span>
+                  <span>
+                    {#if msg.model === 'system:background_promoted'}
+                      Running in background
+                    {:else if msg.model === 'system:background_cancelled'}
+                      Background turn cancelled
+                    {:else if msg.model === 'system:background_failed'}
+                      Background turn failed
+                    {:else if msg.model === 'system:daemon_restart' || msg.model === 'system:daemon_restart_queue_cleared'}
+                      Interrupted by daemon restart
+                    {:else}
+                      Meridian status
+                    {/if}
+                  </span>
+                </div>
+                <div class="whitespace-pre-wrap text-amber-100/95">{msg.content_text}</div>
+              </div>
             {:else}
               <article class="w-full max-w-full space-y-1.5">
                 {#if (tracesByTurn.get(msg.turn_id) ?? []).length > 0}
@@ -2202,10 +2327,34 @@
           {/if}
 
           {#if isTurnRunning}
-            <article class="w-full max-w-full rounded-2xl border border-slate-800/80 bg-raised p-3.5 space-y-2">
-              <div class="flex items-center gap-2 text-xs text-teal-300">
-                <span class="h-2 w-2 rounded-full bg-teal-400 animate-pulse"></span>
-                <span>Streaming via {harnessLabel(selectedHarness)}...</span>
+            <article
+              data-testid={isBackgroundTurn ? 'background-turn-card' : 'streaming-turn-card'}
+              class="w-full max-w-full rounded-2xl border {isBackgroundTurn
+                ? 'border-amber-500/40 bg-amber-500/8'
+                : 'border-slate-800/80 bg-raised'} p-3.5 space-y-2"
+            >
+              <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div class="flex items-center gap-2 {isBackgroundTurn ? 'text-amber-200' : 'text-teal-300'}">
+                  <span
+                    class="h-2 w-2 rounded-full {isBackgroundTurn ? 'bg-amber-400' : 'bg-teal-400'} animate-pulse"
+                  ></span>
+                  <span>
+                    {isBackgroundTurn
+                      ? `Working in background via ${harnessLabel(selectedHarness)}...`
+                      : `Streaming via ${harnessLabel(selectedHarness)}...`}
+                  </span>
+                </div>
+                {#if isBackgroundTurn}
+                  <button
+                    type="button"
+                    data-testid="cancel-background-turn-inline-btn"
+                    disabled={cancellingBackground}
+                    class="touch-target rounded-xl border border-rose-500/50 bg-rose-500/15 px-3 text-xs font-semibold text-rose-200 hover:bg-rose-500/25 disabled:opacity-40"
+                    onclick={() => void handleCancelBackgroundTurn()}
+                  >
+                    {cancellingBackground ? 'Cancelling…' : 'Cancel'}
+                  </button>
+                {/if}
               </div>
               {#if streamingThinking}
                 <div class="rounded-lg border border-slate-800 bg-black/30 p-2 text-xs text-slate-400 font-mono whitespace-pre-wrap">
@@ -2219,7 +2368,9 @@
                 </div>
               {:else}
                 <div class="text-xs text-slate-400">
-                  Waiting for first token<span class="streaming-cursor" aria-hidden="true"></span>
+                  {isBackgroundTurn
+                    ? 'Background work in progress — you can keep sending messages below'
+                    : 'Waiting for first token'}<span class="streaming-cursor" aria-hidden="true"></span>
                 </div>
               {/if}
             </article>
@@ -2256,6 +2407,62 @@
           />
 
           <div class="mx-auto flex w-full max-w-3xl flex-col gap-1.5">
+            {#if isBackgroundTurn}
+              <div
+                data-testid="background-turn-banner"
+                role="status"
+                class="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-100"
+              >
+                <div class="flex min-w-0 flex-1 items-center gap-2">
+                  <span class="h-2 w-2 shrink-0 rounded-full bg-amber-400 animate-pulse"></span>
+                  <span class="min-w-0 break-words">
+                    Turn running in background — follow-up messages will queue automatically.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  data-testid="cancel-background-turn-btn"
+                  disabled={cancellingBackground}
+                  class="touch-target shrink-0 rounded-xl border border-rose-500/60 bg-rose-500/20 px-3 text-xs font-semibold text-rose-200 hover:bg-rose-500/30 disabled:opacity-40"
+                  onclick={() => void handleCancelBackgroundTurn()}
+                >
+                  {cancellingBackground ? 'Cancelling…' : 'Cancel background turn'}
+                </button>
+              </div>
+            {/if}
+
+            {#if queuedMessages.length > 0}
+              <div
+                data-testid="queued-messages-list"
+                class="space-y-1 rounded-2xl border border-slate-700/80 bg-raised/90 px-3 py-2 text-xs text-slate-200"
+              >
+                <div class="text-[11px] font-semibold text-slate-400">
+                  Queued ({queuedMessages.length}) — runs in order when current turn finishes
+                </div>
+                {#each queuedMessages as q, idx (q.queue_id)}
+                  <div
+                    data-testid="queued-message-item"
+                    data-queue-id={q.queue_id}
+                    class="flex items-center justify-between gap-2 rounded-xl border border-slate-800/80 bg-surface/80 px-2.5 py-1.5"
+                  >
+                    <div class="min-w-0 flex-1 truncate text-slate-200">
+                      <span class="mr-1.5 font-mono text-[11px] text-amber-300">#{idx + 1}</span>
+                      <span>{q.text}</span>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="cancel-queued-msg-btn"
+                      class="touch-target shrink-0 rounded-lg px-2 text-xs text-slate-400 hover:text-rose-300"
+                      aria-label="Cancel queued message"
+                      onclick={() => void handleCancelQueuedMessage(q.queue_id)}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+
             {#if pendingAttachments.length > 0}
               <div
                 data-testid="pending-attachments"
@@ -2368,15 +2575,17 @@
                 onkeydown={handleKeydown}
                 onpaste={handleComposerPaste}
                 rows="1"
-                placeholder={isTurnRunning
+                placeholder={isForegroundTurnRunning
                   ? 'Live steer or preempt running turn...'
-                  : 'Message Meridian...'}
+                  : isBackgroundTurn
+                    ? 'Message Meridian (queues behind background turn)...'
+                    : 'Message Meridian...'}
                 aria-label="Message Meridian"
                 data-testid="composer-input"
                 class="composer-input min-w-0 flex-1 resize-none rounded-2xl border border-slate-700/80 bg-surface px-3.5 py-2.5 text-slate-100 placeholder-slate-400 focus:border-teal-400/70 focus:outline-none"
               ></textarea>
 
-              {#if isTurnRunning}
+              {#if isForegroundTurnRunning}
                 {#if composerText.trim()}
                   <button
                     type="button"
@@ -2412,7 +2621,7 @@
                   disabled={!canSendComposer}
                   class="touch-target shrink-0 rounded-2xl bg-teal-400 px-4 text-sm font-semibold text-slate-950 transition hover:bg-teal-300 disabled:opacity-40"
                 >
-                  Send
+                  {isBackgroundTurn ? 'Queue' : 'Send'}
                 </button>
               {/if}
             </form>

@@ -103,12 +103,15 @@ Meridian ships with a deterministic 768-d local embedder by default so memory se
   systemctl --user daemon-reload
   systemctl --user enable --now meridiand.service meridian-backup.timer
   ```
-- [ ] **Verify daemon health & unit hardening:**
+- [ ] **Verify daemon health, unit hardening & post-deploy smoke test:**
   ```bash
   systemctl --user status meridiand.service
   mrd status
+  mrd doctor
+  mrd smoke-test --unit ~/.config/systemd/user/meridiand.service
   systemd-analyze --user security meridiand.service
   ```
+  Confirm `mrd smoke-test` passes all checks (`skill_paths_and_writability`, `skill_tools_reachable`, `isolated_daemon_boot`, `turn1_baseline`, and `turn2_resumed_skill_delivery`) without leaving behind any temp dir or polluting chat/memory.
 - [ ] **Run a live backup + restore drill (`< 5s` target):**
   ```bash
   mrd backup /tmp/meridian-cutover-bk

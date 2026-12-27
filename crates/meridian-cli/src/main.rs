@@ -1,3 +1,5 @@
+mod smoke_test;
+
 use clap::{Parser, Subcommand};
 use futures_util::StreamExt;
 use meridian_eval::{
@@ -156,6 +158,34 @@ enum Commands {
     ReplayVerify {
         /// Path to Meridian data directory containing meridian.db
         data_dir: PathBuf,
+    },
+    /// Run an isolated post-deploy 2-turn smoke test reproducing the systemd environment,
+    /// skill/path/tool reachability (including read-only writability checks), and resumed skill delivery
+    SmokeTest {
+        /// Path to systemd user unit file to reproduce (default: ~/.config/systemd/user/meridiand.service)
+        #[arg(long)]
+        unit: Option<PathBuf>,
+        /// Path to meridiand binary (default: sibling of mrd or ~/.local/bin/meridiand)
+        #[arg(long)]
+        meridiand_bin: Option<PathBuf>,
+        /// Model override for smoke test turns (default: cheaper gemini-helium-medium)
+        #[arg(long, default_value = smoke_test::DEFAULT_SMOKE_MODEL)]
+        model: String,
+        /// Effort override for smoke test turns
+        #[arg(long, default_value = smoke_test::DEFAULT_SMOKE_EFFORT)]
+        effort: String,
+        /// Run directly without systemd-run --user (useful in CI/containers)
+        #[arg(long)]
+        no_systemd: bool,
+        /// Per-turn timeout in seconds
+        #[arg(long, default_value_t = 120)]
+        timeout_secs: u64,
+        /// Output machine-readable JSON report
+        #[arg(long)]
+        json: bool,
+        /// Internal flag used inside systemd-run to execute read-only mount/tool probes
+        #[arg(long, hide = true)]
+        internal_probe: Option<PathBuf>,
     },
 }
 
@@ -481,9 +511,13 @@ async fn main() -> ExitCode {
         cli.config.as_deref(),
     );
     let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
+    // Dedicated streaming HTTP client with NO total request timeout so long SSE chat/voice
+    // turns never abort at 30s with "error decoding response body".
+    let stream_http = build_streaming_http_client();
 
     let loaded_cfg = load_config(cli.config.as_deref()).unwrap_or_default();
     let default_data_dir = cli
@@ -560,7 +594,17 @@ async fn main() -> ExitCode {
             harness,
             images,
             prompt,
-        } => match run_chat(&http, &base, thread, harness, &images, &prompt).await {
+        } => match run_chat(
+            &http,
+            &stream_http,
+            &base,
+            thread,
+            harness,
+            &images,
+            &prompt,
+        )
+        .await
+        {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("chat failed: {e}");
@@ -582,7 +626,19 @@ async fn main() -> ExitCode {
             harness,
             send,
             json: as_json,
-        } => run_voice(&http, &base, &file, thread, harness, send, as_json).await,
+        } => {
+            run_voice(
+                &http,
+                &stream_http,
+                &base,
+                &file,
+                thread,
+                harness,
+                send,
+                as_json,
+            )
+            .await
+        }
 
         Commands::Speak {
             target,
@@ -981,7 +1037,39 @@ async fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+
+        Commands::SmokeTest {
+            unit,
+            meridiand_bin,
+            model,
+            effort,
+            no_systemd,
+            timeout_secs,
+            json: as_json,
+            internal_probe,
+        } => {
+            smoke_test::run_smoke_test(smoke_test::SmokeTestArgs {
+                config_path: cli.config,
+                unit_path: unit,
+                meridiand_bin,
+                model,
+                effort,
+                no_systemd,
+                timeout_secs,
+                as_json,
+                internal_probe,
+            })
+            .await
+        }
     }
+}
+
+pub(crate) fn build_streaming_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .tcp_keepalive(Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
 }
 
 async fn run_status(
@@ -1170,6 +1258,10 @@ async fn run_doctor(
             .harness
             .resolve_policy(HarnessRole::Background)
             .execution_mode;
+        let critic_mode = cfg
+            .harness
+            .resolve_policy(HarnessRole::Critic)
+            .execution_mode;
         let bg_summary = match bg_override {
             Some(m) => format!("override({m})"),
             None => format!("inherited({bg_effective})"),
@@ -1184,14 +1276,18 @@ async fn run_doctor(
                 .collect::<Vec<_>>()
                 .join(",")
         };
+        let status = if critic_mode != HarnessExecutionMode::Strict {
+            "warn"
+        } else {
+            "ok"
+        };
         let any_relaxed = chat_mode != HarnessExecutionMode::Strict
             || bg_effective != HarnessExecutionMode::Strict
             || role_overrides
                 .values()
                 .any(|m| *m != HarnessExecutionMode::Strict);
-        let status = if any_relaxed { "warn" } else { "ok" };
         let caveat = if any_relaxed {
-            "; relaxed mode allows harness-internal local commands (MCP/admitter/W2 approvals remain enforced)"
+            "; unsandboxed/liberal allows local harness commands while MCP/admitter/W2 approvals & strict critic remain enforced"
         } else {
             ""
         };
@@ -1199,9 +1295,10 @@ async fn run_doctor(
             "harness_execution_policy",
             status,
             format!(
-                "execution_mode={}, background_execution_mode={}, role_overrides={}, agy_sandbox={}, harness_mcp_disabled=true, dangerously_skip_permissions=never{}",
+                "execution_mode={}, background_execution_mode={}, critic_execution_mode={}, role_overrides={}, agy_sandbox={}, harness_mcp_disabled=true, dangerously_skip_permissions=never{}",
                 cfg.harness.execution_mode,
                 bg_summary,
+                critic_mode,
                 roles_summary,
                 chat_mode != HarnessExecutionMode::Unsandboxed,
                 caveat
@@ -1723,12 +1820,25 @@ async fn run_doctor(
                             issues.push(format!("contains {bad} (blocks /proc mount)"));
                         }
                     }
+                    if let Ok(unit_props) = smoke_test::parse_systemd_unit_with_dropins(&up) {
+                        let skills_reg = SkillRegistry::load(Some(&cfg.skills.skills_dir));
+                        let manifest = smoke_test::derive_skill_probes(&cfg, &skills_reg, None);
+                        for probe in manifest.paths.into_iter().filter(|p| p.requires_write) {
+                            if !smoke_test::unit_covers_writable_path(&unit_props, &probe.path) {
+                                issues.push(format!(
+                                    "ProtectSystem=strict leaves {} read-only (add -{} to ReadWritePaths=)",
+                                    probe.path.display(),
+                                    probe.path.display()
+                                ));
+                            }
+                        }
+                    }
                     if issues.is_empty() {
                         record(
                             "systemd_unit",
                             "ok",
                             format!(
-                                "{} allows agy sandbox namespaces & /proc mount",
+                                "{} allows agy sandbox namespaces, /proc mount, and derived writable project roots",
                                 up.display()
                             ),
                         );
@@ -2208,7 +2318,7 @@ fn check_disk_space(path: &Path) -> Option<(u64, u64)> {
     Some((avail, total))
 }
 
-fn load_config(explicit: Option<&Path>) -> Result<MeridianConfig, String> {
+pub(crate) fn load_config(explicit: Option<&Path>) -> Result<MeridianConfig, String> {
     let path = match explicit {
         Some(p) => Some(p.to_path_buf()),
         None => {
@@ -2239,7 +2349,7 @@ fn load_config(explicit: Option<&Path>) -> Result<MeridianConfig, String> {
     }
 }
 
-fn now_ms() -> TimestampMs {
+pub(crate) fn now_ms() -> TimestampMs {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -2248,6 +2358,7 @@ fn now_ms() -> TimestampMs {
 
 async fn run_chat(
     http: &reqwest::Client,
+    stream_http: &reqwest::Client,
     base: &str,
     thread: Option<String>,
     harness: Option<String>,
@@ -2291,6 +2402,7 @@ async fn run_chat(
 
     submit_and_stream_chat(
         http,
+        stream_http,
         base,
         &thread_id,
         harness.as_deref(),
@@ -2302,13 +2414,14 @@ async fn run_chat(
 
 async fn submit_and_stream_chat(
     http: &reqwest::Client,
+    stream_http: &reqwest::Client,
     base: &str,
     thread_id: &str,
     harness: Option<&str>,
     prompt: &str,
     media_ids: &[String],
 ) -> Result<(), String> {
-    let sse_resp = http
+    let sse_resp = stream_http
         .get(format!("{base}/api/v1/stream?thread_id={thread_id}"))
         .send()
         .await
@@ -2332,7 +2445,19 @@ async fn submit_and_stream_chat(
         return Err(format!("message submit failed: {err_txt}"));
     }
     let post_val: Value = post_resp.json().await.map_err(|e| e.to_string())?;
-    let target_turn_id = post_val["turn_id"].as_str().unwrap_or_default().to_string();
+    let mut target_turn_id = post_val["turn_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let pending_queue_id = if post_val["queued"].as_bool() == Some(true) {
+        let pos = post_val["queue_position"].as_u64().unwrap_or(1);
+        eprintln!(
+            "[meridian] queued behind an active background turn (position {pos}); waiting to start..."
+        );
+        post_val["queue_id"].as_str().map(str::to_string)
+    } else {
+        None
+    };
 
     let mut byte_stream = sse_resp.bytes_stream();
     let mut buf = String::new();
@@ -2354,10 +2479,21 @@ async fn submit_and_stream_chat(
                 let Ok(frame) = serde_json::from_str::<Value>(payload) else {
                     continue;
                 };
-                if frame.get("turn_id").and_then(|v| v.as_str()) != Some(target_turn_id.as_str()) {
+                let kind = frame.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                if target_turn_id.is_none() {
+                    if kind == "queue_dispatched"
+                        && frame.get("queue_id").and_then(|v| v.as_str())
+                            == pending_queue_id.as_deref()
+                        && let Some(tid) = frame.get("turn_id").and_then(|v| v.as_str())
+                    {
+                        target_turn_id = Some(tid.to_string());
+                    }
                     continue;
                 }
-                match frame.get("kind").and_then(|v| v.as_str()).unwrap_or("") {
+                if frame.get("turn_id").and_then(|v| v.as_str()) != target_turn_id.as_deref() {
+                    continue;
+                }
+                match kind {
                     "delta" => {
                         if let Some(d) = frame.get("delta").and_then(|v| v.as_str()) {
                             print!("{d}");
@@ -2365,11 +2501,21 @@ async fn submit_and_stream_chat(
                             printed_any = true;
                         }
                     }
+                    "turn_backgrounded" => {
+                        eprintln!(
+                            "[meridian] turn moved to background; continuing to wait for final response..."
+                        );
+                    }
                     "message" => {
-                        if !printed_any
-                            && frame.pointer("/message/role").and_then(|v| v.as_str())
-                                == Some("assistant")
-                        {
+                        let role = frame.pointer("/message/role").and_then(|v| v.as_str());
+                        if role == Some("system") {
+                            if let Some(t) = frame
+                                .pointer("/message/content_text")
+                                .and_then(|v| v.as_str())
+                            {
+                                eprintln!("[meridian] {t}");
+                            }
+                        } else if !printed_any && role == Some("assistant") {
                             if let Some(t) = frame
                                 .pointer("/message/content_text")
                                 .and_then(|v| v.as_str())
@@ -2395,6 +2541,13 @@ async fn submit_and_stream_chat(
                                     .and_then(|v| v.as_str())
                                     .unwrap_or("unknown");
                                 return Err(format!("turn failed: {reason}"));
+                            }
+                            if st == "interrupted" {
+                                let reason = frame
+                                    .get("reason")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("interrupted");
+                                return Err(format!("turn interrupted: {reason}"));
                             }
                             return Ok(());
                         }
@@ -2528,8 +2681,10 @@ async fn run_media_upload(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_voice(
     http: &reqwest::Client,
+    stream_http: &reqwest::Client,
     base: &str,
     file: &Path,
     thread: Option<String>,
@@ -2649,9 +2804,16 @@ async fn run_voice(
         let msg_text = transcript
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| "[voice memo]".to_string());
-        if let Err(e) =
-            submit_and_stream_chat(http, base, &tid, harness.as_deref(), &msg_text, &[media_id])
-                .await
+        if let Err(e) = submit_and_stream_chat(
+            http,
+            stream_http,
+            base,
+            &tid,
+            harness.as_deref(),
+            &msg_text,
+            &[media_id],
+        )
+        .await
         {
             eprintln!("voice message submit failed: {e}");
             return ExitCode::FAILURE;

@@ -19,8 +19,31 @@ impl Default for BudgetEnvelope {
             max_input_tokens: 200_000,
             max_output_tokens: 32_768,
             max_cost_microdollars: 500_000, // $0.50
-            max_wall_clock_ms: 180_000,     // 3 minutes interactive
+            max_wall_clock_ms: 1_800_000,   // 30 minutes overall chat ceiling
             max_tool_calls: 24,
+            max_recursion_depth: 3,
+            max_concurrent_workers: 4,
+        }
+    }
+}
+
+impl BudgetEnvelope {
+    /// Builds a chat turn budget envelope aligned to the configured overall turn ceiling.
+    pub fn for_chat_turn(max_duration_secs: u64) -> Self {
+        Self {
+            max_wall_clock_ms: max_duration_secs.max(10).saturating_mul(1_000),
+            ..Self::default()
+        }
+    }
+
+    /// Builds a generous budget envelope for a Meridian-owned background worker run.
+    pub fn for_background_worker(max_duration_secs: u64) -> Self {
+        Self {
+            max_input_tokens: 1_000_000,
+            max_output_tokens: 131_072,
+            max_cost_microdollars: 5_000_000, // $5.00
+            max_wall_clock_ms: max_duration_secs.max(60).saturating_mul(1_000),
+            max_tool_calls: 128,
             max_recursion_depth: 3,
             max_concurrent_workers: 4,
         }

@@ -33,6 +33,7 @@ import type {
   ReflectorProposalRecord,
   ReflectorRunReport,
   ScheduleExpr,
+  SendMessageResponse,
   SentinelRecord,
   SkillSummary,
   StepUpAssertionPayload,
@@ -151,7 +152,8 @@ export async function sendMessage(
   text: string,
   harnessOverride?: HarnessKind,
   mediaIds?: string[],
-): Promise<{ turn_id: string }> {
+  queueIfBusy = false,
+): Promise<SendMessageResponse> {
   const payload: Record<string, unknown> = {
     text,
     harness_override: harnessOverride,
@@ -159,11 +161,38 @@ export async function sendMessage(
   if (mediaIds && mediaIds.length > 0) {
     payload.media_ids = mediaIds;
   }
-  return apiFetch<{ turn_id: string }>(
+  if (queueIfBusy) {
+    payload.queue_if_busy = true;
+  }
+  return apiFetch<SendMessageResponse>(
     `/api/v1/threads/${encodeURIComponent(threadId)}/messages`,
     {
       method: 'POST',
       body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function cancelQueuedMessage(
+  threadId: string,
+  queueId: string,
+): Promise<{ ok: boolean; cancelled: boolean; queue_id: string }> {
+  return apiFetch<{ ok: boolean; cancelled: boolean; queue_id: string }>(
+    `/api/v1/threads/${encodeURIComponent(threadId)}/queue/${encodeURIComponent(queueId)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export async function cancelTurn(
+  threadId: string,
+  turnId: string,
+  reason = 'user_cancel_background',
+): Promise<{ ok: boolean; thread_id: string; turn_id: string }> {
+  return apiFetch<{ ok: boolean; thread_id: string; turn_id: string }>(
+    `/api/v1/threads/${encodeURIComponent(threadId)}/turns/${encodeURIComponent(turnId)}/cancel`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
     },
   );
 }

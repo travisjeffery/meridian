@@ -94,8 +94,11 @@ impl AgyStreamJsonHarness {
         }
         args.push("--settings".to_string());
         args.push(translated.settings_json);
+        // Disable agy's fixed wall-clock print timeout (`0s` = wait until turn completes);
+        // Meridian enforces both the idle (no-progress) timeout and overall wall-clock ceiling
+        // directly and reaps the subprocess group on expiry.
         args.push("--print-timeout".to_string());
-        args.push(format!("{}s", req.timeout_secs.max(10)));
+        args.push("0s".to_string());
 
         let model = req.model_override.as_ref().or(self.default_model.as_ref());
         if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
@@ -125,8 +128,12 @@ impl AgyStreamJsonHarness {
         }
 
         // Prompt is passed attached to --print (verified with agy 1.6.1: --print takes the prompt).
+        // When resuming an existing conversation, send the delta-context resumed_prompt when
+        // provided so newly selected/changed skills, new memories, and prompt updates are delivered.
         let base_prompt = if req.external_conversation_id.is_some() {
-            req.user_message.as_str()
+            req.resumed_prompt
+                .as_deref()
+                .unwrap_or(req.user_message.as_str())
         } else {
             req.compiled_prompt.as_str()
         };
@@ -262,8 +269,13 @@ impl AgentHarness for AgyStreamJsonHarness {
             ..Default::default()
         };
 
-        let deadline = tokio::time::sleep(Duration::from_secs(req.timeout_secs.max(10) + 10));
-        tokio::pin!(deadline);
+        let started = tokio::time::Instant::now();
+        let overall_secs = req.timeout_secs.max(1);
+        let idle_secs = req.idle_timeout_secs.unwrap_or(overall_secs).max(1);
+        let overall_deadline = tokio::time::sleep(Duration::from_secs(overall_secs));
+        let idle_deadline = tokio::time::sleep(Duration::from_secs(idle_secs));
+        tokio::pin!(overall_deadline);
+        tokio::pin!(idle_deadline);
 
         loop {
             tokio::select! {
@@ -273,16 +285,31 @@ impl AgentHarness for AgyStreamJsonHarness {
                     let _ = stderr_task.await;
                     return Err(HarnessError::Cancelled);
                 }
-                _ = &mut deadline => {
+                _ = &mut overall_deadline => {
                     kill_process_group_and_reap(&mut child).await;
                     let _ = stderr_task.await;
-                    return Err(HarnessError::TimedOut(req.timeout_secs));
+                    return Err(HarnessError::TimedOut(overall_secs));
+                }
+                _ = &mut idle_deadline => {
+                    kill_process_group_and_reap(&mut child).await;
+                    let _ = stderr_task.await;
+                    return Err(HarnessError::IdleTimedOut {
+                        idle_secs,
+                        elapsed_secs: started.elapsed().as_secs(),
+                    });
                 }
                 line_res = reader.next_line() => {
                     match line_res? {
                         Some(line) => {
                             let trimmed = line.trim();
-                            if trimmed.is_empty() || !trimmed.starts_with('{') {
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            // Any stream output from agy resets the no-progress idle timer.
+                            idle_deadline
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + Duration::from_secs(idle_secs));
+                            if !trimmed.starts_with('{') {
                                 continue;
                             }
                             if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
@@ -404,11 +431,18 @@ async fn handle_agy_event(
                 let step_type = su.get("step_type").and_then(|v| v.as_str()).unwrap_or("");
                 if step_type == "tool" {
                     let state = su.get("state").and_then(|v| v.as_str()).unwrap_or("");
+                    let name = su
+                        .get("tool_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("tool");
+                    if state == "ACTIVE" || state == "RUNNING" {
+                        let _ = tx
+                            .send(HarnessEvent::Status {
+                                message: format!("running {name}"),
+                            })
+                            .await;
+                    }
                     if matches!(state, "ERROR" | "FAILED" | "CANCELED" | "CANCELLED") {
-                        let name = su
-                            .get("tool_name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("tool");
                         let detail = su
                             .get("tool_info")
                             .and_then(|t| t.get("error"))
@@ -674,8 +708,13 @@ impl AgentHarness for AgyAcpHarness {
         let mut session_id: Option<String> = None;
         let mut prompt_sent = false;
         let mut accumulated = String::new();
-        let deadline = tokio::time::sleep(Duration::from_secs(req.timeout_secs.max(15)));
-        tokio::pin!(deadline);
+        let started = tokio::time::Instant::now();
+        let overall_secs = req.timeout_secs.max(1);
+        let idle_secs = req.idle_timeout_secs.unwrap_or(overall_secs).max(1);
+        let overall_deadline = tokio::time::sleep(Duration::from_secs(overall_secs));
+        let idle_deadline = tokio::time::sleep(Duration::from_secs(idle_secs));
+        tokio::pin!(overall_deadline);
+        tokio::pin!(idle_deadline);
 
         loop {
             tokio::select! {
@@ -684,13 +723,24 @@ impl AgentHarness for AgyAcpHarness {
                     kill_process_group_and_reap(&mut child).await;
                     return Err(HarnessError::Cancelled);
                 }
-                _ = &mut deadline => {
+                _ = &mut overall_deadline => {
                     kill_process_group_and_reap(&mut child).await;
-                    return Err(HarnessError::TimedOut(req.timeout_secs));
+                    return Err(HarnessError::TimedOut(overall_secs));
+                }
+                _ = &mut idle_deadline => {
+                    kill_process_group_and_reap(&mut child).await;
+                    return Err(HarnessError::IdleTimedOut {
+                        idle_secs,
+                        elapsed_secs: started.elapsed().as_secs(),
+                    });
                 }
                 line_res = lines.next_line() => {
                     let Some(line) = line_res? else { break; };
                     let trimmed = line.trim();
+                    if trimmed.is_empty() { continue; }
+                    idle_deadline
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + Duration::from_secs(idle_secs));
                     if !trimmed.starts_with('{') { continue; }
                     let Ok(val) = serde_json::from_str::<Value>(trimmed) else { continue; };
 
@@ -803,12 +853,14 @@ mod tests {
             tier: ModelTier::T1Balanced,
             system_prompt: "sys".into(),
             compiled_prompt: "compiled".into(),
+            resumed_prompt: None,
             user_message: "hello".into(),
             attachments: Vec::new(),
             external_conversation_id: None,
             model_override: None,
             effort_override: None,
             timeout_secs: 30,
+            idle_timeout_secs: None,
             scratch_cwd: PathBuf::from("/tmp"),
             capability_mask: meridian_types::CapabilityMask::READ_ONLY,
         };
@@ -880,6 +932,7 @@ mod tests {
             tier: ModelTier::T1Balanced,
             system_prompt: "sys".into(),
             compiled_prompt: "Describe this screenshot".into(),
+            resumed_prompt: None,
             user_message: "Describe this screenshot".into(),
             attachments: vec![
                 HarnessAttachment {
@@ -897,6 +950,7 @@ mod tests {
             model_override: None,
             effort_override: None,
             timeout_secs: 30,
+            idle_timeout_secs: None,
             scratch_cwd: PathBuf::from("/tmp"),
             capability_mask: meridian_types::CapabilityMask::READ_ONLY,
         };
@@ -988,12 +1042,14 @@ printf '%s
             compiled_prompt: "Memory: Never use --dangerously-skip-permissions with agy.
 User: What is status?"
                 .into(),
+            resumed_prompt: None,
             user_message: "Explain why we never use --dangerously-skip-permissions".into(),
             attachments: vec![],
             external_conversation_id: None,
             model_override: None,
             effort_override: None,
             timeout_secs: 30,
+            idle_timeout_secs: None,
             scratch_cwd: dir.path().to_path_buf(),
             capability_mask: meridian_types::CapabilityMask::READ_ONLY,
         };
@@ -1028,12 +1084,14 @@ User: What is status?"
             tier: ModelTier::T1Balanced,
             system_prompt: "sys".into(),
             compiled_prompt: "What's status with oscilar offboarding stuff on myself".into(),
+            resumed_prompt: None,
             user_message: "What's status with oscilar offboarding stuff on myself".into(),
             attachments: vec![],
             external_conversation_id: None,
             model_override: None,
             effort_override: None,
             timeout_secs: 30,
+            idle_timeout_secs: None,
             scratch_cwd: cwd.to_path_buf(),
             capability_mask: meridian_types::CapabilityMask::READ_ONLY,
         }

@@ -106,6 +106,9 @@ pub fn export_turn_tape(
             let matches_turn = match &ev.payload {
                 EventPayload::UserMessageReceived { turn_id, .. }
                 | EventPayload::TurnStateChanged { turn_id, .. }
+                | EventPayload::TurnBackgrounded { turn_id, .. }
+                | EventPayload::TurnProcessLinked { turn_id, .. }
+                | EventPayload::SystemNoticeRecorded { turn_id, .. }
                 | EventPayload::SteeringInjected { turn_id, .. }
                 | EventPayload::ContextCompiled { turn_id, .. }
                 | EventPayload::AssistantMessageCompleted { turn_id, .. }

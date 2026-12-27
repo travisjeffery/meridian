@@ -40,11 +40,12 @@ pub use decision::{
     parse_quartermaster_task_decision,
 };
 pub use directives::{
-    DirectiveError, MAX_CONTINUATIONS_PER_TURN, MAX_DIRECTIVES_PER_TURN, MAX_QM_ANSWER_TEXT_CHARS,
-    ModelDirective, ParsedModelReply, QuartermasterAction, QuartermasterDecisionAnswerRequest,
-    QuartermasterDecisionListRequest, QuartermasterDispatchRequest, QuartermasterNoteRequest,
-    QuartermasterTaskRequest, QuartermasterTaskStatus, QuartermasterTasksRequest,
-    StagedQuartermasterDispatch, is_qm_slash_command, parse_model_directives,
+    BackgroundWorkClassification, DirectiveError, MAX_CONTINUATIONS_PER_TURN,
+    MAX_DIRECTIVES_PER_TURN, MAX_QM_ANSWER_TEXT_CHARS, ModelDirective, ParsedModelReply,
+    QuartermasterAction, QuartermasterDecisionAnswerRequest, QuartermasterDecisionListRequest,
+    QuartermasterDispatchRequest, QuartermasterNoteRequest, QuartermasterTaskRequest,
+    QuartermasterTaskStatus, QuartermasterTasksRequest, StagedQuartermasterDispatch,
+    classify_multi_step_background_request, is_qm_slash_command, parse_model_directives,
     parse_qm_slash_command, render_directive_protocol_block, strip_model_directives,
     validate_actor, validate_agent, validate_candidates, validate_decision_id, validate_limit,
     validate_model, validate_qm_text, validate_repo, validate_task_id, validate_ttl, validate_via,
@@ -299,6 +300,12 @@ pub struct TurnRecord {
     pub steering_directives: Vec<String>,
     pub last_event_id: Option<EventId>,
     pub reason: Option<String>,
+    #[serde(default)]
+    pub backgrounded: bool,
+    #[serde(default)]
+    pub backgrounded_at_ms: Option<TimestampMs>,
+    #[serde(default)]
+    pub worker_pgid: Option<i64>,
     pub started_at_ms: TimestampMs,
     pub updated_at_ms: TimestampMs,
 }
@@ -664,6 +671,26 @@ pub enum KernelInput {
         turn_id: TurnId,
         reason: String,
     },
+    /// Promotes an active turn to background execution and posts a visible in-thread status notice.
+    PromoteTurnToBackground {
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        reason: String,
+        notice_text: String,
+    },
+    /// Links an active turn's spawned harness process group ID so crash recovery can reap orphans.
+    LinkTurnProcess {
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        pgid: i64,
+    },
+    /// Records an inline system status notice (role = "system") attached to a specific turn.
+    RecordTurnSystemNotice {
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        text: String,
+        notice_kind: String,
+    },
     RequestToolCall {
         thread_id: ThreadId,
         turn_id: TurnId,
@@ -1016,7 +1043,9 @@ pub enum Effect {
         tier: ModelTier,
         external_conversation_id: Option<String>,
         compiled_prompt: String,
+        tier0_system: String,
         user_message: String,
+        planned_auto_skills: Vec<String>,
         prefix_hash_t0: CasHash,
         prefix_hash_t1: CasHash,
         prefix_hash_t2: CasHash,
@@ -1316,39 +1345,25 @@ impl Kernel {
                     },
                 )?;
 
-                let mut last_evt = msg_evt;
-                for raw_sid in &context.auto_load_skills {
-                    let clean_sid = raw_sid.trim();
-                    if clean_sid.is_empty() {
-                        continue;
-                    }
-                    let already_loaded = state
-                        .threads
-                        .get(&thread_id)
-                        .map(|t| t.mounted_skills.iter().any(|s| s == clean_sid))
-                        .unwrap_or(false);
-                    if !already_loaded {
-                        last_evt = emit(
-                            state,
-                            &mut out,
-                            Some(thread_id),
-                            trace_id,
-                            smallvec![last_evt],
-                            now_ms,
-                            EventActor::System,
-                            EventPayload::SkillLoaded {
-                                turn_id: Some(turn_id),
-                                skill_id: clean_sid.to_string(),
-                                reason: Some("auto".to_string()),
-                            },
-                        )?;
-                    }
-                }
+                let last_evt = msg_evt;
+                let planned_auto_skills: Vec<String> = context
+                    .auto_load_skills
+                    .iter()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect();
                 let thread = state
                     .threads
                     .get(&thread_id)
                     .ok_or(KernelError::ThreadNotFound(thread_id))?
                     .clone();
+                let mut effective_loaded_skills = thread.mounted_skills.clone();
+                for sid in &planned_auto_skills {
+                    if !effective_loaded_skills.iter().any(|s| s == sid) {
+                        effective_loaded_skills.push(sid.clone());
+                    }
+                }
 
                 let fsm_planning = fsm_queued.dispatch();
                 let plan_evt = emit(
@@ -1383,7 +1398,9 @@ impl Kernel {
                     .map(|msgs| {
                         msgs.iter()
                             .filter(|m| {
-                                m.message_id != message_id && m.stream_seq > compacted_up_to
+                                m.message_id != message_id
+                                    && m.stream_seq > compacted_up_to
+                                    && m.role != "system"
                             })
                             .map(|m| HistoryEntry {
                                 role: m.role.clone(),
@@ -1400,7 +1417,7 @@ impl Kernel {
                     pinned_profile_claims: &context.pinned_profile_claims,
                     mounted_tools: &thread.mounted_tools,
                     mounted_tool_schemas: context.mounted_tool_schemas.as_deref(),
-                    loaded_skills: &thread.mounted_skills,
+                    loaded_skills: &effective_loaded_skills,
                     loaded_skill_docs: context.loaded_skill_docs.as_deref(),
                     latest_compaction: latest_compaction.as_ref(),
                     history: &history,
@@ -1473,7 +1490,9 @@ impl Kernel {
                     tier: thread.default_tier,
                     external_conversation_id: thread.external_conversation_id,
                     compiled_prompt: compiled.full_prompt,
+                    tier0_system: compiled.tier0_system,
                     user_message: text,
+                    planned_auto_skills,
                     prefix_hash_t0: compiled.prefix_hash_t0,
                     prefix_hash_t1: compiled.prefix_hash_t1,
                     prefix_hash_t2: compiled.prefix_hash_t2,
@@ -1885,11 +1904,140 @@ impl Kernel {
                     now_ms,
                     &reason,
                 )?;
+                if turn.backgrounded {
+                    let notice_id = state.rng.next_message_id(now_ms);
+                    emit(
+                        state,
+                        &mut out,
+                        Some(thread_id),
+                        turn.trace_id,
+                        smallvec![cancel_evt],
+                        now_ms,
+                        EventActor::System,
+                        EventPayload::SystemNoticeRecorded {
+                            turn_id,
+                            message_id: notice_id,
+                            text: format!("Background turn cancelled ({reason})."),
+                            notice_kind: "background_cancelled".to_string(),
+                        },
+                    )?;
+                }
                 out.effects.push(Effect::CancelScope {
                     thread_id,
                     turn_id,
                     reason,
                 });
+            }
+
+            KernelInput::PromoteTurnToBackground {
+                thread_id,
+                turn_id,
+                reason,
+                notice_text,
+            } => {
+                let turn = state
+                    .turns
+                    .get(&turn_id)
+                    .ok_or(KernelError::TurnNotFound(turn_id))?
+                    .clone();
+                if turn.thread_id != thread_id || turn.state.is_terminal() || turn.backgrounded {
+                    return Ok(out);
+                }
+                let parents: SmallVec<[EventId; 2]> = turn.last_event_id.into_iter().collect();
+                let bg_evt = emit(
+                    state,
+                    &mut out,
+                    Some(thread_id),
+                    turn.trace_id,
+                    parents,
+                    now_ms,
+                    EventActor::Orchestrator { turn_id },
+                    EventPayload::TurnBackgrounded { turn_id, reason },
+                )?;
+                if !notice_text.trim().is_empty() {
+                    let message_id = state.rng.next_message_id(now_ms);
+                    emit(
+                        state,
+                        &mut out,
+                        Some(thread_id),
+                        turn.trace_id,
+                        smallvec![bg_evt],
+                        now_ms,
+                        EventActor::System,
+                        EventPayload::SystemNoticeRecorded {
+                            turn_id,
+                            message_id,
+                            text: notice_text,
+                            notice_kind: "background_promoted".to_string(),
+                        },
+                    )?;
+                }
+            }
+
+            KernelInput::LinkTurnProcess {
+                thread_id,
+                turn_id,
+                pgid,
+            } => {
+                let turn = state
+                    .turns
+                    .get(&turn_id)
+                    .ok_or(KernelError::TurnNotFound(turn_id))?
+                    .clone();
+                if turn.thread_id != thread_id || turn.state.is_terminal() || pgid <= 0 {
+                    return Ok(out);
+                }
+                let parents: SmallVec<[EventId; 2]> = turn.last_event_id.into_iter().collect();
+                emit(
+                    state,
+                    &mut out,
+                    Some(thread_id),
+                    turn.trace_id,
+                    parents,
+                    now_ms,
+                    EventActor::Orchestrator { turn_id },
+                    EventPayload::TurnProcessLinked { turn_id, pgid },
+                )?;
+            }
+
+            KernelInput::RecordTurnSystemNotice {
+                thread_id,
+                turn_id,
+                text,
+                notice_kind,
+            } => {
+                if text.trim().is_empty() {
+                    return Ok(out);
+                }
+                let turn = state
+                    .turns
+                    .get(&turn_id)
+                    .ok_or(KernelError::TurnNotFound(turn_id))?
+                    .clone();
+                if turn.thread_id != thread_id {
+                    return Err(KernelError::TurnNotFound(turn_id));
+                }
+                let parents: SmallVec<[EventId; 2]> = turn
+                    .last_event_id
+                    .or_else(|| state.threads.get(&thread_id).and_then(|t| t.last_event_id))
+                    .into_iter()
+                    .collect();
+                let message_id = state.rng.next_message_id(now_ms);
+                emit(
+                    state,
+                    &mut out,
+                    Some(thread_id),
+                    turn.trace_id,
+                    parents,
+                    now_ms,
+                    EventActor::System,
+                    EventPayload::SystemNoticeRecorded {
+                        turn_id,
+                        message_id,
+                        text,
+                        notice_kind,
+                    },
+                )?;
             }
 
             KernelInput::RequestToolCall {
@@ -2185,7 +2333,7 @@ impl Kernel {
                         .get(&thread_id)
                         .map(|msgs| {
                             msgs.iter()
-                                .filter(|m| m.stream_seq > compacted_up_to)
+                                .filter(|m| m.stream_seq > compacted_up_to && m.role != "system")
                                 .map(|m| HistoryEntry {
                                     role: m.role.clone(),
                                     content: m.content_text.clone(),
@@ -2236,7 +2384,9 @@ impl Kernel {
                         tier: thread.default_tier,
                         external_conversation_id: thread.external_conversation_id,
                         compiled_prompt: compiled.full_prompt,
+                        tier0_system: compiled.tier0_system,
                         user_message: tool_summary,
+                        planned_auto_skills: Vec::new(),
                         prefix_hash_t0: compiled.prefix_hash_t0,
                         prefix_hash_t1: compiled.prefix_hash_t1,
                         prefix_hash_t2: compiled.prefix_hash_t2,
@@ -5120,7 +5270,8 @@ impl Kernel {
                 if clean.is_empty() {
                     return Err(KernelError::InvalidInput("skill_id cannot be empty".into()));
                 }
-                if !thread.mounted_skills.iter().any(|s| s == &clean) {
+                let is_update = reason.as_deref() == Some("updated");
+                if is_update || !thread.mounted_skills.iter().any(|s| s == &clean) {
                     let trace_id = turn_id
                         .and_then(|tid| state.turns.get(&tid).map(|t| t.trace_id))
                         .unwrap_or_else(|| state.rng.next_trace_id(now_ms));
@@ -5599,6 +5750,27 @@ impl Kernel {
                             reason: Some("daemon_restarted".to_string()),
                         },
                     )?;
+                    let notice_id = state.rng.next_message_id(now_ms);
+                    let notice_text = if turn.backgrounded {
+                        "Background turn interrupted: meridiand restarted while work was still running. Send your message again to resume or retry."
+                    } else {
+                        "Turn interrupted: meridiand restarted while this turn was in progress. Send your message again to retry."
+                    };
+                    emit(
+                        state,
+                        &mut out,
+                        Some(turn.thread_id),
+                        turn.trace_id,
+                        smallvec![evt],
+                        now_ms,
+                        EventActor::System,
+                        EventPayload::SystemNoticeRecorded {
+                            turn_id: turn.turn_id,
+                            message_id: notice_id,
+                            text: notice_text.to_string(),
+                            notice_kind: "daemon_restart".to_string(),
+                        },
+                    )?;
                     cancel_active_tools(
                         state,
                         &mut out,
@@ -5840,6 +6012,9 @@ impl Kernel {
                         steering_directives: Vec::new(),
                         last_event_id: Some(event.event_id),
                         reason: None,
+                        backgrounded: false,
+                        backgrounded_at_ms: None,
+                        worker_pgid: None,
                         started_at_ms: event.occurred_at_ms,
                         updated_at_ms: event.occurred_at_ms,
                     },
@@ -5895,6 +6070,54 @@ impl Kernel {
                         }
                     }
                 }
+            }
+
+            EventPayload::TurnBackgrounded { turn_id, .. } => {
+                if let Some(turn) = state.turns.get_mut(turn_id) {
+                    turn.backgrounded = true;
+                    turn.backgrounded_at_ms = Some(event.occurred_at_ms);
+                    turn.last_event_id = Some(event.event_id);
+                    turn.updated_at_ms = event.occurred_at_ms;
+                }
+            }
+
+            EventPayload::TurnProcessLinked { turn_id, pgid } => {
+                if let Some(turn) = state.turns.get_mut(turn_id) {
+                    turn.worker_pgid = Some(*pgid);
+                    turn.last_event_id = Some(event.event_id);
+                    turn.updated_at_ms = event.occurred_at_ms;
+                }
+            }
+
+            EventPayload::SystemNoticeRecorded {
+                turn_id,
+                message_id,
+                text,
+                notice_kind,
+            } => {
+                let thread_id = event.thread_id.ok_or_else(|| {
+                    KernelError::InvalidInput("SystemNoticeRecorded missing thread_id".into())
+                })?;
+                if let Some(turn) = state.turns.get_mut(turn_id) {
+                    turn.last_event_id = Some(event.event_id);
+                    turn.updated_at_ms = event.occurred_at_ms;
+                }
+                state
+                    .messages
+                    .entry(thread_id)
+                    .or_default()
+                    .push(MessageRecord {
+                        message_id: *message_id,
+                        thread_id,
+                        turn_id: *turn_id,
+                        role: "system".to_string(),
+                        content_text: text.clone(),
+                        content_cas_hash: None,
+                        harness_kind: None,
+                        model: Some(format!("system:{notice_kind}")),
+                        stream_seq: event.stream_seq.unwrap_or(0),
+                        created_at_ms: event.occurred_at_ms,
+                    });
             }
 
             EventPayload::SteeringInjected {

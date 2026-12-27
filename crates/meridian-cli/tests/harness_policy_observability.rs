@@ -11,10 +11,10 @@ fn mrd_doctor_reports_harness_execution_policy_modes_and_rejects_invalid_mode() 
     std::fs::create_dir_all(&data_dir).unwrap();
     let mrd_bin = env!("CARGO_BIN_EXE_mrd");
 
-    // 1. Default config (without execution_mode) -> strict, status ok
-    let cfg_strict = tmp.path().join("strict.toml");
+    // 1. Default config (without execution_mode) -> unsandboxed chat/background, strict critic, status ok
+    let cfg_default = tmp.path().join("default.toml");
     std::fs::write(
-        &cfg_strict,
+        &cfg_default,
         format!(
             "data_dir = \"{}\"\n[mcp]\ntoken_path = \"{}\"\n[quartermaster]\nenabled = false\n",
             data_dir.display(),
@@ -23,9 +23,14 @@ fn mrd_doctor_reports_harness_execution_policy_modes_and_rejects_invalid_mode() 
     )
     .unwrap();
     let out = Command::new(mrd_bin)
-        .args(["--config", cfg_strict.to_str().unwrap(), "doctor", "--json"])
+        .args([
+            "--config",
+            cfg_default.to_str().unwrap(),
+            "doctor",
+            "--json",
+        ])
         .output()
-        .expect("run mrd doctor strict");
+        .expect("run mrd doctor default");
     let report: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
     let check = report["checks"]
         .as_array()
@@ -35,12 +40,13 @@ fn mrd_doctor_reports_harness_execution_policy_modes_and_rejects_invalid_mode() 
         .expect("harness_execution_policy check must exist");
     assert_eq!(check["status"], "ok");
     let detail = check["detail"].as_str().unwrap();
-    assert!(detail.contains("execution_mode=strict"));
-    assert!(detail.contains("background_execution_mode=inherited(strict)"));
+    assert!(detail.contains("execution_mode=unsandboxed"));
+    assert!(detail.contains("background_execution_mode=inherited(unsandboxed)"));
+    assert!(detail.contains("critic_execution_mode=strict"));
     assert!(detail.contains("harness_mcp_disabled=true"));
     assert!(detail.contains("dangerously_skip_permissions=never"));
 
-    // 2. Liberal with unsandboxed background override -> warn (non-fatal), shows both modes
+    // 2. Liberal with unsandboxed background override -> ok, shows both modes and strict critic
     let cfg_liberal = tmp.path().join("liberal.toml");
     std::fs::write(
         &cfg_liberal,
@@ -67,10 +73,11 @@ fn mrd_doctor_reports_harness_execution_policy_modes_and_rejects_invalid_mode() 
         .iter()
         .find(|c| c["check"] == "harness_execution_policy")
         .expect("harness_execution_policy check must exist");
-    assert_eq!(check2["status"], "warn");
+    assert_eq!(check2["status"], "ok");
     let detail2 = check2["detail"].as_str().unwrap();
     assert!(detail2.contains("execution_mode=liberal"));
     assert!(detail2.contains("background_execution_mode=override(unsandboxed)"));
+    assert!(detail2.contains("critic_execution_mode=strict"));
 
     // 3. Invalid execution_mode -> fail with clear error
     let cfg_bad = tmp.path().join("bad.toml");
