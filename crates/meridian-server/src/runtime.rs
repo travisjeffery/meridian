@@ -283,6 +283,7 @@ pub struct RuntimeHandle {
     atlas: AtlasServices,
     scrubber: Arc<SecretScrubber>,
     config: Arc<MeridianConfig>,
+    root_cancel: CancellationToken,
 }
 
 impl RuntimeHandle {
@@ -292,10 +293,17 @@ impl RuntimeHandle {
         mcp: McpMuxClient,
         scrubber: Arc<SecretScrubber>,
     ) -> Result<Self, RuntimeError> {
-        let harness_router = HarnessRouter::from_config_with_proactive(
+        let listen = config.server.listen_addr.trim();
+        let meridian_url = if listen.starts_with("http://") || listen.starts_with("https://") {
+            listen.to_string()
+        } else {
+            format!("http://{listen}")
+        };
+        let harness_router = HarnessRouter::from_config_with_proactive_and_url(
             &config.harness,
             &config.proactive,
             scrubber.clone(),
+            Some(meridian_url),
         );
         Self::spawn_with_harness_router(config, storage, mcp, harness_router, scrubber)
     }
@@ -357,6 +365,7 @@ impl RuntimeHandle {
         );
 
         let boot_epoch = Ulid::new().to_string();
+        let root_cancel = CancellationToken::new();
 
         let handle = Self {
             control_tx: control_tx.clone(),
@@ -373,6 +382,7 @@ impl RuntimeHandle {
             atlas: atlas.clone(),
             scrubber: scrubber.clone(),
             config: config_arc.clone(),
+            root_cancel: root_cancel.clone(),
         };
 
         let actor = RuntimeActor {
@@ -393,7 +403,7 @@ impl RuntimeHandle {
             data_rx,
             data_tx,
             stream_tx,
-            root_cancel: CancellationToken::new(),
+            root_cancel,
             scopes: HashMap::new(),
             turn_attachments: HashMap::new(),
             pending_standalone_tools: HashMap::new(),
@@ -403,6 +413,10 @@ impl RuntimeHandle {
 
         tokio::spawn(actor.run());
         Ok(handle)
+    }
+
+    pub fn shutdown_token(&self) -> CancellationToken {
+        self.root_cancel.clone()
     }
 
     pub fn atlas(&self) -> &AtlasServices {
@@ -2030,6 +2044,7 @@ impl RuntimeHandle {
     }
 
     pub async fn shutdown(&self) {
+        self.root_cancel.cancel();
         let (tx, rx) = oneshot::channel();
         if self
             .control_tx

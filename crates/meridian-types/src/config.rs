@@ -447,6 +447,18 @@ impl MeridianConfig {
         self.watches.validate()?;
         self.effective_watches_config().validate()?;
         self.media.validate()?;
+        let chat_agy = self.resolve_chat_agy_model();
+        validate_agy_model_effort(
+            "[harness]",
+            chat_agy.agy_model.as_deref(),
+            chat_agy.agy_effort.as_deref(),
+        )?;
+        let proactive_agy = self.resolve_proactive_agy_model();
+        validate_agy_model_effort(
+            "[proactive]",
+            proactive_agy.agy_model.as_deref(),
+            proactive_agy.agy_effort.as_deref(),
+        )?;
         if !self.server.listen_addr.starts_with("127.0.0.1:")
             && !self.server.listen_addr.starts_with("[::1]:")
             && !self.server.listen_addr.starts_with("localhost:")
@@ -661,6 +673,10 @@ pub struct HarnessConfig {
     /// `chat`, `background`, `subagent`, `llm_step`, `critic`).
     #[serde(default)]
     pub roles: BTreeMap<String, HarnessPolicyOverride>,
+    /// Explicitly register the mock harness in available_harnesses (defaults to false in prod;
+    /// mock is always registered when primary = mock or fallback = mock).
+    #[serde(default)]
+    pub enable_mock: bool,
 }
 
 impl Default for HarnessConfig {
@@ -685,6 +701,7 @@ impl Default for HarnessConfig {
             inherit_env: Vec::new(),
             background: None,
             roles: BTreeMap::new(),
+            enable_mock: false,
         }
     }
 }
@@ -2154,6 +2171,30 @@ fn default_tts_http_model() -> String {
     "tts-1".to_string()
 }
 
+/// Validates that an agy --model effort suffix (-low, -medium, -high, -xhigh)
+/// does not conflict with an explicit --effort value. agy exits with status 1 on mismatch.
+pub fn validate_agy_model_effort(
+    scope: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Result<(), ConfigError> {
+    let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let Some(e) = effort.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let lower_m = m.to_ascii_lowercase();
+    for suffix in ["low", "medium", "high", "xhigh"] {
+        if lower_m.ends_with(&format!("-{suffix}")) && !e.eq_ignore_ascii_case(suffix) {
+            return Err(ConfigError::Invalid(format!(
+                "{scope}: agy_model '{m}' implies effort '{suffix}', which conflicts with agy_effort '{e}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2455,7 +2496,7 @@ mod tests {
         let cfg_partial: MeridianConfig = serde_json::from_str(
             r#"{
                 "harness": {
-                    "agy_model": "gemini-4-neon-xhigh",
+                    "agy_model": "gemini-4-neon-high",
                     "agy_effort": "high"
                 },
                 "proactive": {
@@ -2658,5 +2699,61 @@ mod tests {
             },
         );
         assert!(cfg.validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod agy_model_effort_tests {
+    use super::*;
+
+    #[test]
+    fn valid_agy_model_and_effort_pairs_pass() {
+        assert!(
+            validate_agy_model_effort("[harness]", Some("gemini-4-neon-xhigh"), Some("xhigh"))
+                .is_ok()
+        );
+        assert!(
+            validate_agy_model_effort("[proactive]", Some("gemini-helium-medium"), Some("medium"))
+                .is_ok()
+        );
+        assert!(
+            validate_agy_model_effort("[harness]", Some("gemini-4-neon"), Some("high")).is_ok()
+        );
+        assert!(validate_agy_model_effort("[harness]", Some("gemini-4-neon-high"), None).is_ok());
+        assert!(validate_agy_model_effort("[harness]", None, Some("low")).is_ok());
+    }
+
+    #[test]
+    fn mismatched_agy_model_and_effort_pairs_fail_validation() {
+        let mut cfg = MeridianConfig::default();
+        cfg.harness.agy_model = Some("gemini-4-neon-xhigh".into());
+        cfg.harness.agy_effort = Some("medium".into());
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("[harness]") && err.contains("conflicts"),
+            "unexpected err: {err}"
+        );
+
+        let mut cfg2 = MeridianConfig::default();
+        cfg2.harness.agy_model = Some("gemini-4-neon-xhigh".into());
+        cfg2.harness.agy_effort = Some("xhigh".into());
+        cfg2.proactive.agy_model = Some("gemini-helium-medium".into());
+        cfg2.proactive.agy_effort = Some("high".into());
+        let err2 = cfg2.validate().unwrap_err().to_string();
+        assert!(
+            err2.contains("[proactive]") && err2.contains("conflicts"),
+            "unexpected err: {err2}"
+        );
+
+        let mut cfg3 = MeridianConfig::default();
+        cfg3.harness.agy_model = Some("gemini-4-neon-xhigh".into());
+        cfg3.harness.agy_effort = Some("xhigh".into());
+        cfg3.proactive.agy_model = Some("gemini-helium-medium".into());
+        cfg3.proactive.agy_effort = None;
+        let err3 = cfg3.validate().unwrap_err().to_string();
+        assert!(
+            err3.contains("[proactive]") && err3.contains("conflicts"),
+            "unexpected err: {err3}"
+        );
     }
 }

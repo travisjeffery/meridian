@@ -18,6 +18,7 @@ pub const ALLOWED_SUBPROCESS_ENV_VARS: &[&str] = &[
     "XDG_CACHE_HOME",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
+    "MERIDIAN_URL",
 ];
 
 /// Retained for explicit documentation & assertions of forbidden env vars.
@@ -65,6 +66,17 @@ pub fn apply_isolated_env_with_extra(cmd: &mut Command, extra_vars: &[String]) {
         }
     }
     cmd.env("MERIDIAN_ISOLATED_WORKER", "1");
+}
+
+pub fn apply_isolated_env_with_extra_and_url(
+    cmd: &mut Command,
+    extra_vars: &[String],
+    meridian_url: Option<&str>,
+) {
+    apply_isolated_env_with_extra(cmd, extra_vars);
+    if let Some(url) = meridian_url.map(str::trim).filter(|u| !u.is_empty()) {
+        cmd.env("MERIDIAN_URL", url);
+    }
 }
 
 /// Terminates a child process group cleanly: SIGINT -> wait up to 2000ms -> SIGKILL on `-pgid`,

@@ -40,6 +40,7 @@ TimeoutStopSec=15
 KillMode=control-group
 
 Environment=RUST_LOG=info
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:%h/.blood/bin:%h/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=XDG_DATA_HOME=%h/.local/share
 Environment=XDG_CONFIG_HOME=%h/.config
 Environment=XDG_STATE_HOME=%h/.local/state
@@ -59,11 +60,11 @@ ProtectClock=yes
 LockPersonality=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
-# agy's --sandbox creates user, mount, pid, and uts namespaces. RestrictNamespaces=yes makes
-# that fail with EPERM ("Terminal sandbox unavailable"), so proceed-in-sandbox treats every
-# command as unsandboxed and headless print mode soft-denies it, cancelling the turn with an
-# empty reply. Allow only the namespace types the agy sandbox needs; the rest stay restricted.
-RestrictNamespaces=user mnt pid uts
+# agy's --sandbox creates user, mount, pid, uts, and net namespaces. RestrictNamespaces=yes
+# (or omitting net) makes sandboxed exec fail with EPERM ("Terminal sandbox unavailable" or
+# "fork/exec /usr/bin/agy: operation not permitted"), causing headless soft-denial or unsandboxed
+# retries. Allow only the namespace types the agy sandbox needs; the rest stay restricted.
+RestrictNamespaces=user mnt pid uts net
 # ProtectKernelTunables, ProtectKernelLogs, and ProtectHostname each make /proc (or parts of
 # it) read-only or add bind mounts that stop agy's sandbox from mounting /proc inside its
 # namespaces ("Terminal sandbox unavailable: mount proc: operation not permitted"), which

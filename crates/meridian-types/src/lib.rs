@@ -172,3 +172,5 @@ impl Default for HarnessKind {
         Self::AgyStreamJson
     }
 }
+
+pub use config::validate_agy_model_effort;
