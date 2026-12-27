@@ -162,7 +162,8 @@
           targetPill: formatTargetPill(note),
           ts: formatAlertTimestamp(note),
           stateNow,
-          activeCard: stateNow === 'open' || stateNow === 'acknowledged',
+          activeCard:
+            (stateNow === 'open' || stateNow === 'acknowledged') && !decision.followup,
           occCount: note.occurrence_count ?? 1,
           isBusy: alertBusyId === note.notification_id,
           cardError: alertErrors[note.notification_id] ?? null,
@@ -492,7 +493,30 @@
     }
   }
 
+
+  async function handleFollowupApproval(note: NotificationRecord, decision: DecisionCardPayload, approve: boolean) {
+    const fu = decision.followup;
+    if (!fu?.intent_id || !fu.payload_blake3 || fu.revision == null) return;
+    alertBusyId = note.notification_id;
+    feedback = null;
+    try {
+      if (approve) {
+        await approveIntent(fu.intent_id, fu.payload_blake3, fu.revision);
+        feedback = { tone: 'ok', text: 'Dispatch approved for ' + fu.task_id + '. A worker will carry out your answer.' };
+      } else {
+        await rejectIntent(fu.intent_id, 'Declined from Decision Inbox follow-up');
+        feedback = { tone: 'ok', text: 'Dispatch declined for ' + fu.task_id + '. Your answer stays saved on the task.' };
+      }
+      await onRefresh();
+    } catch (e) {
+      setAlertError(note.notification_id, e instanceof Error ? e.message : String(e));
+    } finally {
+      alertBusyId = null;
+    }
+  }
+
   async function handleDispatchFromAlert(note: NotificationRecord) {
+
     if (note.target_kind !== 'quartermaster' || !note.target_id) return;
     alertBusyId = note.notification_id;
     overflowMenuId = null;
@@ -1551,6 +1575,8 @@
               onRetryDelivery={() => void handleRetryDecisionDelivery(card.note, card.decision)}
               onOpenInChat={() => void handleOpenAlertInChat(card.note)}
               onDispatch={() => void handleDispatchFromAlert(card.note)}
+              onApproveFollowup={() => void handleFollowupApproval(card.note, card.decision, true)}
+              onRejectFollowup={() => void handleFollowupApproval(card.note, card.decision, false)}
               onSnooze={(preset) => void handleSnoozeAlert(card.note, preset)}
               onDismiss={() => void handleTriageAlert(card.note, 'dismiss')}
               onReopen={() => void handleTriageAlert(card.note, 'reopen')}

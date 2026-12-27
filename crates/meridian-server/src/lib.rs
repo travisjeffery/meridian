@@ -1,4 +1,5 @@
 pub mod decision;
+mod decision_followup;
 pub mod media;
 pub mod quartermaster;
 pub mod runtime;
@@ -1454,10 +1455,32 @@ async fn list_notifications(
 
     let now_ms = runtime::now_ms();
     let storage = state.runtime.storage();
-    let (items, counts) = match storage.list_notifications_filtered(filter, limit, now_ms) {
+    let (mut items, mut counts) = match storage.list_notifications_filtered(filter, limit, now_ms) {
         Ok(res) => res,
         Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
+    // Answered cards whose follow-up (dispatch approval / worker) is still pending stay visible.
+    if filter == NotificationFilterState::Active {
+        let pending = decision_followup::pending_followup_notification_ids(&state.runtime);
+        if !pending.is_empty()
+            && let Ok((all, _)) =
+                storage.list_notifications_filtered(NotificationFilterState::All, 500, now_ms)
+        {
+            for rec in all {
+                let id = rec.notification_id.to_string();
+                if pending.iter().any(|p| p == &id)
+                    && rec.triage_state == meridian_types::NotificationTriageState::Resolved
+                    && !items
+                        .iter()
+                        .any(|i| i.notification_id == rec.notification_id)
+                {
+                    items.push(rec);
+                    counts.active += 1;
+                    counts.resolved = counts.resolved.saturating_sub(1);
+                }
+            }
+        }
+    }
     let (active_ids, active_targets) = storage.active_watch_lookup().unwrap_or_default();
     let enriched = decision::enrich_notifications_list(
         &state.runtime,

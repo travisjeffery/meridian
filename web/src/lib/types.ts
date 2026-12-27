@@ -1076,6 +1076,21 @@ export interface DecisionReference {
   url?: string | null;
   head_sha?: string | null;
   summary?: string | null;
+  live_state?: string | null;
+  live_head_sha?: string | null;
+  stale_reason?: string | null;
+}
+
+export interface DecisionFollowupView {
+  status: 'awaiting_dispatch_approval' | 'working' | 'worker_attached' | 'answer_saved' | 'failed' | 'done' | string;
+  task_id: string;
+  message: string;
+  answer_text?: string | null;
+  intent_id?: string | null;
+  payload_blake3?: string | null;
+  revision?: number | null;
+  error?: string | null;
+  pending?: boolean;
 }
 
 export interface DecisionChoice {
@@ -1118,6 +1133,7 @@ export interface DecisionCardPayload {
   deriving_options?: boolean;
   already_answered_note?: string | null;
   last_delivery?: DecisionDeliveryRecord | null;
+  followup?: DecisionFollowupView | null;
 }
 
 export interface NotificationMetadata {

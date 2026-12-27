@@ -42,6 +42,8 @@ interface MockDecisionNotification {
       url?: string | null;
       head_sha?: string | null;
       summary?: string | null;
+      live_state?: string | null;
+      stale_reason?: string | null;
     }>;
     options: Array<{
       id: string;
@@ -73,7 +75,7 @@ interface MockDecisionNotification {
   };
 }
 
-async function setupDecisionInboxMocks(page: Page, opts?: { failAnswerOnce?: boolean }) {
+async function setupDecisionInboxMocks(page: Page, opts?: { failAnswerOnce?: boolean; keepFollowup?: boolean }) {
   const now = Date.now();
   let failAnswerRemaining = opts?.failAnswerOnce ? 1 : 0;
   const answerPayloads: Array<{ id: string; body: Record<string, unknown> }> = [];
@@ -209,6 +211,8 @@ async function setupDecisionInboxMocks(page: Page, opts?: { failAnswerOnce?: boo
             url: 'https://github.com/acme/backend/pull/19551',
             head_sha: 'fef88ba27b0cc4cb03366bb8db0546c5f631990c',
             summary: '>400 lines (503), KMS paths, confirmed P2 doc mismatch finding.',
+            live_state: 'merged',
+            stale_reason: 'acme/backend#19551 is already merged',
           },
           {
             label: 'acme/backend#19529',
@@ -431,7 +435,7 @@ async function setupDecisionInboxMocks(page: Page, opts?: { failAnswerOnce?: boo
       return;
     }
 
-    if (item.decision.delivery_mode !== 'chat_fallback' && failAnswerRemaining > 0) {
+    if (String(item.decision.delivery_mode) !== 'chat_fallback' && failAnswerRemaining > 0) {
       failAnswerRemaining -= 1;
       item.decision.last_delivery = {
         status: 'failed',
@@ -522,6 +526,18 @@ async function setupDecisionInboxMocks(page: Page, opts?: { failAnswerOnce?: boo
 
     item.triage_state = 'resolved';
     item.effective_triage_state = 'resolved';
+    if (opts?.keepFollowup && String(item.decision.delivery_mode) !== 'chat_fallback') {
+      (item.decision as { followup?: unknown }).followup = {
+        status: 'awaiting_dispatch_approval',
+        task_id: item.target_id,
+        message: 'Answer saved on ' + item.target_id + '. Waiting for dispatch approval: confirm below to start a worker that carries out your answer.',
+        answer_text: answerText,
+        intent_id: 'intent-followup-1',
+        payload_blake3: 'ab'.repeat(32),
+        revision: 1,
+        pending: true,
+      };
+    }
     item.resolved_at = new Date().toISOString();
     item.decision.last_delivery = {
       status: 'delivered',
@@ -577,7 +593,12 @@ async function setupDecisionInboxMocks(page: Page, opts?: { failAnswerOnce?: boo
     const state = url.searchParams.get('state') ?? 'active';
     const filtered = notifications.filter((n) => {
       if (state === 'all') return true;
-      if (state === 'active') return n.triage_state === 'open' || n.triage_state === 'acknowledged';
+      if (state === 'active')
+        return (
+          n.triage_state === 'open' ||
+          n.triage_state === 'acknowledged' ||
+          Boolean(opts?.keepFollowup && (n.decision as { followup?: { pending?: boolean } }).followup?.pending)
+        );
       if (state === 'snoozed') return n.triage_state === 'snoozed';
       if (state === 'resolved') return n.triage_state === 'resolved' || n.triage_state === 'dismissed';
       return true;
@@ -772,5 +793,43 @@ test('Mobile Decision Inbox (390x844): compact cards, >=44px touch targets, one-
   // Switch to Resolved tab and confirm delivered outcome summary is visible
   await page.getByTestId('alert-filter-resolved').click();
   await expect(page.getByTestId('decision-outcome-banner')).toContainText('Skip and close');
+  await assertZeroHorizontalOverflow(page);
+});
+
+
+test('Answer follow-up stays visible with dispatch approval, and option conditions plus stale PRs show before choosing', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await setupDecisionInboxMocks(page, { keepFollowup: true });
+  let approved = false;
+  await page.route('**/api/v1/approvals/*/approve', async (route) => {
+    approved = true;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ approval: { intent_id: 'intent-followup-1', approval_state: 'approved' } }),
+    });
+  });
+  await page.goto('/');
+  await page.getByTestId('tab-inbox').click();
+
+  const miwc = page.locator('[data-testid="inbox-alert-card"][data-notification-id="01JH000000000000000000D002"]');
+  await expect(miwc.getByTestId('decision-option-1').getByTestId('decision-option-detail')).toContainText('once');
+  await expect(miwc.getByTestId('decision-option-1').getByTestId('decision-option-detail')).toContainText('only if');
+  await expect(miwc.getByTestId('decision-ref-stale')).toContainText('already merged');
+  await assertZeroHorizontalOverflow(page);
+
+  await miwc.getByTestId('decision-option-1').click();
+  const follow = page.getByTestId('decision-followup');
+  await expect(follow).toBeVisible();
+  await expect(follow).toHaveAttribute('data-followup-status', 'awaiting_dispatch_approval');
+  await expect(follow).toContainText('waiting for dispatch approval');
+  const approve = page.getByTestId('decision-followup-approve');
+  await expect(approve).toBeVisible();
+  const box = await approve.boundingBox();
+  expect(box!.height).toBeGreaterThanOrEqual(44);
+  await approve.click();
+  await expect.poll(() => approved).toBe(true);
   await assertZeroHorizontalOverflow(page);
 });

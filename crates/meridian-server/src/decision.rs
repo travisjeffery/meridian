@@ -398,6 +398,17 @@ async fn build_decision_payload_for_notification(
     }
 
     payload.last_delivery = delivery;
+    let followup_pending = crate::decision_followup::followup_view(
+        runtime,
+        &rec.notification_id.to_string(),
+        allow_live_fetch,
+    )
+    .await;
+    if let Some((view, _)) = followup_pending {
+        payload.followup = Some(view);
+    }
+    let github_live = allow_live_fetch || payload.followup.is_some();
+    crate::decision_followup::annotate_github_references(runtime, &mut payload, github_live).await;
     payload
 }
 
@@ -1017,7 +1028,7 @@ pub async fn post_answer_notification(
                     Some(target_ref),
                     option_id,
                     chosen_label,
-                    Some(answer_summary_text),
+                    Some(answer_summary_text.clone()),
                     None,
                 )
                 .await
@@ -1025,6 +1036,16 @@ pub async fn post_answer_notification(
                 Ok(n) => n,
                 Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
             };
+
+            // Only a newly delivered answer arranges follow-up. Replays of earlier answers
+            // (AlreadyDelivered) never reach here, so old answered items are not dispatched.
+            crate::decision_followup::arrange_followup_after_answer(
+                &state.runtime,
+                &updated,
+                &card,
+                &answer_summary_text,
+            )
+            .await;
 
             let counts = storage.get_notification_counts(done_ms).unwrap_or_default();
             let (active_ids, active_targets) = storage.active_watch_lookup().unwrap_or_default();
@@ -1090,7 +1111,7 @@ pub async fn post_answer_notification(
                     Some(target_ref),
                     option_id,
                     chosen_label,
-                    Some(answer_summary_text),
+                    Some(answer_summary_text.clone()),
                     Some(scrubbed_err.clone()),
                 )
                 .await

@@ -37,6 +37,8 @@
     onDismiss: () => void;
     onReopen: () => void;
     onUnwatch: () => void;
+    onApproveFollowup?: () => void;
+    onRejectFollowup?: () => void;
   }
 
   let {
@@ -69,6 +71,8 @@
     onDismiss,
     onReopen,
     onUnwatch,
+    onApproveFollowup,
+    onRejectFollowup,
   }: Props = $props();
 
   let detailsExpanded = $state(false);
@@ -97,9 +101,8 @@
     cardError ??
       (decision.last_delivery?.status === 'failed' ? decision.last_delivery.error ?? null : null),
   );
-  const hiddenOptionDetails = $derived(
-    decision.options.filter((o) => Boolean(o.detail?.trim()) && !optionDetailIsShort(o.detail)),
-  );
+  // Option details, including conditions such as "once" / "only if" / "unless", stay on the option.
+  const hiddenOptionDetails = $derived([] as typeof decision.options);
   const contextLine = $derived.by(() => {
     const title = decision.context_title?.trim();
     if (title) return shortenShas(title);
@@ -472,6 +475,21 @@
                 @{shortSha(ref.head_sha)}
               </span>
             {/if}
+            {#if ref.stale_reason}
+              <span
+                data-testid="decision-ref-stale"
+                class="rounded-md border border-rose-400/60 bg-rose-500/15 px-1.5 py-0.5 text-[10.5px] font-semibold text-rose-100"
+              >
+                {ref.stale_reason}
+              </span>
+            {:else if ref.live_state}
+              <span
+                data-testid="decision-ref-live"
+                class="rounded-md border border-slate-700 px-1.5 py-0.5 text-[10.5px] text-slate-300"
+              >
+                {ref.live_state}
+              </span>
+            {/if}
           </li>
         {/each}
       </ul>
@@ -556,7 +574,70 @@
       </div>
     {/if}
 
+
+    {#if decision.followup}
+      <div
+        data-testid="decision-followup"
+        data-followup-status={decision.followup.status}
+        class="rounded-xl border px-3 py-2.5 space-y-2 {decision.followup.status === 'awaiting_dispatch_approval'
+          ? 'border-amber-400/80 bg-amber-400/15'
+          : decision.followup.status === 'failed'
+            ? 'border-rose-400/70 bg-rose-500/10'
+            : 'border-sky-400/60 bg-sky-500/10'}"
+      >
+        <div class="text-[12.5px] font-semibold leading-snug text-slate-100 break-words">
+          {decision.followup.status === 'awaiting_dispatch_approval'
+            ? 'Answer saved — waiting for dispatch approval'
+            : decision.followup.status === 'working'
+              ? 'Answer saved — working'
+              : decision.followup.status === 'worker_attached'
+                ? 'Answer saved — worker already attached'
+                : decision.followup.status === 'failed'
+                  ? 'Answer saved — follow-up failed'
+                  : 'Answer saved'}
+        </div>
+        {#if decision.followup.answer_text}
+          <div class="text-[11.5px] text-slate-200 break-words">Your answer: {decision.followup.answer_text}</div>
+        {/if}
+        <div data-testid="decision-followup-message" class="text-[11.5px] leading-snug text-slate-100 break-words">
+          {decision.followup.message}
+        </div>
+        {#if decision.followup.error}
+          <div data-testid="decision-followup-error" class="text-[11.5px] text-rose-100 break-words">{decision.followup.error}</div>
+        {/if}
+        {#if decision.followup.status === 'awaiting_dispatch_approval' && decision.followup.intent_id}
+          <div class="flex flex-wrap gap-2">
+            <button
+              type="button"
+              data-testid="decision-followup-approve"
+              disabled={isBusy}
+              class="touch-target flex-1 rounded-xl bg-amber-400 px-4 text-xs font-semibold text-slate-950 hover:bg-amber-300 disabled:opacity-40"
+              onclick={(ev) => {
+                ev.stopPropagation();
+                onApproveFollowup?.();
+              }}
+            >
+              Approve dispatch of {decision.followup.task_id}
+            </button>
+            <button
+              type="button"
+              data-testid="decision-followup-reject"
+              disabled={isBusy}
+              class="touch-target rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 text-xs font-medium text-rose-100"
+              onclick={(ev) => {
+                ev.stopPropagation();
+                onRejectFollowup?.();
+              }}
+            >
+              Don't dispatch
+            </button>
+          </div>
+        {/if}
+      </div>
+    {/if}
+
     <!-- Active decision choices + inline free-text reply -->
+
     {#if activeCard}
       {#if hasOptions}
         <div data-testid="decision-options" class="space-y-1.5 pt-0.5">
@@ -611,7 +692,7 @@
                     </span>
                   {/if}
                 </span>
-                {#if opt.detail && optionDetailIsShort(opt.detail)}
+                {#if opt.detail?.trim()}
                   <span
                     data-testid="decision-option-detail"
                     class="block text-[11px] leading-snug text-slate-300/90 break-words"
