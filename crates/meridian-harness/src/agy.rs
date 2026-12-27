@@ -146,7 +146,7 @@ impl AgyStreamJsonHarness {
 /// skipping only the prompt payload argument immediately following `--print` / `-p`
 /// so that memory claims, skills, or user messages mentioning the flag name as prose
 /// are never falsely rejected.
-fn has_forbidden_cli_flag(args: &[String]) -> bool {
+pub fn has_forbidden_cli_flag(args: &[String]) -> bool {
     let mut skip_next = false;
     for arg in args {
         if skip_next {

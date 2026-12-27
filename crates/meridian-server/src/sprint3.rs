@@ -6,11 +6,12 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use meridian_kernel::{
     AUTO_LOAD_MAX_SKILLS, CompactionPolicy, ContextBudgetConfig, ContextBuildRequest,
-    MerkleContextBuilder, PrefixCacheCheckpoint, ProgressiveToolCatalog, SentinelStage1Decision,
-    SentinelWatermark, SkillRegistry, TIER0_MAX_TOKENS, TimingWheel, TimingWheelStats,
-    TurnContextBundle, WakeBudgetGuard, compact_server_directory, compute_next_cadence_fire_ms,
-    default_seed_cadences, default_seed_sentinels, estimate_tokens_str, evaluate_sentinel_stage1,
-    execute_recall_cas, next_quiet_hours_end_ms, normalize_cas_hash_query,
+    LoadedSystemPrompt, MerkleContextBuilder, PrefixCacheCheckpoint, ProgressiveToolCatalog,
+    SentinelStage1Decision, SentinelWatermark, SkillRegistry, SystemPromptLoadState,
+    SystemPromptMetadata, TIER0_MAX_TOKENS, TimingWheel, TimingWheelStats, TurnContextBundle,
+    WakeBudgetGuard, compact_server_directory, compute_next_cadence_fire_ms, default_seed_cadences,
+    default_seed_sentinels, estimate_tokens_str, evaluate_sentinel_stage1, execute_recall_cas,
+    load_system_prompt, next_quiet_hours_end_ms, normalize_cas_hash_query,
     reconcile_cadence_misfire, validate_cadence_spec,
 };
 use meridian_mcp::{
@@ -33,7 +34,8 @@ use meridian_types::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
@@ -57,6 +59,42 @@ pub struct WakeBudgetSnapshot {
     pub max_daily_cost_microdollars: u64,
 }
 
+fn log_system_prompt_load(phase: &str, loaded: &LoadedSystemPrompt) {
+    match loaded.state {
+        SystemPromptLoadState::Default => {}
+        SystemPromptLoadState::Loaded => {
+            info!(
+                phase,
+                system_prompt_file = loaded
+                    .configured_path
+                    .as_ref()
+                    .map(|p| p.display().to_string()),
+                bytes = loaded.bytes,
+                estimated_tokens = loaded.estimated_tokens,
+                tier0_tokens = loaded.tier0_tokens,
+                tier0_max_tokens = loaded.tier0_max_tokens,
+                blake3 = loaded.content_blake3.as_deref(),
+                "loaded custom Tier-0 operator system prompt"
+            );
+        }
+        other => {
+            warn!(
+                phase,
+                state = other.as_str(),
+                system_prompt_file = loaded
+                    .configured_path
+                    .as_ref()
+                    .map(|p| p.display().to_string()),
+                reason = loaded
+                    .warning
+                    .as_deref()
+                    .unwrap_or("fallback to built-in default"),
+                "custom system_prompt_file not active; using built-in Tier-0 default"
+            );
+        }
+    }
+}
+
 /// Sprint 3 Atlas Services owned by `RuntimeHandle`:
 /// - Bi-Temporal Memory Graph (`meridian-memory`)
 /// - 3-Stage Progressive Tool Catalog & Skill Registry
@@ -67,6 +105,10 @@ pub struct AtlasServices {
     memory: MemoryGraph,
     catalog: Arc<RwLock<ProgressiveToolCatalog>>,
     skills: Arc<RwLock<SkillRegistry>>,
+    system_prompt: Arc<RwLock<LoadedSystemPrompt>>,
+    system_prompt_file: Option<PathBuf>,
+    system_prompt_max_bytes: usize,
+    allowed_servers: BTreeSet<String>,
     wheel: Arc<Mutex<TimingWheel<WheelJob>>>,
     wake_guard: Arc<Mutex<WakeBudgetGuard>>,
     prefix_checkpoints: Arc<Mutex<HashMap<ThreadId, PrefixCacheCheckpoint>>>,
@@ -87,9 +129,19 @@ impl AtlasServices {
         let catalog = Arc::new(RwLock::new(ProgressiveToolCatalog::with_defaults(
             config.mcp.allowed_servers.clone(),
         )));
-        let skills = Arc::new(RwLock::new(SkillRegistry::load(Some(
-            &config.skills.skills_dir,
-        ))));
+        let skills_reg = SkillRegistry::load(Some(&config.skills.skills_dir));
+        let skill_catalog_block = skills_reg.render_tier0_catalog_block();
+        let initial_prompt = load_system_prompt(
+            config.system_prompt_file.as_deref(),
+            config.system_prompt_max_bytes,
+            &config.mcp.allowed_servers,
+            Some(&skill_catalog_block),
+            TIER0_MAX_TOKENS,
+        );
+        log_system_prompt_load("startup", &initial_prompt);
+
+        let skills = Arc::new(RwLock::new(skills_reg));
+        let system_prompt = Arc::new(RwLock::new(initial_prompt));
         let wheel = Arc::new(Mutex::new(TimingWheel::new(now_ms)));
         let wake_guard = Arc::new(Mutex::new(WakeBudgetGuard::new(
             config.proactive.wake_budget,
@@ -99,6 +151,10 @@ impl AtlasServices {
             memory,
             catalog,
             skills,
+            system_prompt,
+            system_prompt_file: config.system_prompt_file.clone(),
+            system_prompt_max_bytes: config.system_prompt_max_bytes,
+            allowed_servers: config.mcp.allowed_servers.clone(),
             wheel,
             wake_guard,
             prefix_checkpoints: Arc::new(Mutex::new(HashMap::new())),
@@ -125,9 +181,71 @@ impl AtlasServices {
         self.skills.read().expect("skills lock").clone()
     }
 
+    pub fn system_prompt_snapshot(&self) -> LoadedSystemPrompt {
+        self.system_prompt
+            .read()
+            .expect("system_prompt lock")
+            .clone()
+    }
+
+    pub fn system_prompt_metadata(&self) -> SystemPromptMetadata {
+        self.system_prompt
+            .read()
+            .expect("system_prompt lock")
+            .metadata()
+    }
+
+    pub fn system_prompt_content(&self) -> Option<String> {
+        self.system_prompt
+            .read()
+            .expect("system_prompt lock")
+            .content_str()
+            .map(ToString::to_string)
+    }
+
+    /// Checks whether the configured `system_prompt_file` changed on disk (inode/mtime/len)
+    /// and atomically reloads it between turns when changed. Zero file reads when unchanged.
+    pub fn refresh_system_prompt_if_changed(&self) -> bool {
+        if self.system_prompt_file.is_none() {
+            return false;
+        }
+        let changed = {
+            let guard = self.system_prompt.read().expect("system_prompt lock");
+            guard.file_changed_on_disk()
+        };
+        if !changed {
+            return false;
+        }
+        let _ = self.reload_system_prompt();
+        true
+    }
+
+    /// Unconditionally reloads `system_prompt_file` and swaps the cached Tier-0 operator
+    /// instructions atomically (used on SIGHUP, skill reloads, or detected file edits).
+    pub fn reload_system_prompt(&self) -> LoadedSystemPrompt {
+        let skill_catalog_block = self
+            .skills
+            .read()
+            .expect("skills lock")
+            .render_tier0_catalog_block();
+        let fresh = load_system_prompt(
+            self.system_prompt_file.as_deref(),
+            self.system_prompt_max_bytes,
+            &self.allowed_servers,
+            Some(&skill_catalog_block),
+            TIER0_MAX_TOKENS,
+        );
+        log_system_prompt_load("reload", &fresh);
+        *self.system_prompt.write().expect("system_prompt lock") = fresh.clone();
+        fresh
+    }
+
     pub fn reload_skills(&self, skills_dir: &std::path::Path) {
         let fresh = SkillRegistry::load(Some(skills_dir));
         *self.skills.write().expect("skills lock") = fresh;
+        if self.system_prompt_file.is_some() {
+            let _ = self.reload_system_prompt();
+        }
     }
 
     pub fn wheel_stats(&self) -> TimingWheelStats {
@@ -589,7 +707,10 @@ impl AtlasServices {
             .get(&thread_id)
             .cloned();
 
+        let operator_instructions = self.system_prompt_content();
+
         TurnContextBundle {
+            operator_instructions,
             skill_catalog_block: Some(skill_catalog_block),
             auto_load_skills: auto_load_skills.to_vec(),
             pinned_profile_claims,
@@ -1900,9 +2021,11 @@ async fn get_thread_context(State(state): State<AppState>, Path(id): Path<String
         .latest_telemetry_for(thread_id)
         .unwrap_or_else(|| {
             let skill_catalog = state.runtime.atlas().skills().render_tier0_catalog_block();
+            let operator_instructions = state.runtime.atlas().system_prompt_content();
             let compiled = MerkleContextBuilder::build_v3(
                 &ContextBuildRequest {
                     allowed_servers: &state.runtime.config().mcp.allowed_servers,
+                    operator_instructions: operator_instructions.as_deref(),
                     skill_catalog_block: Some(&skill_catalog),
                     pinned_profile_claims: &[],
                     mounted_tools: &thread.mounted_tools,
@@ -2090,9 +2213,11 @@ async fn get_catalog_tools(
         Ok(tools) => {
             let allowed = &state.runtime.config().mcp.allowed_servers;
             let skill_catalog = state.runtime.atlas().skills().render_tier0_catalog_block();
+            let operator_instructions = state.runtime.atlas().system_prompt_content();
             let compiled = MerkleContextBuilder::build_v3(
                 &ContextBuildRequest {
                     allowed_servers: allowed,
+                    operator_instructions: operator_instructions.as_deref(),
                     skill_catalog_block: Some(&skill_catalog),
                     pinned_profile_claims: &[],
                     mounted_tools: &[],

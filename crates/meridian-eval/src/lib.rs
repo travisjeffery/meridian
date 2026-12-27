@@ -751,6 +751,7 @@ pub fn run_compaction_recall_axis(threshold: f64) -> AxisReport {
             let compiled = MerkleContextBuilder::build_v3(
                 &ContextBuildRequest {
                     allowed_servers: &allowed,
+                    operator_instructions: None,
                     skill_catalog_block: None,
                     pinned_profile_claims: &[],
                     mounted_tools: &[],
@@ -1219,6 +1220,7 @@ pub fn run_kv_cache_axis_with_skills(threshold: f64, skills: &SkillRegistry) -> 
             format!("Turn {turn_idx}: correlate pod status, metrics, and error budget delta.");
         let req = ContextBuildRequest {
             allowed_servers: &allowed,
+            operator_instructions: None,
             skill_catalog_block: Some(&skill_catalog_block),
             pinned_profile_claims: &cfg.pinned_profile_claims,
             mounted_tools: &mounted_tools,

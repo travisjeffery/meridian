@@ -1242,6 +1242,7 @@ mod tests {
         let compiled = MerkleContextBuilder::build_v3(
             &ContextBuildRequest {
                 allowed_servers: &allowed,
+                operator_instructions: None,
                 skill_catalog_block: Some(&block1),
                 pinned_profile_claims: &[],
                 mounted_tools: &[],

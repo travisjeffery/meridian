@@ -8,6 +8,7 @@ pub mod policy;
 pub mod proactive;
 pub mod progressive;
 pub mod provenance;
+pub mod system_prompt;
 pub mod wheel;
 
 pub use compaction::{
@@ -17,7 +18,8 @@ pub use compaction::{
 };
 pub use context::{
     CompiledContext, ContextBudgetConfig, ContextBuildRequest, HistoryEntry, MerkleContextBuilder,
-    PrefixCacheCheckpoint,
+    PrefixCacheCheckpoint, RenderedTier0, TIER0_CLOSING_LINE, TIER0_IDENTITY_AND_SAFETY_CONTRACT,
+    render_tier0_system,
 };
 pub use dag::{
     ReadinessStatus, TaskEdgeRecord, TaskNodeRecord, can_reach, collect_subtree_nodes,
@@ -53,6 +55,10 @@ pub use progressive::{
     default_allowed_server_set, render_stage0_directory_block,
 };
 pub use provenance::{DEFAULT_PROVENANCE_MAX_HOPS, compute_provenance_slice, is_root_trigger};
+pub use system_prompt::{
+    FileFingerprint, LoadedSystemPrompt, SystemPromptLoadState, SystemPromptMetadata,
+    load_system_prompt, stat_file_fingerprint,
+};
 pub use wheel::{
     ExpiredTimer, L0_SLOTS, L1_SLOTS, L2_SLOTS, L3_SLOTS, TimerToken, TimingWheel,
     TimingWheelStats, WHEEL_TICK_MS,
@@ -505,6 +511,8 @@ pub struct WorkGraphEdgeSpec {
 /// the exact prompt dispatched to the harness and recorded in CAS / telemetry.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnContextBundle {
+    #[serde(default)]
+    pub operator_instructions: Option<String>,
     #[serde(default)]
     pub skill_catalog_block: Option<String>,
     #[serde(default)]
@@ -1218,6 +1226,7 @@ impl Kernel {
 
                 let ctx_req = ContextBuildRequest {
                     allowed_servers: &state.allowed_servers,
+                    operator_instructions: context.operator_instructions.as_deref(),
                     skill_catalog_block: context.skill_catalog_block.as_deref(),
                     pinned_profile_claims: &context.pinned_profile_claims,
                     mounted_tools: &thread.mounted_tools,
@@ -2027,6 +2036,7 @@ impl Kernel {
                         .unwrap_or_default();
                     let ctx_req = ContextBuildRequest {
                         allowed_servers: &state.allowed_servers,
+                        operator_instructions: carried_ctx.operator_instructions.as_deref(),
                         skill_catalog_block: carried_ctx.skill_catalog_block.as_deref(),
                         pinned_profile_claims: &carried_ctx.pinned_profile_claims,
                         mounted_tools: &thread.mounted_tools,
@@ -8319,6 +8329,7 @@ mod tests {
         let thread_id = t_out.events[0].thread_id.unwrap();
 
         let bundle = TurnContextBundle {
+            operator_instructions: None,
             skill_catalog_block: None,
             auto_load_skills: vec![],
             pinned_profile_claims: vec!["Travis prefers America/Toronto timestamps".into()],

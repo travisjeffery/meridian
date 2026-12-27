@@ -87,6 +87,11 @@ export interface HealthResponse {
   execution_mode?: HarnessExecutionMode;
   background_execution_mode?: HarnessExecutionMode;
   role_execution_modes?: Record<string, HarnessExecutionMode>;
+  system_prompt_file?: string | null;
+  system_prompt_loaded?: boolean;
+  system_prompt_bytes?: number;
+  system_prompt_estimated_tokens?: number;
+  system_prompt_blake3?: string | null;
   mcp_read_only: boolean;
   mcp_server_count: number;
   pending_approvals?: number;

@@ -421,6 +421,12 @@ struct HealthResponse {
     proactive_agy_model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     proactive_agy_effort: Option<String>,
+    system_prompt_file: Option<String>,
+    system_prompt_loaded: bool,
+    system_prompt_bytes: usize,
+    system_prompt_estimated_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system_prompt_blake3: Option<String>,
     mcp_read_only: bool,
     mcp_server_count: usize,
     pending_approvals: usize,
@@ -462,6 +468,8 @@ async fn get_health(State(state): State<AppState>, req_headers: HeaderMap) -> im
         .unwrap_or_default()
         .is_empty();
 
+    let _ = state.runtime.atlas().refresh_system_prompt_if_changed();
+    let prompt_meta = state.runtime.atlas().system_prompt_metadata();
     let proactive_model = state.runtime.resolve_proactive_agy_model();
     let body = HealthResponse {
         status: "ok",
@@ -481,6 +489,11 @@ async fn get_health(State(state): State<AppState>, req_headers: HeaderMap) -> im
         } else {
             None
         },
+        system_prompt_file: prompt_meta.system_prompt_file,
+        system_prompt_loaded: prompt_meta.system_prompt_loaded,
+        system_prompt_bytes: prompt_meta.system_prompt_bytes,
+        system_prompt_estimated_tokens: prompt_meta.system_prompt_estimated_tokens,
+        system_prompt_blake3: prompt_meta.system_prompt_blake3,
         mcp_read_only: state.runtime.config().mcp.read_only_mode,
         mcp_server_count: state.runtime.mcp().allowed_servers().len(),
         pending_approvals,

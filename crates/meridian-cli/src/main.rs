@@ -4,8 +4,8 @@ use meridian_eval::{
     EvalSuiteKind, EvalThresholds, ReplayTape, export_turn_tape, rerun_tape_offline, run_eval_suite,
 };
 use meridian_kernel::{
-    Kernel, KernelInput, KernelState, ProgressiveToolCatalog, TurnContextBundle,
-    default_allowed_server_set,
+    Kernel, KernelInput, KernelState, ProgressiveToolCatalog, SkillRegistry, SystemPromptLoadState,
+    TIER0_MAX_TOKENS, TurnContextBundle, default_allowed_server_set, load_system_prompt,
 };
 use meridian_mcp::{McpMuxClient, McpPolicyError};
 use meridian_storage::Storage;
@@ -744,10 +744,43 @@ async fn run_status(
         })
     };
 
+    let system_prompt = if daemon["reachable"].as_bool() == Some(true) {
+        let health = &daemon["health"];
+        json!({
+            "source": "daemon",
+            "system_prompt_file": health.get("system_prompt_file").cloned().unwrap_or(Value::Null),
+            "system_prompt_loaded": health.get("system_prompt_loaded").and_then(|v| v.as_bool()).unwrap_or(false),
+            "system_prompt_bytes": health.get("system_prompt_bytes").and_then(|v| v.as_u64()).unwrap_or(0),
+            "system_prompt_estimated_tokens": health.get("system_prompt_estimated_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+            "system_prompt_blake3": health.get("system_prompt_blake3").cloned().unwrap_or(Value::Null),
+        })
+    } else {
+        let skill_catalog =
+            SkillRegistry::load(Some(&cfg.skills.skills_dir)).render_tier0_catalog_block();
+        let loaded = load_system_prompt(
+            cfg.system_prompt_file.as_deref(),
+            cfg.system_prompt_max_bytes,
+            &cfg.mcp.allowed_servers,
+            Some(&skill_catalog),
+            TIER0_MAX_TOKENS,
+        );
+        let meta = loaded.metadata();
+        json!({
+            "source": "config",
+            "system_prompt_file": meta.system_prompt_file,
+            "system_prompt_loaded": meta.system_prompt_loaded,
+            "system_prompt_bytes": meta.system_prompt_bytes,
+            "system_prompt_estimated_tokens": meta.system_prompt_estimated_tokens,
+            "system_prompt_blake3": meta.system_prompt_blake3,
+            "state": meta.state,
+        })
+    };
+
     let tailscale = inspect_tailscale_serve();
     let summary = json!({
         "daemon": daemon,
         "harness_policy": harness_policy,
+        "system_prompt": system_prompt,
         "storage": storage_summary,
         "tailscale_serve": tailscale,
     });
@@ -869,6 +902,87 @@ async fn run_doctor(
                 .to_string(),
         );
     }
+
+    // 1c. File-driven Tier-0 system prompt validation (never exposes file contents)
+    let system_prompt_report = if config_valid {
+        let skill_catalog =
+            SkillRegistry::load(Some(&cfg.skills.skills_dir)).render_tier0_catalog_block();
+        let loaded = load_system_prompt(
+            cfg.system_prompt_file.as_deref(),
+            cfg.system_prompt_max_bytes,
+            &cfg.mcp.allowed_servers,
+            Some(&skill_catalog),
+            TIER0_MAX_TOKENS,
+        );
+        let meta = loaded.metadata();
+        let path_display = meta.system_prompt_file.as_deref().unwrap_or("null");
+        match loaded.state {
+            SystemPromptLoadState::Default => {
+                record(
+                    "system_prompt",
+                    "ok",
+                    format!(
+                        "system_prompt_file=null, system_prompt_loaded=false, bytes=0, estimated_tokens=0, tier0_tokens={}/{}, safety_contract_enforced=true (using built-in default)",
+                        meta.tier0_tokens, meta.tier0_max_tokens
+                    ),
+                );
+            }
+            SystemPromptLoadState::Loaded => {
+                record(
+                    "system_prompt",
+                    "ok",
+                    format!(
+                        "system_prompt_file={}, system_prompt_loaded=true, bytes={}, estimated_tokens={}, tier0_tokens={}/{}, blake3={}, safety_contract_enforced=true",
+                        path_display,
+                        meta.system_prompt_bytes,
+                        meta.system_prompt_estimated_tokens,
+                        meta.tier0_tokens,
+                        meta.tier0_max_tokens,
+                        meta.system_prompt_blake3.as_deref().unwrap_or("n/a")
+                    ),
+                );
+            }
+            SystemPromptLoadState::Missing | SystemPromptLoadState::Empty => {
+                record(
+                    "system_prompt",
+                    "warn",
+                    format!(
+                        "system_prompt_file={}, system_prompt_loaded=false, bytes=0, estimated_tokens=0, state={} ({})",
+                        path_display,
+                        loaded.state.as_str(),
+                        meta.warning
+                            .as_deref()
+                            .unwrap_or("falling back to built-in default")
+                    ),
+                );
+            }
+            SystemPromptLoadState::Unreadable
+            | SystemPromptLoadState::OverSizeCap
+            | SystemPromptLoadState::OverTier0Budget => {
+                record(
+                    "system_prompt",
+                    "fail",
+                    format!(
+                        "system_prompt_file={}, system_prompt_loaded=false, bytes=0, estimated_tokens=0, state={} ({})",
+                        path_display,
+                        loaded.state.as_str(),
+                        meta.warning
+                            .as_deref()
+                            .unwrap_or("rejected; runtime falls back to built-in default")
+                    ),
+                );
+            }
+        }
+        serde_json::to_value(&meta).unwrap_or(Value::Null)
+    } else {
+        record(
+            "system_prompt",
+            "fail",
+            "unable to evaluate system_prompt_file because configuration failed validation"
+                .to_string(),
+        );
+        Value::Null
+    };
 
     // 2. Three-layer admitter exclusion verification (Layers 1, 2, 3)
     let mut bad_cfg = McpConfig::default();
@@ -1200,8 +1314,12 @@ async fn run_doctor(
     if as_json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&json!({ "ok": all_ok, "checks": checks }))
-                .unwrap_or_default()
+            serde_json::to_string_pretty(&json!({
+                "ok": all_ok,
+                "system_prompt": system_prompt_report,
+                "checks": checks
+            }))
+            .unwrap_or_default()
         );
     }
 
