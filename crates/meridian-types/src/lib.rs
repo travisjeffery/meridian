@@ -59,7 +59,13 @@ pub use memory::{
     ConsolidationReport, EntityKind, MemoryClaim, MemoryEdge, MemoryEntity, MemoryEpisode,
     MemoryProposal, MemoryProposalStatus, MemorySearchHit, MemorySourceKind,
 };
-pub use notify::{NotificationPolicyConfig, NotificationUrgency};
+pub use notify::{
+    NotificationCounts, NotificationFilterState, NotificationPolicyConfig, NotificationTarget,
+    NotificationTriageAction, NotificationTriageState, NotificationUrgency,
+    compute_tomorrow_9am_utc_ms, derive_notification_target, format_rfc3339_utc_ms,
+    is_notification_effectively_active, is_snooze_expired, is_valid_safe_target_id,
+    parse_rfc3339_to_ms, parse_target_key,
+};
 pub use proactive::{
     CadenceRecord, CadenceSpec, MisfirePolicy, ProactiveRunRecord, QuietHoursPolicy, ScheduleExpr,
     SentinelPredicate, SentinelProbeKind, SentinelRecord, SentinelSnooze, SentinelSpec,

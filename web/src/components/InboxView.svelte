@@ -2,17 +2,25 @@
   import {
     approveIntent,
     dismissReflectorProposal,
+    dispatchQuartermaster,
     editApprovalDraft,
     isStepUpRequiredError,
+    openNotificationInChat,
     panicFreezeLeases,
     promoteReflectorProposal,
     rejectIntent,
     resolveDeadLetter,
     runReflector,
+    triageNotification,
+    unwatchNotification,
   } from '../lib/api';
   import type {
     CapabilityLeaseRecord,
+    NotificationCounts,
+    NotificationMetadata,
     NotificationRecord,
+    NotificationTriageState,
+    OpenNotificationInChatResponse,
     OutboxIntentRecord,
     ReflectorProposalRecord,
     StepUpRequiredError,
@@ -27,11 +35,15 @@
     approvals: OutboxIntentRecord[];
     leases: CapabilityLeaseRecord[];
     notifications?: NotificationRecord[];
+    notificationCounts?: NotificationCounts;
+    alertFilter?: 'active' | 'snoozed' | 'resolved';
     reflectorProposals?: ReflectorProposalRecord[];
     highlightedIntentId: string | null;
     vapidPublicKey: string;
     webauthnEnrolled: boolean;
     onRefresh: () => Promise<void>;
+    onAlertFilterChange?: (state: 'active' | 'snoozed' | 'resolved') => Promise<void>;
+    onOpenAlertInChat?: (result: OpenNotificationInChatResponse) => Promise<void>;
     onRefreshReflector?: () => Promise<void>;
     onInspectProvenance?: (targetId: string) => void;
     onPasskeyEnrolled: () => void;
@@ -41,11 +53,15 @@
     approvals,
     leases,
     notifications = [],
+    notificationCounts,
+    alertFilter = 'active',
     reflectorProposals = [],
     highlightedIntentId,
     vapidPublicKey,
     webauthnEnrolled,
     onRefresh,
+    onAlertFilterChange,
+    onOpenAlertInChat,
     onRefreshReflector,
     onInspectProvenance,
     onPasskeyEnrolled,
@@ -58,6 +74,9 @@
   let rejectingId = $state<string | null>(null);
   let rejectReason = $state('');
   let busyId = $state<string | null>(null);
+  let alertBusyId = $state<string | null>(null);
+  let snoozeMenuId = $state<string | null>(null);
+  let alertErrors = $state<Record<string, string>>({});
   let feedback = $state<{ tone: 'ok' | 'err'; text: string } | null>(null);
   let stepUpModal = $state<{
     intent: OutboxIntentRecord;
@@ -65,6 +84,273 @@
   } | null>(null);
 
   const activeLeases = $derived(leases.filter((l) => !l.revoked));
+
+  const resolvedCounts = $derived.by<NotificationCounts>(() => {
+    if (notificationCounts) return notificationCounts;
+    const now = Date.now();
+    const counts: NotificationCounts = { active: 0, snoozed: 0, resolved: 0, dismissed: 0 };
+    for (const n of notifications) {
+      const st = effectiveAlertState(n, now);
+      if (st === 'resolved' || st === 'dismissed') {
+        counts.resolved += 1;
+        if (st === 'dismissed') counts.dismissed = (counts.dismissed ?? 0) + 1;
+      } else if (st === 'snoozed') {
+        counts.snoozed += 1;
+      } else {
+        counts.active += 1;
+      }
+    }
+    return counts;
+  });
+
+  const totalAlertCount = $derived(
+    resolvedCounts.active + resolvedCounts.snoozed + resolvedCounts.resolved,
+  );
+
+  const alertCards = $derived(
+    notifications.map((note) => {
+      const meta = parseAlertMeta(note.metadata_json);
+      const stateNow = effectiveAlertState(note);
+      return {
+        note,
+        meta,
+        targetPill: formatTargetPill(note),
+        ts: formatAlertTimestamp(note),
+        stateNow,
+        activeCard: stateNow === 'open' || stateNow === 'acknowledged',
+        occCount: note.occurrence_count ?? 1,
+        isBusy: alertBusyId === note.notification_id,
+        cardError: alertErrors[note.notification_id] ?? null,
+      };
+    }),
+  );
+
+  function effectiveAlertState(note: NotificationRecord, nowMs = Date.now()): NotificationTriageState {
+    if (note.effective_triage_state) return note.effective_triage_state;
+    const raw = note.triage_state ?? 'open';
+    if (raw === 'snoozed') {
+      if (note.snooze_expired) return 'open';
+      const until = note.snoozed_until ? Date.parse(note.snoozed_until) : 0;
+      if (!until || until <= nowMs) return 'open';
+    }
+    return raw;
+  }
+
+  function isAlertActive(note: NotificationRecord): boolean {
+    const st = effectiveAlertState(note);
+    return st === 'open' || st === 'acknowledged';
+  }
+
+  function parseAlertMeta(raw?: string): NotificationMetadata {
+    if (!raw) return {};
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? (parsed as NotificationMetadata) : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function formatTargetPill(note: NotificationRecord): string | null {
+    if (!note.target_id) return null;
+    const shortKind =
+      note.target_kind === 'quartermaster'
+        ? 'qm'
+        : note.target_kind === 'github_pr'
+          ? 'pr'
+          : note.target_kind === 'systemd_unit'
+            ? 'systemd'
+            : note.target_kind === 'meridian_run'
+              ? 'run'
+              : note.target_kind ?? 'target';
+    return `${shortKind} · ${note.target_id}`;
+  }
+
+  function urgencyBadgeTone(urgency: string): string {
+    switch (urgency) {
+      case 'p0_critical':
+        return 'border-rose-500/50 bg-rose-500/15 text-rose-200';
+      case 'p1_action':
+        return 'border-amber-500/50 bg-amber-500/15 text-amber-200';
+      case 'p2_digest':
+        return 'border-sky-500/40 bg-sky-500/15 text-sky-200';
+      default:
+        return 'border-slate-700 bg-slate-800/80 text-slate-300';
+    }
+  }
+
+  function formatUrgencyLabel(urgency: string): string {
+    switch (urgency) {
+      case 'p0_critical':
+        return 'P0 Critical';
+      case 'p1_action':
+        return 'P1 Action';
+      case 'p2_digest':
+        return 'P2 Digest';
+      case 'p3_silent':
+        return 'P3 Silent';
+      default:
+        return urgency;
+    }
+  }
+
+  function formatAlertTimestamp(note: NotificationRecord): { label: string; iso: string } {
+    const ms = note.last_seen_at ? Date.parse(note.last_seen_at) : note.created_at_ms;
+    const validMs = Number.isFinite(ms) ? ms : note.created_at_ms;
+    const iso = new Date(validMs).toISOString();
+    const diffSec = Math.max(0, Math.floor((Date.now() - validMs) / 1000));
+    if (diffSec < 60) return { label: 'just now', iso };
+    if (diffSec < 3600) return { label: `${Math.floor(diffSec / 60)}m ago`, iso };
+    if (diffSec < 86_400) return { label: `${Math.floor(diffSec / 3600)}h ago`, iso };
+    return {
+      label: new Date(validMs).toLocaleDateString([], { month: 'short', day: 'numeric' }),
+      iso,
+    };
+  }
+
+  function formatSnoozedUntil(iso?: string | null): string {
+    if (!iso) return '';
+    const ms = Date.parse(iso);
+    if (!Number.isFinite(ms)) return iso;
+    return new Date(ms).toLocaleString([], {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  }
+
+  function clearAlertError(id: string) {
+    if (alertErrors[id]) {
+      const next = { ...alertErrors };
+      delete next[id];
+      alertErrors = next;
+    }
+  }
+
+  function setAlertError(id: string, msg: string) {
+    alertErrors = { ...alertErrors, [id]: msg };
+    feedback = { tone: 'err', text: msg };
+  }
+
+  async function handleAlertFilter(next: 'active' | 'snoozed' | 'resolved') {
+    snoozeMenuId = null;
+    if (onAlertFilterChange) {
+      await onAlertFilterChange(next);
+    }
+  }
+
+  async function handleOpenAlertInChat(note: NotificationRecord) {
+    alertBusyId = note.notification_id;
+    clearAlertError(note.notification_id);
+    feedback = null;
+    try {
+      const res = await openNotificationInChat(note.notification_id);
+      if (onOpenAlertInChat) {
+        await onOpenAlertInChat(res);
+      } else {
+        await onRefresh();
+      }
+    } catch (e) {
+      setAlertError(note.notification_id, e instanceof Error ? e.message : String(e));
+    } finally {
+      alertBusyId = null;
+    }
+  }
+
+  async function handleDispatchFromAlert(note: NotificationRecord) {
+    if (note.target_kind !== 'quartermaster' || !note.target_id) return;
+    alertBusyId = note.notification_id;
+    clearAlertError(note.notification_id);
+    feedback = null;
+    try {
+      const res = await dispatchQuartermaster({ id: note.target_id });
+      feedback = {
+        tone: 'ok',
+        text: res.staged_for_approval
+          ? `Staged BLAKE3 approval draft for ${note.target_id} at the top of Inbox.`
+          : `Dispatched Quartermaster task ${note.target_id}.`,
+      };
+      await onRefresh();
+    } catch (e) {
+      setAlertError(note.notification_id, e instanceof Error ? e.message : String(e));
+    } finally {
+      alertBusyId = null;
+    }
+  }
+
+  async function handleSnoozeAlert(note: NotificationRecord, preset: '1h' | 'tomorrow') {
+    alertBusyId = note.notification_id;
+    clearAlertError(note.notification_id);
+    feedback = null;
+    try {
+      const res = await triageNotification(
+        note.notification_id,
+        preset === '1h'
+          ? { action: 'snooze', duration_minutes: 60 }
+          : { action: 'snooze', preset: 'tomorrow' },
+      );
+      snoozeMenuId = null;
+      const untilLabel = formatSnoozedUntil(res.notification.snoozed_until);
+      feedback = {
+        tone: 'ok',
+        text: untilLabel
+          ? `Snoozed "${note.title}" until ${untilLabel}.`
+          : `Snoozed "${note.title}".`,
+      };
+      await onRefresh();
+    } catch (e) {
+      setAlertError(note.notification_id, e instanceof Error ? e.message : String(e));
+    } finally {
+      alertBusyId = null;
+    }
+  }
+
+  async function handleTriageAlert(
+    note: NotificationRecord,
+    action: 'dismiss' | 'reopen' | 'acknowledge' | 'resolve',
+  ) {
+    alertBusyId = note.notification_id;
+    clearAlertError(note.notification_id);
+    snoozeMenuId = null;
+    feedback = null;
+    try {
+      await triageNotification(note.notification_id, { action });
+      const verb =
+        action === 'dismiss'
+          ? 'Dismissed'
+          : action === 'reopen'
+            ? 'Reopened'
+            : action === 'resolve'
+              ? 'Resolved'
+              : 'Acknowledged';
+      feedback = { tone: 'ok', text: `${verb} "${note.title}".` };
+      await onRefresh();
+    } catch (e) {
+      setAlertError(note.notification_id, e instanceof Error ? e.message : String(e));
+    } finally {
+      alertBusyId = null;
+    }
+  }
+
+  async function handleUnwatchAlert(note: NotificationRecord) {
+    alertBusyId = note.notification_id;
+    clearAlertError(note.notification_id);
+    snoozeMenuId = null;
+    feedback = null;
+    try {
+      await unwatchNotification(note.notification_id);
+      feedback = {
+        tone: 'ok',
+        text: `Stopped watching ${note.target_id ?? note.title} and resolved alert.`,
+      };
+      await onRefresh();
+    } catch (e) {
+      setAlertError(note.notification_id, e instanceof Error ? e.message : String(e));
+    } finally {
+      alertBusyId = null;
+    }
+  }
 
   const filteredApprovals = $derived.by(() => {
     if (filter === 'pending') {
@@ -688,39 +974,312 @@
     {/each}
   {/if}
 
-  <!-- Recent Watch & Sentinel Alerts -->
-  {#if notifications.length > 0}
+  <!-- Actionable Recent Alerts & Watch Notices -->
+  {#if totalAlertCount > 0 || notifications.length > 0 || alertFilter !== 'active'}
     <section
       data-testid="inbox-notifications-section"
-      class="rounded-2xl border border-slate-800/80 bg-[#10151f] p-3.5 space-y-2.5"
+      class="w-full max-w-full rounded-2xl border border-slate-800/80 bg-[#10151f] p-3.5 space-y-3"
     >
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="text-xs font-semibold text-slate-100">
-          Recent Alerts &amp; Watch Notices ({notifications.length})
+        <div class="min-w-0">
+          <div class="text-xs font-semibold text-slate-100">
+            Recent Alerts &amp; Watch Notices ({notifications.length})
+          </div>
+          <div class="text-[11px] text-slate-400">
+            Stateful triage · auto-reconciles when targets clear
+          </div>
         </div>
-        <span class="text-[11px] text-slate-400">
-          Deduplicated · respects quiet hours
-        </span>
-      </div>
-      <div class="space-y-2">
-        {#each notifications.slice(0, 12) as note (note.notification_id)}
-          <article
-            data-testid="inbox-notification-card"
-            class="rounded-xl border border-slate-800 bg-[#0b0e13] p-2.5 space-y-1"
+        <div class="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            data-testid="alert-filter-active"
+            class="touch-target rounded-xl border px-3 text-xs font-medium transition {alertFilter === 'active'
+              ? 'border-teal-400/70 bg-teal-500/15 text-teal-200'
+              : 'border-slate-700/80 bg-slate-900/70 text-slate-300'}"
+            onclick={() => void handleAlertFilter('active')}
           >
-            <div class="flex flex-wrap items-center justify-between gap-1.5 text-xs">
-              <span class="font-semibold text-slate-100 break-words">{note.title}</span>
-              <div class="flex items-center gap-1.5 font-mono text-[10px] text-slate-400">
-                <span class="rounded border border-slate-700 px-1.5 py-0.5 uppercase">
-                  {note.urgency}
-                </span>
-                <span>{new Date(note.created_at_ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
-              </div>
-            </div>
-            <p class="text-xs text-slate-300 break-words">{note.body}</p>
-          </article>
-        {/each}
+            Active ({resolvedCounts.active})
+          </button>
+          <button
+            type="button"
+            data-testid="alert-filter-snoozed"
+            class="touch-target rounded-xl border px-3 text-xs font-medium transition {alertFilter === 'snoozed'
+              ? 'border-amber-400/70 bg-amber-500/15 text-amber-200'
+              : 'border-slate-700/80 bg-slate-900/70 text-slate-300'}"
+            onclick={() => void handleAlertFilter('snoozed')}
+          >
+            Snoozed ({resolvedCounts.snoozed})
+          </button>
+          <button
+            type="button"
+            data-testid="alert-filter-resolved"
+            class="touch-target rounded-xl border px-3 text-xs font-medium transition {alertFilter === 'resolved'
+              ? 'border-slate-400/70 bg-slate-700/40 text-slate-100'
+              : 'border-slate-700/80 bg-slate-900/70 text-slate-300'}"
+            onclick={() => void handleAlertFilter('resolved')}
+          >
+            Resolved ({resolvedCounts.resolved})
+          </button>
+        </div>
       </div>
+
+      {#if notifications.length === 0}
+        <div
+          data-testid="inbox-alerts-empty"
+          class="rounded-xl border border-slate-800/80 bg-[#0b0e13] px-4 py-5 text-center text-xs text-slate-400"
+        >
+          {#if alertFilter === 'active'}
+            No active alerts — all caught up.
+          {:else if alertFilter === 'snoozed'}
+            No snoozed alerts.
+          {:else}
+            No resolved or dismissed alerts yet.
+          {/if}
+        </div>
+      {:else}
+        <div class="space-y-2.5">
+          {#each alertCards as card (card.note.notification_id)}
+            <article
+              data-testid="inbox-alert-card"
+              data-notification-id={card.note.notification_id}
+              data-triage-state={card.stateNow}
+              class="w-full max-w-full rounded-xl border p-3 transition {card.activeCard
+                ? card.note.urgency === 'p0_critical'
+                  ? 'border-rose-500/45 bg-[#120d12]'
+                  : card.note.urgency === 'p1_action'
+                    ? 'border-amber-500/35 bg-[#11151d]'
+                    : 'border-slate-800 bg-[#0b0e13]'
+                : 'border-slate-800/80 bg-[#0b0e13]/80'}"
+            >
+              <div data-testid="inbox-notification-card" class="space-y-2.5">
+                <!-- Header: badges + title + timestamp -->
+                <div class="flex flex-wrap items-start justify-between gap-2">
+                  <div class="min-w-0 flex-1 space-y-1.5">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <span
+                        data-testid="alert-severity-badge"
+                        class="rounded-md border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide {urgencyBadgeTone(card.note.urgency)}"
+                      >
+                        {formatUrgencyLabel(card.note.urgency)}
+                      </span>
+                      {#if card.targetPill}
+                        <span
+                          data-testid="alert-target-pill"
+                          class="max-w-full break-all rounded-md border border-slate-700/80 bg-slate-900 px-2 py-0.5 font-mono text-[10.5px] text-teal-200"
+                        >
+                          {card.targetPill}
+                        </span>
+                      {/if}
+                      {#if card.occCount > 1}
+                        <span
+                          data-testid="alert-occurrence-pill"
+                          class="rounded-md border border-indigo-400/40 bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-indigo-200"
+                        >
+                          x{card.occCount}
+                        </span>
+                      {/if}
+                      {#if card.stateNow !== 'open'}
+                        <span
+                          data-testid="alert-state-badge"
+                          class="rounded-md border border-slate-700 bg-slate-800/90 px-1.5 py-0.5 text-[10px] uppercase text-slate-300"
+                        >
+                          {card.stateNow}
+                        </span>
+                      {/if}
+                    </div>
+                    <div class="text-[13px] font-semibold leading-snug text-slate-100 break-words">
+                      {card.note.title}
+                    </div>
+                  </div>
+                  <time
+                    datetime={card.ts.iso}
+                    title={card.ts.iso}
+                    class="shrink-0 font-mono text-[11px] text-slate-400"
+                  >
+                    {card.ts.label}
+                  </time>
+                </div>
+
+                <!-- Body + Pre-triage summary (blocker & suggested next action) -->
+                <p class="text-xs leading-relaxed text-slate-200 break-words">
+                  {card.note.body}
+                </p>
+
+                {#if card.meta.blocker && card.meta.blocker.trim() !== card.note.body.trim()}
+                  <div
+                    data-testid="alert-blocker"
+                    class="rounded-lg border border-amber-500/25 bg-amber-500/5 px-2.5 py-1.5 text-xs text-amber-100/95 break-words"
+                  >
+                    <span class="font-semibold text-amber-300">Blocker:</span>
+                    {card.meta.blocker}
+                  </div>
+                {/if}
+
+                {#if card.meta.suggested_next_action}
+                  <div
+                    data-testid="alert-next-action"
+                    class="rounded-lg border border-teal-500/20 bg-teal-500/5 px-2.5 py-1.5 text-[11.5px] text-slate-200 break-words"
+                  >
+                    <span class="font-semibold text-teal-300">Next:</span>
+                    {card.meta.suggested_next_action}
+                  </div>
+                {/if}
+
+                {#if card.stateNow === 'snoozed' && card.note.snoozed_until}
+                  <div
+                    data-testid="alert-snoozed-until"
+                    class="text-[11px] font-mono text-amber-300/90"
+                  >
+                    Snoozed until {formatSnoozedUntil(card.note.snoozed_until)}
+                  </div>
+                {/if}
+
+                {#if card.cardError}
+                  <div
+                    role="alert"
+                    data-testid="alert-error"
+                    class="rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-200 break-words"
+                  >
+                    {card.cardError}
+                  </div>
+                {/if}
+
+                <!-- Action row (>=44px touch targets, wraps cleanly on 375px iPhone SE) -->
+                <div class="flex flex-wrap items-center gap-1.5 pt-0.5">
+                  {#if card.activeCard}
+                    <button
+                      type="button"
+                      data-testid="alert-open-in-chat"
+                      disabled={card.isBusy}
+                      class="touch-target rounded-xl bg-teal-400 px-3.5 text-xs font-semibold text-slate-950 hover:bg-teal-300 disabled:opacity-40"
+                      onclick={() => void handleOpenAlertInChat(card.note)}
+                    >
+                      Open in Chat
+                    </button>
+
+                    {#if card.note.target_kind === 'quartermaster' && card.note.target_id}
+                      <button
+                        type="button"
+                        data-testid="alert-dispatch"
+                        disabled={card.isBusy}
+                        class="touch-target rounded-xl border border-amber-400/50 bg-amber-500/15 px-3 text-xs font-semibold text-amber-100 hover:bg-amber-500/25 disabled:opacity-40"
+                        onclick={() => void handleDispatchFromAlert(card.note)}
+                      >
+                        Dispatch
+                      </button>
+                    {/if}
+
+                    <button
+                      type="button"
+                      data-testid="alert-snooze"
+                      disabled={card.isBusy}
+                      aria-expanded={snoozeMenuId === card.note.notification_id}
+                      class="touch-target rounded-xl border border-slate-700 bg-slate-900/80 px-3 text-xs font-medium text-slate-200 hover:border-amber-400/60 disabled:opacity-40"
+                      onclick={() => {
+                        snoozeMenuId =
+                          snoozeMenuId === card.note.notification_id
+                            ? null
+                            : card.note.notification_id;
+                      }}
+                    >
+                      Snooze
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="alert-dismiss"
+                      disabled={card.isBusy}
+                      class="touch-target rounded-xl border border-slate-700 bg-slate-900/80 px-3 text-xs font-medium text-slate-300 hover:border-rose-400/60 hover:text-rose-200 disabled:opacity-40"
+                      onclick={() => void handleTriageAlert(card.note, 'dismiss')}
+                    >
+                      Dismiss
+                    </button>
+
+                    {#if card.note.watch_active}
+                      <button
+                        type="button"
+                        data-testid="alert-unwatch"
+                        disabled={card.isBusy}
+                        class="touch-target rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 text-xs font-medium text-rose-200 hover:bg-rose-500/20 disabled:opacity-40"
+                        onclick={() => void handleUnwatchAlert(card.note)}
+                      >
+                        Unwatch
+                      </button>
+                    {/if}
+                  {:else}
+                    <button
+                      type="button"
+                      data-testid="alert-reopen"
+                      disabled={card.isBusy}
+                      class="touch-target rounded-xl border border-teal-400/60 bg-teal-500/15 px-3.5 text-xs font-semibold text-teal-100 hover:bg-teal-500/25 disabled:opacity-40"
+                      onclick={() => void handleTriageAlert(card.note, 'reopen')}
+                    >
+                      Reopen
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="alert-open-in-chat"
+                      disabled={card.isBusy}
+                      class="touch-target rounded-xl border border-slate-700 bg-slate-900/80 px-3 text-xs font-medium text-slate-200 hover:border-teal-400/60 disabled:opacity-40"
+                      onclick={() => void handleOpenAlertInChat(card.note)}
+                    >
+                      Open in Chat
+                    </button>
+
+                    {#if card.note.watch_active}
+                      <button
+                        type="button"
+                        data-testid="alert-unwatch"
+                        disabled={card.isBusy}
+                        class="touch-target rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 text-xs font-medium text-rose-200 hover:bg-rose-500/20 disabled:opacity-40"
+                        onclick={() => void handleUnwatchAlert(card.note)}
+                      >
+                        Unwatch
+                      </button>
+                    {/if}
+                  {/if}
+                </div>
+
+                <!-- Inline Snooze preset row -->
+                {#if snoozeMenuId === card.note.notification_id && card.activeCard}
+                  <div
+                    data-testid="alert-snooze-options"
+                    class="flex flex-wrap items-center gap-1.5 rounded-xl border border-amber-500/30 bg-amber-500/5 p-2"
+                  >
+                    <span class="px-1 text-[11px] font-medium text-amber-200">Snooze:</span>
+                    <button
+                      type="button"
+                      data-testid="alert-snooze-1h"
+                      disabled={card.isBusy}
+                      class="touch-target rounded-xl border border-amber-400/50 bg-amber-500/15 px-3 text-xs font-semibold text-amber-100 hover:bg-amber-500/25 disabled:opacity-40"
+                      onclick={() => void handleSnoozeAlert(card.note, '1h')}
+                    >
+                      1h
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="alert-snooze-tomorrow"
+                      disabled={card.isBusy}
+                      class="touch-target rounded-xl border border-amber-400/50 bg-amber-500/15 px-3 text-xs font-semibold text-amber-100 hover:bg-amber-500/25 disabled:opacity-40"
+                      onclick={() => void handleSnoozeAlert(card.note, 'tomorrow')}
+                    >
+                      Tomorrow
+                    </button>
+                    <button
+                      type="button"
+                      class="touch-target rounded-xl border border-slate-700 px-3 text-xs text-slate-300"
+                      onclick={() => (snoozeMenuId = null)}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                {/if}
+              </div>
+            </article>
+          {/each}
+        </div>
+      {/if}
     </section>
   {/if}
 

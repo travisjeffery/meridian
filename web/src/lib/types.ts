@@ -389,6 +389,7 @@ export interface StreamFrame {
     | 'work_node_updated'
     | 'work_edge_updated'
     | 'notification'
+    | 'notification_updated'
     | 'security_violation'
     | 'thread_updated'
     | 'kv_telemetry'
@@ -409,13 +410,16 @@ export interface StreamFrame {
   work_node?: Partial<TaskNodeRecord> & { node_id?: string };
   work_edge?: TaskEdgeRecord;
   notification?: {
-    urgency: string;
-    channel: string;
-    title: string;
-    body: string;
+    notification_id?: string | null;
+    urgency?: string;
+    channel?: string;
+    title?: string;
+    body?: string;
     route?: string | null;
-    dedup_key: string;
-    status: string;
+    dedup_key?: string;
+    status?: string;
+    target_key?: string | null;
+    watch_id?: string | null;
   };
   rule?: string;
   server?: string;
@@ -1038,6 +1042,34 @@ export interface WatchRecord {
   follow_up_last_run_id: string | null;
 }
 
+export type NotificationTriageState =
+  | 'open'
+  | 'snoozed'
+  | 'acknowledged'
+  | 'resolved'
+  | 'dismissed';
+
+export type NotificationFilterState = 'active' | 'snoozed' | 'resolved' | 'dismissed' | 'all';
+
+export type NotificationTriageAction = 'acknowledge' | 'dismiss' | 'reopen' | 'snooze' | 'resolve';
+
+export interface NotificationCounts {
+  active: number;
+  snoozed: number;
+  resolved: number;
+  dismissed?: number;
+}
+
+export interface NotificationMetadata {
+  source?: string;
+  blocker?: string;
+  suggested_next_action?: string;
+  watch_status?: string;
+  watch_state?: string;
+  state_key?: string;
+  target_title?: string | null;
+}
+
 export interface NotificationRecord {
   notification_id: string;
   urgency: string;
@@ -1048,4 +1080,46 @@ export interface NotificationRecord {
   dedup_key: string;
   status: string;
   created_at_ms: number;
+  triage_state?: NotificationTriageState;
+  effective_triage_state?: NotificationTriageState;
+  snoozed_until?: string | null;
+  resolved_at?: string | null;
+  target_key?: string | null;
+  target_kind?: string | null;
+  target_id?: string | null;
+  watch_id?: string | null;
+  watch_active?: boolean;
+  snooze_expired?: boolean;
+  thread_id?: string | null;
+  occurrence_count?: number;
+  last_seen_at?: string | null;
+  metadata_json?: string;
+}
+
+export interface NotificationsListResponse {
+  notifications: NotificationRecord[];
+  counts: NotificationCounts;
+  state?: NotificationFilterState;
+}
+
+export interface NotificationTriageResponse {
+  ok: boolean;
+  notification: NotificationRecord;
+  counts?: NotificationCounts;
+}
+
+export interface OpenNotificationInChatResponse {
+  thread_id: string;
+  initial_message: string;
+  notification: NotificationRecord;
+  reused?: boolean;
+  turn_id?: string | null;
+}
+
+export interface UnwatchNotificationResponse {
+  ok: boolean;
+  canceled: boolean;
+  watch: WatchRecord;
+  notification: NotificationRecord;
+  counts?: NotificationCounts;
 }

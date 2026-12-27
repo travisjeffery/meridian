@@ -19,7 +19,13 @@ import type {
   MemoryProposal,
   MemorySearchResponse,
   MeridianCard,
+  NotificationCounts,
+  NotificationFilterState,
   NotificationRecord,
+  NotificationTriageAction,
+  NotificationTriageResponse,
+  NotificationsListResponse,
+  OpenNotificationInChatResponse,
   OutboxIntentRecord,
   ProactiveRunRecord,
   ProvenanceSlice,
@@ -33,6 +39,7 @@ import type {
   StreamFrame,
   ThreadContextResponse,
   ThreadDetailResponse,
+  UnwatchNotificationResponse,
   ThreadSummary,
   TimingWheelStats,
   WakeBudgetSnapshot,
@@ -1190,7 +1197,79 @@ export async function deleteWatch(
   });
 }
 
-export async function listNotifications(): Promise<NotificationRecord[]> {
-  const data = await apiFetch<{ notifications: NotificationRecord[] }>('/api/v1/notifications');
-  return data.notifications ?? [];
+function deriveFallbackCounts(items: NotificationRecord[]): NotificationCounts {
+  const now = Date.now();
+  const counts: NotificationCounts = { active: 0, snoozed: 0, resolved: 0, dismissed: 0 };
+  for (const n of items) {
+    const st = n.effective_triage_state ?? n.triage_state ?? 'open';
+    if (st === 'resolved' || st === 'dismissed') {
+      counts.resolved += 1;
+      if (st === 'dismissed') counts.dismissed = (counts.dismissed ?? 0) + 1;
+    } else if (st === 'snoozed') {
+      const until = n.snoozed_until ? Date.parse(n.snoozed_until) : 0;
+      if (!until || until <= now) {
+        counts.active += 1;
+      } else {
+        counts.snoozed += 1;
+      }
+    } else {
+      counts.active += 1;
+    }
+  }
+  return counts;
+}
+
+export async function listNotifications(
+  state?: NotificationFilterState,
+): Promise<NotificationsListResponse> {
+  const path =
+    !state || state === 'active'
+      ? '/api/v1/notifications'
+      : `/api/v1/notifications?state=${encodeURIComponent(state)}`;
+  const data = await apiFetch<{
+    notifications?: NotificationRecord[];
+    counts?: NotificationCounts;
+    state?: NotificationFilterState;
+  }>(path);
+  const notifications = data.notifications ?? [];
+  const counts = data.counts ?? deriveFallbackCounts(notifications);
+  return {
+    notifications,
+    counts,
+    state: data.state ?? state ?? 'active',
+  };
+}
+
+export async function triageNotification(
+  notificationId: string,
+  payload: {
+    action: NotificationTriageAction;
+    duration_minutes?: number;
+    snooze_until?: string;
+    preset?: '1h' | 'tomorrow';
+  },
+): Promise<NotificationTriageResponse> {
+  return apiFetch(`/api/v1/notifications/${encodeURIComponent(notificationId)}/triage`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function openNotificationInChat(
+  notificationId: string,
+  payload?: { prompt?: string; auto_send?: boolean },
+): Promise<OpenNotificationInChatResponse> {
+  return apiFetch(`/api/v1/notifications/${encodeURIComponent(notificationId)}/open-in-chat`, {
+    method: 'POST',
+    body: JSON.stringify(payload ?? {}),
+  });
+}
+
+export async function unwatchNotification(
+  notificationId: string,
+): Promise<UnwatchNotificationResponse> {
+  return apiFetch(`/api/v1/notifications/${encodeURIComponent(notificationId)}/unwatch`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
 }

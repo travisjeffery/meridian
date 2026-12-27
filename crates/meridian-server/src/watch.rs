@@ -1,6 +1,7 @@
 use crate::quartermaster::{
     ALLOWED_QM_ENV_VARS, MAX_QM_STDERR_BYTES, MAX_QM_STDOUT_BYTES, QuartermasterBridge,
 };
+use crate::runtime::NotificationMeta;
 use crate::{AppState, RuntimeError, RuntimeHandle, api_error, runtime};
 use async_trait::async_trait;
 use axum::extract::{Path, Query, State};
@@ -16,10 +17,10 @@ use meridian_storage::{
     CreateWatchInput, Storage, StorageError, WatchPollObservationUpdate, WatchPollUpdate,
 };
 use meridian_types::{
-    ApprovalState, NodeId, NodeKind, NotificationUrgency, ProactiveRunId, ProactiveRunRecord,
-    SecretScrubber, ThreadId, TimestampMs, TurnId, TurnState, WatchId, WatchKind, WatchObservation,
-    WatchRecord, WatchSource, WatchState, WatchStatus, WatchesConfig, WorkerState,
-    validate_watch_follow_up_config, watch_observation_matches_triggers,
+    ApprovalState, NodeId, NodeKind, NotificationTriageState, NotificationUrgency, ProactiveRunId,
+    ProactiveRunRecord, SecretScrubber, ThreadId, TimestampMs, TurnId, TurnState, WatchId,
+    WatchKind, WatchObservation, WatchRecord, WatchSource, WatchState, WatchStatus, WatchesConfig,
+    WorkerState, validate_watch_follow_up_config, watch_observation_matches_triggers,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -213,7 +214,9 @@ pub fn normalize_quartermaster_status(raw: &str) -> (WatchState, bool) {
         "needs-you" | "needs_you" | "needs-me" | "needs_me" | "waiting" | "blocked"
         | "awaiting_review" | "pending_review" => (WatchState::NeedsAttention, false),
         "open" | "in_progress" | "in-progress" | "running" | "queued" | "claimed"
-        | "dispatched" | "verifying" => (WatchState::Running, false),
+        | "dispatched" | "verifying" | "for_review" | "for-review" | "in_review" | "in-review" => {
+            (WatchState::Running, false)
+        }
         _ => (WatchState::Unknown, false),
     }
 }
@@ -1624,7 +1627,7 @@ impl WatchService {
         }
     }
 
-    pub fn cancel_watch(
+    pub async fn cancel_watch(
         &self,
         runtime: &RuntimeHandle,
         watch_id: WatchId,
@@ -1634,10 +1637,16 @@ impl WatchService {
         runtime
             .atlas()
             .reschedule_watch_in_wheel(&self.storage, watch_id, None, now_ms);
+        if let Some(ref rec) = res {
+            let target_key = format!("{}:{}", rec.kind.as_str(), rec.target);
+            let _ = runtime
+                .reconcile_notifications(Some(target_key), Some(rec.watch_id.to_string()))
+                .await;
+        }
         Ok(res)
     }
 
-    pub fn cancel_watch_by_target(
+    pub async fn cancel_watch_by_target(
         &self,
         runtime: &RuntimeHandle,
         kind: WatchKind,
@@ -1656,6 +1665,10 @@ impl WatchService {
             runtime
                 .atlas()
                 .reschedule_watch_in_wheel(&self.storage, rec.watch_id, None, now_ms);
+            let target_key = format!("{}:{}", rec.kind.as_str(), rec.target);
+            let _ = runtime
+                .reconcile_notifications(Some(target_key), Some(rec.watch_id.to_string()))
+                .await;
         }
         Ok(res)
     }
@@ -1718,6 +1731,12 @@ impl WatchService {
                 .atlas()
                 .reschedule_watch_in_wheel(&self.storage, watch_id, None, now_ms);
 
+            // Auto-reconcile any open/snoozed/acknowledged alerts linked to this expired watch.
+            let target_key = format!("{}:{}", updated.kind.as_str(), updated.target);
+            let _ = runtime
+                .reconcile_notifications(Some(target_key), Some(updated.watch_id.to_string()))
+                .await;
+
             if should_notify {
                 self.emit_watch_alert(
                     runtime,
@@ -1727,6 +1746,7 @@ impl WatchService {
                     &format!("Watch Expired: {}", updated.target),
                     &summary,
                     None,
+                    NotificationTriageState::Resolved,
                     now_ms,
                 )
                 .await;
@@ -1817,10 +1837,34 @@ impl WatchService {
                     );
                 }
 
+                // Auto-reconcile open/snoozed/acknowledged alerts when the target recovers,
+                // leaves needs_attention, or completes cleanly (not on failure).
+                let target_key = format!("{}:{}", updated.kind.as_str(), updated.target);
+                let should_reconcile =
+                    matches!(obs.state, WatchState::Succeeded | WatchState::Canceled)
+                        || (obs.state == WatchState::Running
+                            && obs.notify_key.as_deref() != Some("ci_failed"));
+                if should_reconcile {
+                    let _ = runtime
+                        .reconcile_notifications(
+                            Some(target_key),
+                            Some(updated.watch_id.to_string()),
+                        )
+                        .await;
+                }
+
                 if should_notify {
                     let urgency = urgency_for_watch_observation(&obs);
                     let title = format_watch_alert_title(&updated, &obs);
                     let body = format_watch_alert_body(&obs);
+                    let initial_triage_state =
+                        if matches!(obs.state, WatchState::NeedsAttention | WatchState::Failed)
+                            || state_key == "ci_failed"
+                        {
+                            NotificationTriageState::Open
+                        } else {
+                            NotificationTriageState::Resolved
+                        };
                     self.emit_watch_alert(
                         runtime,
                         &updated,
@@ -1829,6 +1873,7 @@ impl WatchService {
                         &title,
                         &body,
                         obs.detail.as_deref(),
+                        initial_triage_state,
                         now_ms,
                     )
                     .await;
@@ -1922,7 +1967,8 @@ impl WatchService {
                         NotificationUrgency::P2Digest,
                         &format!("Watch Error: {}", updated.target),
                         &body,
-                        None,
+                        Some(&err_msg),
+                        NotificationTriageState::Open,
                         now_ms,
                     )
                     .await;
@@ -2318,6 +2364,7 @@ impl WatchService {
                 follow_up_thread_id: None,
                 follow_up_max_runs: None,
             };
+            let catchup_detail = extract_catchup_item_blocker(item);
             if let Ok((watch, true)) = self.register_watch(runtime, req, now_ms) {
                 let summary = match &title {
                     Some(t) => format!("Quartermaster task `{task_id}` ({t}) needs your attention"),
@@ -2346,7 +2393,8 @@ impl WatchService {
                     NotificationUrgency::P1Action,
                     &format!("Needs Attention: {task_id}"),
                     &summary,
-                    None,
+                    catchup_detail.as_deref(),
+                    NotificationTriageState::Open,
                     now_ms,
                 )
                 .await;
@@ -2393,6 +2441,7 @@ impl WatchService {
         title: &str,
         body: &str,
         detail: Option<&str>,
+        initial_triage_state: NotificationTriageState,
         now_ms: TimestampMs,
     ) {
         let dedup_key = format!("watch:{}:{}:{state_key}", watch.kind.as_str(), watch.target);
@@ -2400,14 +2449,46 @@ impl WatchService {
         let route = if watch.thread_id.is_some() {
             Some("/".to_string())
         } else {
-            Some("/atlas".to_string())
+            Some("/inbox".to_string())
         };
+        let target_key = format!("{}:{}", watch.kind.as_str(), watch.target);
+        let blocker_raw = detail
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(body);
+        let blocker = clip_scrubbed(blocker_raw, 280, &self.scrubber);
+        let suggested_next_action = suggested_next_action_for_watch(watch.kind, state_key);
+        let metadata_json = json!({
+            "source": "watch",
+            "blocker": blocker,
+            "suggested_next_action": suggested_next_action,
+            "watch_status": watch.status.as_str(),
+            "watch_state": watch.last_state,
+            "state_key": state_key,
+            "target_title": watch.title.as_deref().or(watch.label.as_deref()),
+        })
+        .to_string();
 
         // 1. Dispatch through Meridian's unified notification router (D-Bus, Web Push, SSE inline,
         //    and durable `notifications_log`), respecting quiet hours & urgency policy.
         runtime
-            .emit_notification(
-                urgency, &source_id, title, body, route, &dedup_key, false, now_ms,
+            .emit_notification_with_meta(
+                urgency,
+                &source_id,
+                title,
+                body,
+                route,
+                &dedup_key,
+                false,
+                now_ms,
+                NotificationMeta {
+                    target_key: Some(target_key),
+                    target_kind: Some(watch.kind.as_str().to_string()),
+                    target_id: Some(watch.target.clone()),
+                    watch_id: Some(watch.watch_id.to_string()),
+                    metadata_json: Some(metadata_json),
+                    initial_triage_state: Some(initial_triage_state),
+                },
             )
             .await;
 
@@ -2442,6 +2523,65 @@ impl WatchService {
             }
         }
     }
+}
+
+fn suggested_next_action_for_watch(kind: WatchKind, state_key: &str) -> &'static str {
+    match (kind, state_key) {
+        (WatchKind::Quartermaster, "needs_attention") => {
+            "Open in Chat to inspect task notes and unblock, or stage a Dispatch approval."
+        }
+        (WatchKind::Quartermaster, "failed") => {
+            "Open in Chat to inspect the failure details before re-dispatching."
+        }
+        (WatchKind::Quartermaster, "error") => {
+            "Open in Chat to check Quartermaster bridge status, or Unwatch if obsolete."
+        }
+        (WatchKind::Quartermaster, _) => "Task reached a non-blocking state.",
+        (WatchKind::GithubPr, "ci_failed" | "needs_attention" | "failed") => {
+            "Open in Chat to inspect failing CI checks and plan a fix."
+        }
+        (WatchKind::GithubPr, "ci_passed") => "CI checks are green; review and merge when ready.",
+        (WatchKind::GithubPr, _) => "Pull request watch completed.",
+        (WatchKind::SystemdUnit, "failed" | "needs_attention") => {
+            "Open in Chat to review the unit state and bounded log tail."
+        }
+        (WatchKind::SystemdUnit, _) => "Systemd unit reached a healthy or terminal state.",
+        (WatchKind::MeridianRun, "needs_attention") => {
+            "Review the pending Inbox approval draft blocking this run, or Open in Chat."
+        }
+        (WatchKind::MeridianRun, "failed") => {
+            "Open in Chat to inspect the failed worker node and decide on next steps."
+        }
+        (WatchKind::MeridianRun, _) => "Meridian run completed.",
+    }
+}
+
+fn extract_catchup_item_blocker(item: &Value) -> Option<String> {
+    for key in ["blocker", "reason", "latest_note", "summary", "description"] {
+        if let Some(s) = item
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.chars().take(400).collect());
+        }
+    }
+    if let Some(notes) = item.get("notes").and_then(Value::as_array)
+        && let Some(last) = notes.last()
+    {
+        for key in ["body", "content", "text"] {
+            if let Some(s) = last
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(s.chars().take(400).collect());
+            }
+        }
+    }
+    None
 }
 
 fn urgency_for_watch_observation(obs: &WatchObservation) -> NotificationUrgency {
@@ -2708,6 +2848,7 @@ async fn delete_watch(State(state): State<AppState>, Path(id): Path<String>) -> 
         .runtime
         .watches()
         .cancel_watch(&state.runtime, watch_id, runtime::now_ms())
+        .await
     {
         Ok(Some(watch)) => (
             StatusCode::OK,
@@ -2840,12 +2981,17 @@ async fn create_qm_watch(
 async fn delete_qm_watch(State(state): State<AppState>, Path(task_id): Path<String>) -> Response {
     let trimmed = task_id.trim();
     // Accept either a Quartermaster task_id or a watch_id ULID for convenience.
-    if let Ok(Some(watch)) = state.runtime.watches().cancel_watch_by_target(
-        &state.runtime,
-        WatchKind::Quartermaster,
-        trimmed,
-        runtime::now_ms(),
-    ) {
+    if let Ok(Some(watch)) = state
+        .runtime
+        .watches()
+        .cancel_watch_by_target(
+            &state.runtime,
+            WatchKind::Quartermaster,
+            trimmed,
+            runtime::now_ms(),
+        )
+        .await
+    {
         return (
             StatusCode::OK,
             Json(json!({ "canceled": true, "watch": watch })),
@@ -2853,11 +2999,11 @@ async fn delete_qm_watch(State(state): State<AppState>, Path(task_id): Path<Stri
             .into_response();
     }
     if let Ok(wid) = WatchId::from_str(trimmed)
-        && let Ok(Some(watch)) =
-            state
-                .runtime
-                .watches()
-                .cancel_watch(&state.runtime, wid, runtime::now_ms())
+        && let Ok(Some(watch)) = state
+            .runtime
+            .watches()
+            .cancel_watch(&state.runtime, wid, runtime::now_ms())
+            .await
     {
         return (
             StatusCode::OK,
