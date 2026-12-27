@@ -54,11 +54,8 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectControlGroups=yes
-ProtectKernelTunables=yes
 ProtectKernelModules=yes
-ProtectKernelLogs=yes
 ProtectClock=yes
-ProtectHostname=yes
 LockPersonality=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
@@ -67,6 +64,10 @@ RestrictSUIDSGID=yes
 # command as unsandboxed and headless print mode soft-denies it, cancelling the turn with an
 # empty reply. Allow only the namespace types the agy sandbox needs; the rest stay restricted.
 RestrictNamespaces=user mnt pid uts
+# ProtectKernelTunables, ProtectKernelLogs, and ProtectHostname each make /proc (or parts of
+# it) read-only or add bind mounts that stop agy's sandbox from mounting /proc inside its
+# namespaces ("Terminal sandbox unavailable: mount proc: operation not permitted"), which
+# leads to the same headless soft-denial and empty reply. They are left off for that reason.
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 SystemCallArchitectures=native
 UMask=0077
