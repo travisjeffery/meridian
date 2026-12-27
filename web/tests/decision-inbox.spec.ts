@@ -758,6 +758,68 @@ test('Desktop Decision Inbox: question-first card, keyboard shortcuts (j/k/e/r/1
   await assertZeroHorizontalOverflow(page);
 });
 
+test('Enter in the reply box submits the typed reply even when an earlier answer finishes late', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const spy = await setupDecisionInboxMocks(page, { failAnswerOnce: true });
+  await page.goto('/');
+  await page.getByTestId('sidebar-tab-inbox').click();
+  await expect(page.getByTestId('inbox-alert-card')).toHaveCount(3);
+
+  const firstCard = page.getByTestId('inbox-alert-card').first();
+  await firstCard.focus();
+  await page.keyboard.press('Enter');
+  await expect(firstCard.getByTestId('decision-retry-button')).toBeVisible();
+
+  // Hold the Retry response so it lands only after the user is typing a reply on the next card.
+  let releaseRetry!: () => void;
+  const retryGate = new Promise<void>((resolve) => {
+    releaseRetry = resolve;
+  });
+  let retryStarted = false;
+  let retryFinished = false;
+  await page.route('**/api/v1/notifications/*/answer', async (route) => {
+    retryStarted = true;
+    await retryGate;
+    await route.fallback();
+    retryFinished = true;
+  });
+
+  await firstCard.getByTestId('decision-retry-button').click();
+  await expect.poll(() => retryStarted).toBe(true);
+  await expect(page.getByTestId('inbox-alert-card')).toHaveCount(2);
+  const nextCard = page.getByTestId('inbox-alert-card').first();
+  await expect(nextCard).toHaveAttribute('data-notification-id', '01JH000000000000000000D002');
+
+  await nextCard.getByTestId('decision-reply-input').click();
+  const replyInput = nextCard.getByTestId('decision-reply-input');
+  await expect(replyInput).toBeFocused();
+  await page.keyboard.type('Approve #19529 only; hold #19551 for doc fix 12 jer');
+
+  // The earlier Retry now completes and refreshes the list while the reply is being typed.
+  releaseRetry();
+  await expect.poll(() => retryFinished).toBe(true);
+  await page.waitForTimeout(300);
+  await expect(replyInput).toBeFocused();
+  await expect(replyInput).toHaveValue('Approve #19529 only; hold #19551 for doc fix 12 jer');
+  await expect(nextCard.getByTestId('alert-overflow-menu')).toHaveCount(0);
+
+  for (let i = 0; i < ' 12 jer'.length; i++) await page.keyboard.press('Backspace');
+  await expect(replyInput).toHaveValue('Approve #19529 only; hold #19551 for doc fix');
+  await page.keyboard.press('Enter');
+
+  await expect.poll(() => spy.answerPayloads.length).toBe(3);
+  expect(spy.answerPayloads[spy.answerPayloads.length - 1]).toEqual({
+    id: '01JH000000000000000000D002',
+    body: {
+      free_text: 'Approve #19529 only; hold #19551 for doc fix',
+      expected_content_hash: '1122334455667788',
+      skip_dispatch: false,
+    },
+  });
+});
+
 test('Mobile Decision Inbox (390x844): compact cards, >=44px touch targets, one-tap submit resolves and advances, zero overflow', async ({
   page,
 }) => {

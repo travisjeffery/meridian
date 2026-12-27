@@ -342,6 +342,25 @@
     }
   }
 
+  // Focus moves that happen when an async action finishes (answer, retry, snooze,
+  // dismiss, undo, unwatch) must not yank focus away from a reply the user has
+  // started typing in the meantime. Otherwise Enter in the reply box lands on the
+  // card and submits the recommended option instead of the typed reply.
+  async function focusCardDomAfterAction(notificationId: string | null) {
+    if (isEditableElement(document.activeElement)) return;
+    focusedNotificationId = notificationId;
+    if (!notificationId) return;
+    await tick();
+    if (isEditableElement(document.activeElement)) return;
+    const el = document.querySelector<HTMLElement>(
+      `[data-testid="inbox-alert-card"][data-notification-id="${CSS.escape(notificationId)}"]`,
+    );
+    if (el) {
+      el.focus({ preventScroll: true });
+      el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }
+
   async function focusReplyInputFor(notificationId: string) {
     focusedNotificationId = notificationId;
     await tick();
@@ -406,7 +425,7 @@
 
     if (isDirectDelivery && alertFilter === 'active') {
       hideCardOptimistically(id);
-      void focusCardDom(nextFocusId);
+      void focusCardDomAfterAction(nextFocusId);
     }
 
     try {
@@ -451,14 +470,14 @@
       await onRefresh();
       restoreOptimisticCard(id);
       if (nextFocusId) {
-        await focusCardDom(nextFocusId);
+        await focusCardDomAfterAction(nextFocusId);
       }
     } catch (e) {
       // Restore card immediately on failure, keep draft intact, and enable one-tap Retry.
       restoreOptimisticCard(id);
       failedAttempts = { ...failedAttempts, [id]: requestPayload };
       setAlertError(id, e instanceof Error ? e.message : String(e));
-      await focusCardDom(id);
+      await focusCardDomAfterAction(id);
     } finally {
       alertBusyId = null;
     }
@@ -567,7 +586,7 @@
     feedback = null;
     if (alertFilter === 'active') {
       hideCardOptimistically(id);
-      void focusCardDom(nextFocusId);
+      void focusCardDomAfterAction(nextFocusId);
     }
     try {
       const res = await triageNotification(
@@ -587,12 +606,12 @@
       await onRefresh();
       restoreOptimisticCard(id);
       if (nextFocusId) {
-        await focusCardDom(nextFocusId);
+        await focusCardDomAfterAction(nextFocusId);
       }
     } catch (e) {
       restoreOptimisticCard(id);
       setAlertError(id, e instanceof Error ? e.message : String(e));
-      await focusCardDom(id);
+      await focusCardDomAfterAction(id);
     } finally {
       alertBusyId = null;
     }
@@ -613,7 +632,7 @@
     feedback = null;
     if (willLeaveActive) {
       hideCardOptimistically(id);
-      void focusCardDom(nextFocusId);
+      void focusCardDomAfterAction(nextFocusId);
     }
     try {
       await triageNotification(id, { action });
@@ -633,13 +652,13 @@
       await onRefresh();
       restoreOptimisticCard(id);
       if (nextFocusId) {
-        await focusCardDom(nextFocusId);
+        await focusCardDomAfterAction(nextFocusId);
       }
     } catch (e) {
       restoreOptimisticCard(id);
       setAlertError(id, e instanceof Error ? e.message : String(e));
       if (willLeaveActive) {
-        await focusCardDom(id);
+        await focusCardDomAfterAction(id);
       }
     } finally {
       alertBusyId = null;
@@ -655,7 +674,7 @@
       feedback = { tone: 'ok', text: 'Restored alert to Active.' };
       await onRefresh();
       if (alertFilter === 'active') {
-        await focusCardDom(notificationId);
+        await focusCardDomAfterAction(notificationId);
       }
     } catch (e) {
       feedback = { tone: 'err', text: e instanceof Error ? e.message : String(e) };
@@ -680,7 +699,7 @@
       };
       await onRefresh();
       if (nextFocusId) {
-        await focusCardDom(nextFocusId);
+        await focusCardDomAfterAction(nextFocusId);
       }
     } catch (e) {
       setAlertError(id, e instanceof Error ? e.message : String(e));
