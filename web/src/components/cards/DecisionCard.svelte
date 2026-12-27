@@ -21,7 +21,7 @@
 
 <section
   data-testid="card-decision"
-  class="w-full max-w-full min-w-0 rounded-2xl border border-slate-800 bg-[#10151f] p-3.5 space-y-3"
+  class="w-full max-w-full min-w-0 rounded-2xl border border-slate-800 bg-raised p-3.5 space-y-3"
 >
   <div class="flex flex-wrap items-start justify-between gap-2">
     <div class="min-w-0 flex-1 space-y-1">
@@ -56,7 +56,7 @@
         data-testid={`decision-option-${opt.id}`}
         class="rounded-xl border p-3 space-y-2 transition {selectedId === opt.id
           ? 'border-teal-400/80 bg-teal-500/10'
-          : 'border-slate-800 bg-[#0a0e14]'}"
+          : 'border-slate-800 bg-inset'}"
       >
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex flex-wrap items-center gap-1.5 min-w-0">

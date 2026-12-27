@@ -4,8 +4,8 @@
   "description": "Local-first personal assistant and agentic OS",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#0b0e13",
-  "theme_color": "#0b0e13",
+  "background_color": "#faf6ea",
+  "theme_color": "#faf6ea",
   "icons": [
     {
       "src": "/icon.svg",

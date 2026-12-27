@@ -653,7 +653,7 @@
 
 <div class="mx-auto flex w-full max-w-3xl flex-col gap-3 py-4" data-testid="inbox-view">
   <!-- Compact controls & WebAuthn / Web Push status -->
-  <div class="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-800/80 bg-[#10151f] p-3">
+  <div class="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-800/80 bg-raised p-3">
     <div class="flex flex-wrap items-center gap-1.5">
       <button
         type="button"
@@ -733,7 +733,7 @@
   {/if}
 
   {#if filteredApprovals.length === 0}
-    <div class="rounded-2xl border border-slate-800/80 bg-[#10151f]/80 p-6 text-center space-y-1.5">
+    <div class="rounded-2xl border border-slate-800/80 bg-raised/80 p-6 text-center space-y-1.5">
       <div class="text-sm font-semibold text-slate-200">Inbox Clear</div>
       <p class="text-xs text-slate-400">
         All external writes (`W2_WriteExternal`) stage a BLAKE3 payload-bound draft here before executing.
@@ -745,8 +745,8 @@
         data-testid="approval-card"
         data-intent-id={item.intent_id}
         class="w-full max-w-full rounded-2xl border p-4 space-y-3 transition {highlightedIntentId === item.intent_id
-          ? 'border-teal-400/80 bg-[#121a26] ring-1 ring-teal-400/40'
-          : 'border-slate-800 bg-[#10151f]'}"
+          ? 'border-teal-400/80 bg-selected ring-1 ring-teal-400/40'
+          : 'border-slate-800 bg-raised'}"
       >
         <!-- Header row: server.tool, risk badge, BLAKE3 digest & revision badge -->
         <div class="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
@@ -805,7 +805,7 @@
 
         <!-- Payload Preview or Inline JSON Editor -->
         {#if editingId === item.intent_id}
-          <div class="space-y-2 rounded-xl border border-teal-500/40 bg-[#0a0e14] p-3">
+          <div class="space-y-2 rounded-xl border border-teal-500/40 bg-inset p-3">
             <label
               for="edit-payload-{item.intent_id}"
               class="block text-[11px] uppercase tracking-wider text-teal-300"
@@ -817,14 +817,14 @@
               data-testid="approval-edit-textarea"
               bind:value={editJsonText}
               rows="5"
-              class="mobile-safe-input w-full rounded-xl border border-slate-700 bg-[#111620] p-2.5 font-mono text-slate-100 focus:border-teal-400 focus:outline-none"
+              class="mobile-safe-input w-full rounded-xl border border-slate-700 bg-elevated p-2.5 font-mono text-slate-100 focus:border-teal-400 focus:outline-none"
             ></textarea>
             <input
               type="text"
               bind:value={editNote}
               placeholder="Optional edit note..."
               aria-label="Edit note"
-              class="mobile-safe-input w-full rounded-xl border border-slate-700 bg-[#111620] px-3 py-2 text-slate-100 placeholder-slate-400 focus:border-teal-400 focus:outline-none"
+              class="mobile-safe-input w-full rounded-xl border border-slate-700 bg-elevated px-3 py-2 text-slate-100 placeholder-slate-400 focus:border-teal-400 focus:outline-none"
             />
             <div class="flex flex-wrap items-center gap-2">
               <button
@@ -846,7 +846,7 @@
             </div>
           </div>
         {:else}
-          <div class="rounded-xl border border-slate-800 bg-[#080b10] overflow-hidden">
+          <div class="rounded-xl border border-slate-800 bg-inset overflow-hidden">
             <div class="flex items-center justify-between border-b border-slate-800/80 px-3 py-1.5 text-[11px] text-slate-400">
               <span>Canonical Payload Preview</span>
               <span class="font-mono truncate max-w-[55%]">idem:{item.idempotency_key_hex.slice(0, 12)}</span>
@@ -878,7 +878,7 @@
               bind:value={rejectReason}
               placeholder="Optional rejection reason..."
               aria-label="Rejection reason"
-              class="mobile-safe-input min-w-0 flex-1 rounded-xl border border-slate-700 bg-[#111620] px-3 py-2 text-slate-100 placeholder-slate-400"
+              class="mobile-safe-input min-w-0 flex-1 rounded-xl border border-slate-700 bg-elevated px-3 py-2 text-slate-100 placeholder-slate-400"
             />
             <button
               type="button"
@@ -978,7 +978,7 @@
   {#if totalAlertCount > 0 || notifications.length > 0 || alertFilter !== 'active'}
     <section
       data-testid="inbox-notifications-section"
-      class="w-full max-w-full rounded-2xl border border-slate-800/80 bg-[#10151f] p-3.5 space-y-3"
+      class="w-full max-w-full rounded-2xl border border-slate-800/80 bg-raised p-3.5 space-y-3"
     >
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="min-w-0">
@@ -1026,7 +1026,7 @@
       {#if notifications.length === 0}
         <div
           data-testid="inbox-alerts-empty"
-          class="rounded-xl border border-slate-800/80 bg-[#0b0e13] px-4 py-5 text-center text-xs text-slate-400"
+          class="rounded-xl border border-slate-800/80 bg-base px-4 py-5 text-center text-xs text-slate-400"
         >
           {#if alertFilter === 'active'}
             No active alerts — all caught up.
@@ -1045,11 +1045,11 @@
               data-triage-state={card.stateNow}
               class="w-full max-w-full rounded-xl border p-3 transition {card.activeCard
                 ? card.note.urgency === 'p0_critical'
-                  ? 'border-rose-500/45 bg-[#120d12]'
+                  ? 'border-rose-500/45 bg-danger-surface'
                   : card.note.urgency === 'p1_action'
-                    ? 'border-amber-500/35 bg-[#11151d]'
-                    : 'border-slate-800 bg-[#0b0e13]'
-                : 'border-slate-800/80 bg-[#0b0e13]/80'}"
+                    ? 'border-amber-500/35 bg-raised'
+                    : 'border-slate-800 bg-base'
+                : 'border-slate-800/80 bg-base/80'}"
             >
               <div data-testid="inbox-notification-card" class="space-y-2.5">
                 <!-- Header: badges + title + timestamp -->
@@ -1286,7 +1286,7 @@
   <!-- Weekly Reflector Self-Improvement Proposals (Inbox-Gated Promotion) -->
   <section
     data-testid="reflector-proposals-section"
-    class="rounded-2xl border border-slate-800/80 bg-[#10151f] p-3.5 space-y-3"
+    class="rounded-2xl border border-slate-800/80 bg-raised p-3.5 space-y-3"
   >
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="min-w-0">
@@ -1317,7 +1317,7 @@
         {#each reflectorProposals as prop (prop.proposal_id)}
           <article
             data-testid="reflector-proposal-card"
-            class="rounded-xl border border-slate-800 bg-[#0b0e13] p-3 space-y-2"
+            class="rounded-xl border border-slate-800 bg-base p-3 space-y-2"
           >
             <div class="flex flex-wrap items-start justify-between gap-2">
               <div class="min-w-0 flex-1 space-y-1">
@@ -1348,7 +1348,7 @@
             </div>
 
             {#if prop.skill_diff_text}
-              <pre class="max-h-40 max-w-full overflow-x-auto rounded-lg border border-slate-800 bg-[#080b10] p-2 font-mono text-[11px] leading-relaxed text-emerald-200">{prop.skill_diff_text}</pre>
+              <pre class="max-h-40 max-w-full overflow-x-auto rounded-lg border border-slate-800 bg-inset p-2 font-mono text-[11px] leading-relaxed text-emerald-200">{prop.skill_diff_text}</pre>
             {/if}
 
             {#if prop.status === 'pending'}
@@ -1389,13 +1389,13 @@
     aria-label="WebAuthn Passkey Step-Up"
     data-testid="webauthn-stepup-modal"
   >
-    <div class="w-full max-w-md rounded-2xl border border-amber-500/50 bg-[#10151f] p-5 space-y-4 shadow-2xl">
+    <div class="w-full max-w-md rounded-2xl border border-amber-500/50 bg-raised p-5 space-y-4 shadow-2xl">
       <div class="space-y-1">
         <h2 class="text-sm font-semibold text-amber-200">Passkey Confirmation Required</h2>
         <p class="text-xs text-slate-300">{stepUpModal.info.message}</p>
       </div>
 
-      <div class="rounded-xl border border-slate-800 bg-[#080b10] p-3 text-xs space-y-1">
+      <div class="rounded-xl border border-slate-800 bg-inset p-3 text-xs space-y-1">
         <div class="text-slate-400">
           Action: <span class="font-mono text-slate-100">{stepUpModal.intent.server}.{stepUpModal.intent.tool_name}</span>
         </div>

@@ -20,14 +20,14 @@
   const fallbackSrcdoc = $derived.by(() => {
     if (contentUrl || !content) return undefined;
     const metaCsp = `<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="${STRICT_SANDBOX_CSP}">`;
-    const baseStyle = `<style>html,body{margin:0;padding:12px;max-width:100%;overflow-x:hidden;background:#080b10;color:#eef2f7;font-family:-apple-system,BlinkMacSystemFont,Inter,system-ui,sans-serif;box-sizing:border-box;}*,*::before,*::after{box-sizing:border-box;}svg{max-width:100%;height:auto;}</style>`;
+    const baseStyle = `<style>html,body{margin:0;padding:12px;max-width:100%;overflow-x:hidden;background:light-dark(#f1eee2,#1e1e1c);color:light-dark(#252523,#faf6ea);color-scheme:light dark;font-family:-apple-system,BlinkMacSystemFont,Inter,system-ui,sans-serif;box-sizing:border-box;}*,*::before,*::after{box-sizing:border-box;}svg{max-width:100%;height:auto;}</style>`;
     return `<!doctype html><html><head>${metaCsp}${baseStyle}</head><body>${content}</body></html>`;
   });
 </script>
 
 <div
   data-testid="artifact-frame-container"
-  class="w-full max-w-full min-w-0 rounded-2xl border border-slate-800 bg-[#0d1118] p-3 space-y-2"
+  class="w-full max-w-full min-w-0 rounded-2xl border border-slate-800 bg-inset p-3 space-y-2"
 >
   <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
     <div class="flex flex-wrap items-center gap-1.5 min-w-0">
@@ -60,7 +60,7 @@
       sandbox="allow-scripts"
       referrerpolicy="no-referrer"
       src={contentUrl}
-      class="block w-full max-w-full rounded-xl border border-slate-800 bg-[#080b10]"
+      class="block w-full max-w-full rounded-xl border border-slate-800 bg-inset"
       style={`height: ${heightPx}px;`}
     ></iframe>
   {:else}
@@ -70,7 +70,7 @@
       sandbox="allow-scripts"
       referrerpolicy="no-referrer"
       srcdoc={fallbackSrcdoc}
-      class="block w-full max-w-full rounded-xl border border-slate-800 bg-[#080b10]"
+      class="block w-full max-w-full rounded-xl border border-slate-800 bg-inset"
       style={`height: ${heightPx}px;`}
     ></iframe>
   {/if}

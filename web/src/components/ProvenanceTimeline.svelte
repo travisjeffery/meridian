@@ -55,7 +55,7 @@
 
 <div data-testid="provenance-timeline" class="w-full max-w-full min-w-0 space-y-3">
   {#if loading}
-    <div class="rounded-xl border border-slate-800 bg-[#10151f] p-4 text-xs text-slate-400">
+    <div class="rounded-xl border border-slate-800 bg-raised p-4 text-xs text-slate-400">
       Computing causal backward-slice...
     </div>
   {:else if error}
@@ -63,12 +63,12 @@
       {error}
     </div>
   {:else if !slice}
-    <div class="rounded-xl border border-slate-800 bg-[#10151f] p-4 text-xs text-slate-400">
+    <div class="rounded-xl border border-slate-800 bg-raised p-4 text-xs text-slate-400">
       Select any answer, artifact, approval, worker node, or memory claim to inspect its causal backward-slice.
     </div>
   {:else}
     <!-- Target summary header -->
-    <div class="rounded-xl border border-slate-800 bg-[#10151f] p-3 space-y-1.5">
+    <div class="rounded-xl border border-slate-800 bg-raised p-3 space-y-1.5">
       <div class="flex flex-wrap items-center gap-1.5">
         <span class="rounded-md border border-teal-400/50 bg-teal-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-teal-200">
           {slice.target_kind}
@@ -120,7 +120,7 @@
         {#each slice.mcp_evidence as ev (ev.event_id)}
           <div
             data-testid="provenance-mcp-evidence"
-            class="rounded-xl border border-slate-800 bg-[#0d1118] p-2.5 text-xs space-y-1"
+            class="rounded-xl border border-slate-800 bg-inset p-2.5 text-xs space-y-1"
           >
             <div class="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
               <span class="text-sky-200 font-semibold">{ev.server}.{ev.tool}</span>
@@ -148,7 +148,7 @@
           Memory Claims ({slice.memory_claims.length})
         </div>
         {#each slice.memory_claims as mc (mc.claim_id)}
-          <div class="rounded-xl border border-slate-800 bg-[#0d1118] p-2.5 text-xs space-y-0.5">
+          <div class="rounded-xl border border-slate-800 bg-inset p-2.5 text-xs space-y-0.5">
             <div class="font-mono text-[11px] text-violet-200">
               {mc.entity_name}.{mc.predicate} ({mc.source_kind})
             </div>
@@ -165,7 +165,7 @@
           Compaction Pointers ({slice.compaction_pointers.length})
         </div>
         {#each slice.compaction_pointers as cp (cp.compaction_id)}
-          <div class="rounded-xl border border-slate-800 bg-[#0d1118] p-2.5 font-mono text-[11px] text-slate-300">
+          <div class="rounded-xl border border-slate-800 bg-inset p-2.5 font-mono text-[11px] text-slate-300">
             seq {cp.span_start_seq}..={cp.span_end_seq} · {cp.tokens_before}→{cp.tokens_after} tok · {cp.pointer_count} stubs · b3:{cp.summary_cas_hash.slice(0, 10)}
           </div>
         {/each}
@@ -179,7 +179,7 @@
           Approval &amp; Outbox Records ({slice.outbox_records.length})
         </div>
         {#each slice.outbox_records as ob (ob.intent_id)}
-          <div class="rounded-xl border border-slate-800 bg-[#0d1118] p-2.5 text-xs space-y-1">
+          <div class="rounded-xl border border-slate-800 bg-inset p-2.5 text-xs space-y-1">
             <div class="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
               <span class="font-semibold text-amber-200">{ob.server}.{ob.tool_name}</span>
               <span class="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-200">
@@ -226,7 +226,7 @@
         {#each slice.timeline as node (node.event_id)}
           <li
             data-testid="provenance-timeline-node"
-            class="rounded-xl border border-slate-800 bg-[#0d1118] overflow-hidden"
+            class="rounded-xl border border-slate-800 bg-inset overflow-hidden"
           >
             <button
               type="button"

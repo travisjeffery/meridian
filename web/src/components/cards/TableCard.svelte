@@ -69,7 +69,7 @@
 
 <section
   data-testid="card-table"
-  class="w-full max-w-full min-w-0 rounded-2xl border border-slate-800 bg-[#10151f] p-3.5 space-y-2.5"
+  class="w-full max-w-full min-w-0 rounded-2xl border border-slate-800 bg-raised p-3.5 space-y-2.5"
 >
   <div class="flex flex-wrap items-start justify-between gap-2">
     <div class="min-w-0 flex-1">
@@ -106,11 +106,11 @@
       bind:value={filterText}
       placeholder="Filter rows..."
       aria-label="Filter table rows"
-      class="mobile-safe-input w-full rounded-xl border border-slate-700/80 bg-[#0a0e14] px-3 py-2 text-slate-100 placeholder-slate-400 focus:border-teal-400/70 focus:outline-none"
+      class="mobile-safe-input w-full rounded-xl border border-slate-700/80 bg-inset px-3 py-2 text-slate-100 placeholder-slate-400 focus:border-teal-400/70 focus:outline-none"
     />
   {/if}
 
-  <div class="max-w-full overflow-x-auto rounded-xl border border-slate-800 bg-[#0a0e14]">
+  <div class="max-w-full overflow-x-auto rounded-xl border border-slate-800 bg-inset">
     <table class="w-max min-w-full border-collapse text-left text-xs">
       <thead>
         <tr class="border-b border-slate-800 bg-slate-900/80">
