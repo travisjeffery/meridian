@@ -17,17 +17,19 @@ use meridian_types::{
     CadenceId, CadenceRecord, CadenceSpec, CallId, CasHash, CasPointerStub, CompactionId,
     CompactionNode, EdgeCondition, EventActor, EventEnvelope, EventId, EventPayload, FeedbackId,
     FeedbackRecord, FeedbackSignalKind, HarnessKind, LeaseId, MediaAttachmentRecord, MediaId,
-    MediaKind, MessageId, ModelTier, NodeId, NodeKind, NotificationId, NotificationUrgency,
-    OutboxIntentId, OutboxState, ProactiveRunId, ProactiveRunRecord, ReflectorProposalId,
-    ReflectorProposalKind, ReflectorProposalRecord, ReflectorProposalStatus, SecurityLayer,
-    SentinelId, SentinelRecord, SentinelSnooze, SentinelSpec, ThreadId, TimestampMs, ToolState,
-    TraceId, TurnId, TurnState, WatchId, WatchKind, WatchRecord, WatchSource, WatchStatus,
-    WorkerState,
+    MediaKind, MessageId, ModelTier, NodeId, NodeKind, NotificationCounts, NotificationFilterState,
+    NotificationId, NotificationTriageState, NotificationUrgency, OutboxIntentId, OutboxState,
+    ProactiveRunId, ProactiveRunRecord, ReflectorProposalId, ReflectorProposalKind,
+    ReflectorProposalRecord, ReflectorProposalStatus, SecurityLayer, SentinelId, SentinelRecord,
+    SentinelSnooze, SentinelSpec, ThreadId, TimestampMs, ToolState, TraceId, TurnId, TurnState,
+    WatchId, WatchKind, WatchRecord, WatchSource, WatchStatus, WorkerState,
+    derive_notification_target, format_rfc3339_utc_ms, is_notification_effectively_active,
+    is_snooze_expired, parse_target_key,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -43,7 +45,15 @@ const WATCH_FOLLOWUPS_SCHEMA_SQL: &str =
     include_str!("../../../migrations/0006_watch_followups.sql");
 const MEDIA_ATTACHMENTS_SCHEMA_SQL: &str =
     include_str!("../../../migrations/0007_media_attachments.sql");
+const NOTIFICATION_TRIAGE_SCHEMA_SQL: &str =
+    include_str!("../../../migrations/0008_notification_triage.sql");
 const READER_POOL_SIZE: usize = 8;
+
+const NOTIFICATION_SELECT_SQL: &str =
+    "SELECT notification_id, urgency, channel, title, body, route, dedup_key, status, created_at_ms,
+            triage_state, snoozed_until, resolved_at, target_key, target_kind, target_id,
+            watch_id, thread_id, occurrence_count, last_seen_at, metadata_json
+     FROM notifications_log";
 
 const WATCH_SELECT_SQL: &str =
     "SELECT watch_id, kind, target, thread_id, source, label, title, created_at_ms,
@@ -1137,44 +1147,161 @@ impl Storage {
         limit: usize,
     ) -> Result<Vec<NotificationRecord>, StorageError> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT notification_id, urgency, channel, title, body, route, dedup_key, status, created_at_ms
-                 FROM notifications_log
+            let sql = format!(
+                "{NOTIFICATION_SELECT_SQL}
                  ORDER BY created_at_ms ASC, notification_id ASC
-                 LIMIT ?1",
-            )?;
+                 LIMIT ?1"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt
-                .query_map(params![limit as i64], |row| {
+                .query_map(params![limit as i64], read_notification_raw_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut out = Vec::with_capacity(rows.len());
+            for raw in rows {
+                out.push(decode_notification_row(raw)?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn get_notification(
+        &self,
+        notification_id: NotificationId,
+    ) -> Result<Option<NotificationRecord>, StorageError> {
+        self.with_reader(|conn| {
+            let sql = format!("{NOTIFICATION_SELECT_SQL} WHERE notification_id = ?1");
+            let raw = conn
+                .query_row(
+                    &sql,
+                    params![notification_id.to_string()],
+                    read_notification_raw_row,
+                )
+                .optional()?;
+            match raw {
+                Some(r) => Ok(Some(decode_notification_row(r)?)),
+                None => Ok(None),
+            }
+        })
+    }
+
+    /// Returns the most recent collapsible (`open`, `snoozed`, `acknowledged`) notification
+    /// matching `target_key`, if any.
+    pub fn find_collapsible_notification_by_target(
+        &self,
+        target_key: &str,
+    ) -> Result<Option<NotificationRecord>, StorageError> {
+        self.with_reader(|conn| {
+            let sql = format!(
+                "{NOTIFICATION_SELECT_SQL}
+                 WHERE target_key = ?1
+                   AND triage_state IN ('open', 'snoozed', 'acknowledged')
+                 ORDER BY created_at_ms DESC, notification_id DESC
+                 LIMIT 1"
+            );
+            let raw = conn
+                .query_row(&sql, params![target_key], read_notification_raw_row)
+                .optional()?;
+            match raw {
+                Some(r) => Ok(Some(decode_notification_row(r)?)),
+                None => Ok(None),
+            }
+        })
+    }
+
+    /// Lists notifications filtered by triage state (accounting for expired snoozes at `now_ms`)
+    /// ordered most-recently-seen first, together with global `NotificationCounts`.
+    pub fn list_notifications_filtered(
+        &self,
+        filter: NotificationFilterState,
+        limit: usize,
+        now_ms: TimestampMs,
+    ) -> Result<(Vec<NotificationRecord>, NotificationCounts), StorageError> {
+        self.with_reader(|conn| {
+            let sql = format!(
+                "{NOTIFICATION_SELECT_SQL}
+                 ORDER BY COALESCE(last_seen_at, '') DESC, created_at_ms DESC, notification_id DESC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map([], read_notification_raw_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let mut counts = NotificationCounts::default();
+            let mut filtered = Vec::new();
+            let cap = limit.clamp(1, 500);
+
+            for raw in rows {
+                let rec = decode_notification_row(raw)?;
+                let eff_active = is_notification_effectively_active(
+                    rec.triage_state,
+                    rec.snoozed_until.as_deref(),
+                    now_ms,
+                );
+                let is_active_snooze =
+                    rec.triage_state == NotificationTriageState::Snoozed && !eff_active;
+                let is_dismissed = rec.triage_state == NotificationTriageState::Dismissed;
+                let is_resolved_bucket = matches!(
+                    rec.triage_state,
+                    NotificationTriageState::Resolved | NotificationTriageState::Dismissed
+                );
+
+                if eff_active {
+                    counts.active += 1;
+                } else if is_active_snooze {
+                    counts.snoozed += 1;
+                } else if is_resolved_bucket {
+                    counts.resolved += 1;
+                    if is_dismissed {
+                        counts.dismissed += 1;
+                    }
+                }
+
+                let matches = match filter {
+                    NotificationFilterState::Active => eff_active,
+                    NotificationFilterState::Snoozed => is_active_snooze,
+                    NotificationFilterState::Resolved => is_resolved_bucket,
+                    NotificationFilterState::Dismissed => is_dismissed,
+                    NotificationFilterState::All => true,
+                };
+                if matches && filtered.len() < cap {
+                    filtered.push(rec);
+                }
+            }
+            Ok((filtered, counts))
+        })
+    }
+
+    pub fn get_notification_counts(
+        &self,
+        now_ms: TimestampMs,
+    ) -> Result<NotificationCounts, StorageError> {
+        let (_, counts) =
+            self.list_notifications_filtered(NotificationFilterState::All, 1, now_ms)?;
+        Ok(counts)
+    }
+
+    /// Returns sets of currently active watch IDs and `(kind, target)` pairs for O(1) enrichment
+    /// of notification cards with `watch_active`.
+    pub fn active_watch_lookup(&self) -> Result<ActiveWatchLookup, StorageError> {
+        self.with_reader(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT watch_id, kind, target FROM watches WHERE status = 'active'")?;
+            let rows = stmt
+                .query_map([], |r| {
                     Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, Option<String>>(5)?,
-                        row.get::<_, String>(6)?,
-                        row.get::<_, String>(7)?,
-                        row.get::<_, i64>(8)?,
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
-            let mut out = Vec::with_capacity(rows.len());
-            for (id_s, urg_s, ch, title, body, route, dedup_key, status, created_at_ms) in rows {
-                let urgency: NotificationUrgency = serde_json::from_str(&format!("\"{urg_s}\""))?;
-                out.push(NotificationRecord {
-                    notification_id: NotificationId::from_str(&id_s)
-                        .map_err(|e| StorageError::CorruptRow(format!("notification_id: {e}")))?,
-                    urgency,
-                    channel: ch,
-                    title,
-                    body,
-                    route,
-                    dedup_key,
-                    status,
-                    created_at_ms,
-                });
+            let mut ids = HashSet::with_capacity(rows.len());
+            let mut targets = HashSet::with_capacity(rows.len());
+            for (wid, kind, target) in rows {
+                ids.insert(wid);
+                targets.insert((kind, target));
             }
-            Ok(out)
+            Ok((ids, targets))
         })
     }
 
@@ -3379,7 +3506,240 @@ fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
             [],
         )?;
     }
+    let has_v8: bool = conn
+        .query_row(
+            "SELECT 1 FROM schema_migrations WHERE version = 8",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if !has_v8 {
+        apply_migration_0008(conn)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (8, 0)",
+            [],
+        )?;
+    }
     Ok(())
+}
+
+fn apply_migration_0008(conn: &Connection) -> Result<(), StorageError> {
+    let mut existing_cols = HashSet::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(notifications_log)")?;
+        let cols = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for col in cols {
+            existing_cols.insert(col);
+        }
+    }
+
+    if !existing_cols.contains("triage_state") {
+        conn.execute_batch(NOTIFICATION_TRIAGE_SCHEMA_SQL)?;
+    } else {
+        // Defensive idempotency if a partially migrated DB already has some columns.
+        let alter_defs: &[(&str, &str)] = &[
+            ("snoozed_until", "TEXT"),
+            ("resolved_at", "TEXT"),
+            ("target_key", "TEXT"),
+            ("target_kind", "TEXT"),
+            ("target_id", "TEXT"),
+            ("watch_id", "TEXT"),
+            ("thread_id", "TEXT"),
+            ("occurrence_count", "INTEGER NOT NULL DEFAULT 1"),
+            ("last_seen_at", "TEXT"),
+            ("metadata_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ];
+        for (col, ddl) in alter_defs {
+            if !existing_cols.contains(*col) {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE notifications_log ADD COLUMN {col} {ddl};"
+                ))?;
+            }
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_notifications_target_triage
+                 ON notifications_log(target_key, triage_state);
+             CREATE INDEX IF NOT EXISTS idx_notifications_triage_snooze
+                 ON notifications_log(triage_state, snoozed_until);
+             CREATE INDEX IF NOT EXISTS idx_notifications_watch_id
+                 ON notifications_log(watch_id);",
+        )?;
+    }
+
+    backfill_notification_triage_rows(conn)?;
+    Ok(())
+}
+
+fn backfill_notification_triage_rows(conn: &Connection) -> Result<(), StorageError> {
+    struct BackfillRow {
+        notif_id: String,
+        title: String,
+        dedup_key: String,
+        created_at_ms: i64,
+        target_key: Option<String>,
+        last_seen_at: Option<String>,
+    }
+    let rows: Vec<BackfillRow> = {
+        let mut stmt = conn.prepare(
+            "SELECT notification_id, title, dedup_key, created_at_ms, target_key, last_seen_at
+             FROM notifications_log",
+        )?;
+        stmt.query_map([], |r| {
+            Ok(BackfillRow {
+                notif_id: r.get(0)?,
+                title: r.get(1)?,
+                dedup_key: r.get(2)?,
+                created_at_ms: r.get(3)?,
+                target_key: r.get(4)?,
+                last_seen_at: r.get(5)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+
+    for row in rows {
+        let exact_last_seen = format_rfc3339_utc_ms(row.created_at_ms);
+        let derived = if row.target_key.is_none() {
+            derive_notification_target(&row.title, &row.dedup_key)
+        } else {
+            None
+        };
+        if let Some(target) = derived {
+            conn.execute(
+                "UPDATE notifications_log
+                 SET target_kind = COALESCE(target_kind, ?1),
+                     target_id = COALESCE(target_id, ?2),
+                     target_key = COALESCE(target_key, ?3),
+                     last_seen_at = ?4
+                 WHERE notification_id = ?5",
+                params![
+                    target.kind,
+                    target.id,
+                    target.key,
+                    exact_last_seen,
+                    row.notif_id
+                ],
+            )?;
+        } else if row.last_seen_at.as_deref() != Some(exact_last_seen.as_str()) {
+            conn.execute(
+                "UPDATE notifications_log SET last_seen_at = ?1 WHERE notification_id = ?2",
+                params![exact_last_seen, row.notif_id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub type ActiveWatchLookup = (HashSet<String>, HashSet<(String, String)>);
+
+#[allow(clippy::type_complexity)]
+type NotificationRawRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+    String,
+    i64,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    i64,
+    Option<String>,
+    String,
+);
+
+fn read_notification_raw_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<NotificationRawRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+        row.get(11)?,
+        row.get(12)?,
+        row.get(13)?,
+        row.get(14)?,
+        row.get(15)?,
+        row.get(16)?,
+        row.get(17)?,
+        row.get(18)?,
+        row.get(19)?,
+    ))
+}
+
+fn decode_notification_row(raw: NotificationRawRow) -> Result<NotificationRecord, StorageError> {
+    let (
+        id_s,
+        urg_s,
+        channel,
+        title,
+        body,
+        route,
+        dedup_key,
+        status,
+        created_at_ms,
+        triage_s,
+        snoozed_until,
+        resolved_at,
+        target_key,
+        target_kind,
+        target_id,
+        watch_id,
+        thread_id_s,
+        occ_i64,
+        last_seen_at,
+        metadata_json,
+    ) = raw;
+    let urgency: NotificationUrgency = serde_json::from_str(&format!("\"{urg_s}\""))?;
+    let triage_state = NotificationTriageState::from_str(&triage_s)
+        .map_err(|e| StorageError::CorruptRow(format!("triage_state: {e}")))?;
+    let thread_id = match thread_id_s {
+        Some(s) if !s.trim().is_empty() => Some(
+            ThreadId::from_str(s.trim())
+                .map_err(|e| StorageError::CorruptRow(format!("notification thread_id: {e}")))?,
+        ),
+        _ => None,
+    };
+    Ok(NotificationRecord {
+        notification_id: NotificationId::from_str(&id_s)
+            .map_err(|e| StorageError::CorruptRow(format!("notification_id: {e}")))?,
+        urgency,
+        channel,
+        title,
+        body,
+        route,
+        dedup_key,
+        status,
+        created_at_ms,
+        triage_state,
+        snoozed_until,
+        resolved_at,
+        target_key,
+        target_kind,
+        target_id,
+        watch_id,
+        thread_id,
+        occurrence_count: occ_i64.max(1) as u32,
+        last_seen_at,
+        metadata_json,
+    })
 }
 
 type MediaRawRow = (
@@ -4626,22 +4986,210 @@ fn apply_projection_tx(tx: &Transaction<'_>, ev: &EventEnvelope) -> Result<(), S
             route,
             dedup_key,
             status,
+            target_key,
+            target_kind,
+            target_id,
+            watch_id,
+            metadata_json,
+            initial_triage_state,
+        } => {
+            let now_rfc = format_rfc3339_utc_ms(ev.occurred_at_ms);
+            let (resolved_kind, resolved_id, resolved_key) = if let Some(tk) = target_key {
+                if let Some(parsed) = parse_target_key(tk) {
+                    (
+                        target_kind.clone().or(Some(parsed.kind)),
+                        target_id.clone().or(Some(parsed.id)),
+                        Some(tk.clone()),
+                    )
+                } else {
+                    (target_kind.clone(), target_id.clone(), Some(tk.clone()))
+                }
+            } else if let Some(parsed) = derive_notification_target(title, dedup_key) {
+                (
+                    target_kind.clone().or(Some(parsed.kind)),
+                    target_id.clone().or(Some(parsed.id)),
+                    Some(parsed.key),
+                )
+            } else {
+                (target_kind.clone(), target_id.clone(), None)
+            };
+
+            let eff_initial = initial_triage_state.unwrap_or(NotificationTriageState::Open);
+            let existing_by_id = tx
+                .query_row(
+                    &format!("{NOTIFICATION_SELECT_SQL} WHERE notification_id = ?1"),
+                    params![notification_id.to_string()],
+                    read_notification_raw_row,
+                )
+                .optional()?
+                .map(decode_notification_row)
+                .transpose()?;
+
+            let existing = if existing_by_id.is_some() {
+                existing_by_id
+            } else if let Some(ref tk) = *target_key
+                && eff_initial != NotificationTriageState::Resolved
+            {
+                tx.query_row(
+                    &format!(
+                        "{NOTIFICATION_SELECT_SQL}
+                         WHERE target_key = ?1
+                           AND triage_state IN ('open', 'snoozed', 'acknowledged')
+                         ORDER BY created_at_ms DESC, notification_id DESC
+                         LIMIT 1"
+                    ),
+                    params![tk],
+                    read_notification_raw_row,
+                )
+                .optional()?
+                .map(decode_notification_row)
+                .transpose()?
+            } else {
+                None
+            };
+
+            if let Some(ex) = existing {
+                let severity_escalated = *urgency < ex.urgency;
+                let state_changed = dedup_key != &ex.dedup_key;
+                let snooze_expired = ex.triage_state == NotificationTriageState::Snoozed
+                    && is_snooze_expired(ex.snoozed_until.as_deref(), ev.occurred_at_ms);
+                let (next_state, next_snoozed_until) = if (ex.triage_state
+                    == NotificationTriageState::Snoozed
+                    && (severity_escalated || state_changed || snooze_expired))
+                    || (ex.triage_state == NotificationTriageState::Acknowledged
+                        && (severity_escalated || state_changed))
+                {
+                    (NotificationTriageState::Open, None)
+                } else {
+                    (ex.triage_state, ex.snoozed_until)
+                };
+                let next_occ = ex.occurrence_count.saturating_add(1) as i64;
+                let next_meta = metadata_json.as_deref().unwrap_or(&ex.metadata_json);
+                tx.execute(
+                    "UPDATE notifications_log
+                     SET urgency = ?1,
+                         channel = ?2,
+                         title = ?3,
+                         body = ?4,
+                         route = ?5,
+                         dedup_key = ?6,
+                         status = ?7,
+                         triage_state = ?8,
+                         snoozed_until = ?9,
+                         resolved_at = NULL,
+                         target_key = COALESCE(?10, target_key),
+                         target_kind = COALESCE(?11, target_kind),
+                         target_id = COALESCE(?12, target_id),
+                         watch_id = COALESCE(?13, watch_id),
+                         occurrence_count = ?14,
+                         last_seen_at = ?15,
+                         metadata_json = ?16
+                     WHERE notification_id = ?17",
+                    params![
+                        urgency.as_str(),
+                        channel,
+                        title,
+                        body,
+                        route,
+                        dedup_key,
+                        status,
+                        next_state.as_str(),
+                        next_snoozed_until,
+                        resolved_key,
+                        resolved_kind,
+                        resolved_id,
+                        watch_id,
+                        next_occ,
+                        now_rfc,
+                        next_meta,
+                        ex.notification_id.to_string(),
+                    ],
+                )?;
+            } else {
+                let resolved_at = if eff_initial == NotificationTriageState::Resolved {
+                    Some(now_rfc.clone())
+                } else {
+                    None
+                };
+                let meta_str = metadata_json.as_deref().unwrap_or("{}");
+                tx.execute(
+                    "INSERT INTO notifications_log
+                     (notification_id, urgency, channel, title, body, route, dedup_key, status, created_at_ms,
+                      triage_state, snoozed_until, resolved_at, target_key, target_kind, target_id,
+                      watch_id, thread_id, occurrence_count, last_seen_at, metadata_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?12, ?13, ?14, ?15, NULL, 1, ?16, ?17)",
+                    params![
+                        notification_id.to_string(),
+                        urgency.as_str(),
+                        channel,
+                        title,
+                        body,
+                        route,
+                        dedup_key,
+                        status,
+                        ev.occurred_at_ms,
+                        eff_initial.as_str(),
+                        resolved_at,
+                        resolved_key,
+                        resolved_kind,
+                        resolved_id,
+                        watch_id,
+                        now_rfc,
+                        meta_str,
+                    ],
+                )?;
+            }
+        }
+
+        EventPayload::NotificationTriaged {
+            notification_id,
+            triage_state,
+            snoozed_until,
+            resolved_at,
         } => {
             tx.execute(
-                "INSERT INTO notifications_log
-                 (notification_id, urgency, channel, title, body, route, dedup_key, status, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "UPDATE notifications_log
+                 SET triage_state = ?1,
+                     snoozed_until = ?2,
+                     resolved_at = ?3
+                 WHERE notification_id = ?4",
                 params![
+                    triage_state.as_str(),
+                    snoozed_until,
+                    resolved_at,
                     notification_id.to_string(),
-                    urgency.as_str(),
-                    channel,
-                    title,
-                    body,
-                    route,
-                    dedup_key,
-                    status,
-                    ev.occurred_at_ms,
                 ],
+            )?;
+        }
+
+        EventPayload::NotificationThreadLinked {
+            notification_id,
+            thread_id,
+        } => {
+            tx.execute(
+                "UPDATE notifications_log
+                 SET thread_id = ?1
+                 WHERE notification_id = ?2",
+                params![thread_id.to_string(), notification_id.to_string()],
+            )?;
+        }
+
+        EventPayload::NotificationsReconciled {
+            target_key,
+            watch_id,
+            resolved_at,
+        } => {
+            tx.execute(
+                "UPDATE notifications_log
+                 SET triage_state = 'resolved',
+                     snoozed_until = NULL,
+                     resolved_at = ?1
+                 WHERE triage_state IN ('open', 'snoozed', 'acknowledged')
+                   AND (
+                     (?2 IS NOT NULL AND target_key = ?2)
+                     OR (?3 IS NOT NULL AND watch_id = ?3)
+                   )",
+                params![resolved_at, target_key, watch_id],
             )?;
         }
 
@@ -5255,7 +5803,7 @@ mod tests {
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
-            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7]);
+            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8]);
         }
 
         // 2. Existing DB stuck at version 5 upgrades cleanly through versions 6 and 7.
@@ -5294,7 +5842,7 @@ mod tests {
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
-            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7]);
+            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8]);
 
             // Idempotent re-run of run_migrations + SQL batch succeeds cleanly.
             run_migrations(&conn).unwrap();
@@ -5468,5 +6016,285 @@ mod tests {
             .unwrap();
         assert!(!second.follow_up_claimed);
         assert_eq!(second.watch.follow_up_runs_count, 1);
+    }
+
+    #[test]
+    fn migration_0008_applies_on_fresh_db_and_v7_db_is_idempotent_and_backfills_legacy_rows() {
+        // 1. Fresh DB applies migrations 1..=8.
+        let dir_fresh = tempdir().unwrap();
+        let storage_fresh = Storage::open(dir_fresh.path()).unwrap();
+        {
+            let conn = storage_fresh.writer.lock().unwrap();
+            let versions: Vec<i64> = conn
+                .prepare("SELECT version FROM schema_migrations ORDER BY version ASC")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        }
+
+        // 2. Existing v7 DB with legacy notifications upgrades cleanly and backfills targets & last_seen_at.
+        let dir_v7 = tempdir().unwrap();
+        let db_path = dir_v7.path().join("meridian.db");
+        let n_watch = NotificationId::new_random();
+        let n_title_only = NotificationId::new_random();
+        let n_run = NotificationId::new_random();
+        let n_system = NotificationId::new_random();
+        let t_base: i64 = 1_766_800_000_000;
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            configure_writer_connection(&conn).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS schema_migrations (
+                     version       INTEGER PRIMARY KEY,
+                     applied_at_ms INTEGER NOT NULL
+                 ) STRICT;",
+            )
+            .unwrap();
+            conn.execute_batch(INITIAL_SCHEMA_SQL).unwrap();
+            conn.execute_batch(SPRINT2_SCHEMA_SQL).unwrap();
+            conn.execute_batch(SPRINT3_SCHEMA_SQL).unwrap();
+            conn.execute_batch(SPRINT4_SCHEMA_SQL).unwrap();
+            conn.execute_batch(WATCHES_SCHEMA_SQL).unwrap();
+            conn.execute_batch(WATCH_FOLLOWUPS_SCHEMA_SQL).unwrap();
+            conn.execute_batch(MEDIA_ATTACHMENTS_SCHEMA_SQL).unwrap();
+            for v in 1..=7 {
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, 0)",
+                    params![v],
+                )
+                .unwrap();
+            }
+            // Insert legacy rows matching pre-0008 schema (9 columns)
+            conn.execute(
+                "INSERT INTO notifications_log
+                 (notification_id, urgency, channel, title, body, route, dedup_key, status, created_at_ms)
+                 VALUES (?1, 'p1_action', 'inline', 'Needs Attention: t-946b2d', 'Task blocked', '/atlas',
+                         'watch:quartermaster:t-946b2d:needs_attention', 'delivered', ?2)",
+                params![n_watch.to_string(), t_base],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO notifications_log
+                 (notification_id, urgency, channel, title, body, route, dedup_key, status, created_at_ms)
+                 VALUES (?1, 'p1_action', 'inline', 'Needs Attention: t-abc789', 'Needs review', '/inbox',
+                         'legacy-dedup-title', 'delivered', ?2)",
+                params![n_title_only.to_string(), t_base + 1_000],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO notifications_log
+                 (notification_id, urgency, channel, title, body, route, dedup_key, status, created_at_ms)
+                 VALUES (?1, 'p1_action', 'inline', 'Watch [Needs Attention]: Run', 'Approval needed', '/inbox',
+                         'watch:meridian_run:node:01JH0000000000000000000001:needs_attention', 'delivered', ?2)",
+                params![n_run.to_string(), t_base + 2_000],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO notifications_log
+                 (notification_id, urgency, channel, title, body, route, dedup_key, status, created_at_ms)
+                 VALUES (?1, 'p2_digest', 'inline', 'Daily system digest', 'All green', '/inbox',
+                         'digest:daily:2026-12-26', 'delivered', ?2)",
+                params![n_system.to_string(), t_base + 3_000],
+            )
+            .unwrap();
+        }
+
+        let upgraded = Storage::open(dir_v7.path()).unwrap();
+        let rec_watch = upgraded.get_notification(n_watch).unwrap().unwrap();
+        assert_eq!(rec_watch.triage_state, NotificationTriageState::Open);
+        assert_eq!(rec_watch.target_kind.as_deref(), Some("quartermaster"));
+        assert_eq!(rec_watch.target_id.as_deref(), Some("t-946b2d"));
+        assert_eq!(
+            rec_watch.target_key.as_deref(),
+            Some("quartermaster:t-946b2d")
+        );
+        assert_eq!(rec_watch.occurrence_count, 1);
+        assert_eq!(
+            rec_watch.last_seen_at.as_deref(),
+            Some(format_rfc3339_utc_ms(t_base).as_str())
+        );
+
+        let rec_title = upgraded.get_notification(n_title_only).unwrap().unwrap();
+        assert_eq!(rec_title.target_kind.as_deref(), Some("quartermaster"));
+        assert_eq!(rec_title.target_id.as_deref(), Some("t-abc789"));
+        assert_eq!(
+            rec_title.target_key.as_deref(),
+            Some("quartermaster:t-abc789")
+        );
+
+        let rec_run = upgraded.get_notification(n_run).unwrap().unwrap();
+        assert_eq!(rec_run.target_kind.as_deref(), Some("meridian_run"));
+        assert_eq!(
+            rec_run.target_id.as_deref(),
+            Some("node:01JH0000000000000000000001")
+        );
+        assert_eq!(
+            rec_run.target_key.as_deref(),
+            Some("meridian_run:node:01JH0000000000000000000001")
+        );
+
+        let rec_sys = upgraded.get_notification(n_system).unwrap().unwrap();
+        assert_eq!(rec_sys.target_key, None);
+        assert_eq!(rec_sys.target_kind, None);
+        assert_eq!(rec_sys.target_id, None);
+        assert_eq!(rec_sys.triage_state, NotificationTriageState::Open);
+        assert_eq!(
+            rec_sys.last_seen_at.as_deref(),
+            Some(format_rfc3339_utc_ms(t_base + 3_000).as_str())
+        );
+
+        // 3. Idempotent re-run of run_migrations + reopen works cleanly.
+        {
+            let conn = upgraded.writer.lock().unwrap();
+            run_migrations(&conn).unwrap();
+        }
+        drop(upgraded);
+        let reopened = Storage::open(dir_v7.path()).unwrap();
+        assert!(reopened.get_notification(n_watch).unwrap().is_some());
+        assert!(reopened.get_notification(n_system).unwrap().is_some());
+    }
+
+    #[test]
+    fn notification_triage_collapse_snooze_expiry_and_rebuild_preservation() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        let mut kernel = KernelState::with_defaults(88);
+        let t0: i64 = 1_766_800_000_000;
+
+        // Create a thread to link to a notification later.
+        let o_th = Kernel::step(
+            &mut kernel,
+            KernelInput::CreateThread {
+                title: "Triage: t-946b2d".into(),
+                default_tier: ModelTier::T1Balanced,
+                harness_kind: HarnessKind::Mock,
+            },
+            t0,
+        )
+        .unwrap();
+        storage.commit_events(&o_th.events).unwrap();
+        let thread_id = o_th.events[0].thread_id.unwrap();
+
+        // Emit alert 1 for quartermaster:t-946b2d
+        let o1 = Kernel::step(
+            &mut kernel,
+            KernelInput::RecordNotification {
+                urgency: NotificationUrgency::P1Action,
+                channel: "inline".into(),
+                title: "Needs Attention: t-946b2d".into(),
+                body: "Initial blocker".into(),
+                route: Some("/inbox".into()),
+                dedup_key: "watch:quartermaster:t-946b2d:needs_attention".into(),
+                status: "delivered".into(),
+                target_key: Some("quartermaster:t-946b2d".into()),
+                target_kind: Some("quartermaster".into()),
+                target_id: Some("t-946b2d".into()),
+                watch_id: Some("01JH000000000000000000W001".into()),
+                metadata_json: Some(r#"{"blocker":"Initial blocker"}"#.into()),
+                initial_triage_state: None,
+            },
+            t0 + 1_000,
+        )
+        .unwrap();
+        storage.commit_events(&o1.events).unwrap();
+        let notif_id = match &o1.events[0].payload {
+            EventPayload::NotificationDispatched {
+                notification_id, ..
+            } => *notification_id,
+            other => panic!("unexpected payload: {other:?}"),
+        };
+
+        // Repeated alert for same target collapses in place -> occurrence_count = 2.
+        let o2 = Kernel::step(
+            &mut kernel,
+            KernelInput::RecordNotification {
+                urgency: NotificationUrgency::P1Action,
+                channel: "inline".into(),
+                title: "Needs Attention: t-946b2d".into(),
+                body: "Updated blocker detail".into(),
+                route: Some("/inbox".into()),
+                dedup_key: "watch:quartermaster:t-946b2d:needs_attention".into(),
+                status: "collapsed".into(),
+                target_key: Some("quartermaster:t-946b2d".into()),
+                target_kind: Some("quartermaster".into()),
+                target_id: Some("t-946b2d".into()),
+                watch_id: Some("01JH000000000000000000W001".into()),
+                metadata_json: Some(r#"{"blocker":"Updated blocker detail"}"#.into()),
+                initial_triage_state: None,
+            },
+            t0 + 2_000,
+        )
+        .unwrap();
+        storage.commit_events(&o2.events).unwrap();
+
+        let all = storage.list_notifications(10).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].notification_id, notif_id);
+        assert_eq!(all[0].occurrence_count, 2);
+        assert_eq!(all[0].body, "Updated blocker detail");
+
+        // Link thread & snooze until t0 + 60_000
+        let o_link = Kernel::step(
+            &mut kernel,
+            KernelInput::LinkNotificationThread {
+                notification_id: notif_id,
+                thread_id,
+            },
+            t0 + 3_000,
+        )
+        .unwrap();
+        storage.commit_events(&o_link.events).unwrap();
+
+        let snooze_until = format_rfc3339_utc_ms(t0 + 60_000);
+        let o_snz = Kernel::step(
+            &mut kernel,
+            KernelInput::TriageNotification {
+                notification_id: notif_id,
+                action: meridian_types::NotificationTriageAction::Snooze,
+                snoozed_until: Some(snooze_until.clone()),
+            },
+            t0 + 4_000,
+        )
+        .unwrap();
+        storage.commit_events(&o_snz.events).unwrap();
+
+        // Before snooze expires: listed in snoozed, not active.
+        let (active_now, counts_now) = storage
+            .list_notifications_filtered(NotificationFilterState::Active, 20, t0 + 10_000)
+            .unwrap();
+        assert!(active_now.is_empty());
+        assert_eq!(counts_now.active, 0);
+        assert_eq!(counts_now.snoozed, 1);
+
+        // After snooze expires (t0 + 61_000): resurfaces in active!
+        let (active_after, counts_after) = storage
+            .list_notifications_filtered(NotificationFilterState::Active, 20, t0 + 61_000)
+            .unwrap();
+        assert_eq!(active_after.len(), 1);
+        assert_eq!(active_after[0].notification_id, notif_id);
+        assert_eq!(counts_after.active, 1);
+        assert_eq!(counts_after.snoozed, 0);
+
+        // Projection rebuild & kernel hydration preserve ALL triage state bit-identically!
+        let hash_before = storage.compute_projection_hash().unwrap();
+        storage.rebuild_projections().unwrap();
+        let hash_after = storage.compute_projection_hash().unwrap();
+        assert_eq!(hash_before, hash_after);
+
+        let rebuilt = storage.get_notification(notif_id).unwrap().unwrap();
+        assert_eq!(rebuilt.triage_state, NotificationTriageState::Snoozed);
+        assert_eq!(
+            rebuilt.snoozed_until.as_deref(),
+            Some(snooze_until.as_str())
+        );
+        assert_eq!(rebuilt.thread_id, Some(thread_id));
+        assert_eq!(rebuilt.occurrence_count, 2);
+
+        let mut hydrated = KernelState::with_defaults(999);
+        storage.hydrate_kernel(&mut hydrated).unwrap();
+        assert_eq!(kernel.canonical_hash(), hydrated.canonical_hash());
     }
 }

@@ -8,7 +8,7 @@ use crate::ids::{
     SentinelId, ThreadId, TimestampMs, TraceId, TurnId,
 };
 use crate::memory::{EntityKind, MemorySourceKind};
-use crate::notify::NotificationUrgency;
+use crate::notify::{NotificationTriageState, NotificationUrgency};
 use crate::{CapabilityClass, HarnessKind, ModelTier};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
@@ -266,6 +266,33 @@ pub enum EventPayload {
         route: Option<String>,
         dedup_key: String,
         status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        watch_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metadata_json: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_triage_state: Option<NotificationTriageState>,
+    },
+    NotificationTriaged {
+        notification_id: NotificationId,
+        triage_state: NotificationTriageState,
+        snoozed_until: Option<String>,
+        resolved_at: Option<String>,
+    },
+    NotificationThreadLinked {
+        notification_id: NotificationId,
+        thread_id: ThreadId,
+    },
+    NotificationsReconciled {
+        target_key: Option<String>,
+        watch_id: Option<String>,
+        resolved_at: String,
     },
     SecurityPolicyViolation {
         attempted_server: String,
@@ -438,6 +465,9 @@ impl EventPayload {
             Self::CapabilityLeaseUsed { .. } => "capability_lease_used",
             Self::CapabilityLeaseRevoked { .. } => "capability_lease_revoked",
             Self::NotificationDispatched { .. } => "notification_dispatched",
+            Self::NotificationTriaged { .. } => "notification_triaged",
+            Self::NotificationThreadLinked { .. } => "notification_thread_linked",
+            Self::NotificationsReconciled { .. } => "notifications_reconciled",
             Self::SecurityPolicyViolation { .. } => "security_policy_violation",
             Self::ContextCompacted { .. } => "context_compacted",
             Self::ToolsMounted { .. } => "tools_mounted",

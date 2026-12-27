@@ -31,13 +31,17 @@ use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
 use meridian_harness::{GLOBAL_LLM_SLOTS, GLOBAL_SUBPROCESS_SLOTS, INTERACTIVE_RESERVED_LLM_SLOTS};
 use meridian_kernel::{
-    KernelError, StagedQuartermasterDispatch, WorkGraphEdgeSpec, WorkGraphNodeSpec,
+    KernelError, NotificationRecord, QuartermasterAction, QuartermasterTaskRequest,
+    StagedQuartermasterDispatch, WorkGraphEdgeSpec, WorkGraphNodeSpec,
 };
 use meridian_mcp::{McpPolicyError, PER_MCP_SERVER_SLOTS};
 use meridian_storage::PushSubscriptionRecord;
 use meridian_types::{
     ApprovalState, CasHash, DeadLetterResolution, HarnessExecutionMode, HarnessKind, LeaseId,
-    ModelTier, NodeId, NotificationPolicyConfig, OutboxIntentId, ThreadId, TurnId,
+    ModelTier, NodeId, NotificationFilterState, NotificationId, NotificationPolicyConfig,
+    NotificationTriageAction, NotificationTriageState, OutboxIntentId, SecretScrubber, ThreadId,
+    TimestampMs, TurnId, WatchId, WatchKind, WatchStatus, compute_tomorrow_9am_utc_ms,
+    format_rfc3339_utc_ms, is_snooze_expired, is_valid_safe_target_id, parse_rfc3339_to_ms,
 };
 use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
@@ -167,6 +171,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/work/nodes/{id}/steer", post(post_steer_work_node))
         .route("/work/nodes/{id}/promote", post(post_promote_work_node))
         .route("/notifications", get(list_notifications))
+        .route("/notifications/{id}/triage", post(post_triage_notification))
+        .route(
+            "/notifications/{id}/open-in-chat",
+            post(post_open_notification_in_chat),
+        )
+        .route(
+            "/notifications/{id}/unwatch",
+            post(post_unwatch_notification),
+        )
         .route("/notifications/vapid-public-key", get(get_vapid_public_key))
         .route(
             "/notifications/subscriptions",
@@ -1360,14 +1373,616 @@ async fn post_promote_work_node(
 }
 
 // =============================================================================
-// Notification, Web Push & Presence Endpoints
+// Notification, Triage, Web Push & Presence Endpoints
 // =============================================================================
 
-async fn list_notifications(State(state): State<AppState>) -> Response {
-    match state.runtime.storage().list_notifications(100) {
-        Ok(items) => (StatusCode::OK, Json(json!({ "notifications": items }))).into_response(),
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+fn enrich_notification_json(
+    rec: &NotificationRecord,
+    active_watch_ids: &HashSet<String>,
+    active_watch_targets: &HashSet<(String, String)>,
+    now_ms: TimestampMs,
+) -> Value {
+    let watch_active = rec
+        .watch_id
+        .as_ref()
+        .is_some_and(|wid| active_watch_ids.contains(wid))
+        || rec
+            .target_kind
+            .as_ref()
+            .zip(rec.target_id.as_ref())
+            .is_some_and(|(k, id)| active_watch_targets.contains(&(k.clone(), id.clone())));
+    let snooze_expired = rec.triage_state == NotificationTriageState::Snoozed
+        && is_snooze_expired(rec.snoozed_until.as_deref(), now_ms);
+    let effective_triage_state = if snooze_expired {
+        NotificationTriageState::Open
+    } else {
+        rec.triage_state
+    };
+    let mut val = serde_json::to_value(rec).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("watch_active".into(), json!(watch_active));
+        obj.insert("snooze_expired".into(), json!(snooze_expired));
+        obj.insert(
+            "effective_triage_state".into(),
+            json!(effective_triage_state.as_str()),
+        );
     }
+    val
+}
+
+async fn list_notifications(
+    State(state): State<AppState>,
+    Query(params): Query<BTreeMap<String, String>>,
+) -> Response {
+    let filter = match params
+        .get("state")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match NotificationFilterState::from_str(raw) {
+            Ok(f) => f,
+            Err(e) => return api_error(StatusCode::BAD_REQUEST, e),
+        },
+        None => NotificationFilterState::Active,
+    };
+    let limit = match params
+        .get("limit")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) if (1..=500).contains(&n) => n,
+            _ => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "limit must be an integer between 1 and 500",
+                );
+            }
+        },
+        None => 100,
+    };
+
+    let now_ms = runtime::now_ms();
+    let storage = state.runtime.storage();
+    let (items, counts) = match storage.list_notifications_filtered(filter, limit, now_ms) {
+        Ok(res) => res,
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let (active_ids, active_targets) = storage.active_watch_lookup().unwrap_or_default();
+    let enriched: Vec<Value> = items
+        .iter()
+        .map(|rec| enrich_notification_json(rec, &active_ids, &active_targets, now_ms))
+        .collect();
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "notifications": enriched,
+            "counts": counts,
+            "state": filter.as_str(),
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TriageNotificationReq {
+    action: String,
+    #[serde(default)]
+    duration_minutes: Option<u64>,
+    #[serde(default)]
+    snooze_until: Option<String>,
+    #[serde(default)]
+    preset: Option<String>,
+}
+
+async fn post_triage_notification(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<TriageNotificationReq>,
+) -> Response {
+    let Ok(notification_id) = NotificationId::from_str(id.trim()) else {
+        return api_error(StatusCode::NOT_FOUND, "notification not found");
+    };
+    let action = match NotificationTriageAction::from_str(&req.action) {
+        Ok(a) => a,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, e),
+    };
+
+    let now_ms = runtime::now_ms();
+    let snoozed_until_utc = if action == NotificationTriageAction::Snooze {
+        let policy = state.runtime.notifier().policy_config();
+        let tz_override = policy.timezone.as_deref();
+        let until_ms = if let Some(ref raw_until) = req.snooze_until {
+            if raw_until.trim().eq_ignore_ascii_case("tomorrow") {
+                compute_tomorrow_9am_utc_ms(now_ms, tz_override)
+            } else {
+                match parse_rfc3339_to_ms(raw_until) {
+                    Ok(ms) if ms > now_ms => ms,
+                    Ok(_) => {
+                        return api_error(
+                            StatusCode::BAD_REQUEST,
+                            "snooze_until must be in the future",
+                        );
+                    }
+                    Err(e) => return api_error(StatusCode::BAD_REQUEST, e),
+                }
+            }
+        } else if let Some(ref preset) = req.preset {
+            match preset.trim().to_ascii_lowercase().as_str() {
+                "1h" | "60m" => now_ms.saturating_add(60 * 60_000),
+                "tomorrow" => compute_tomorrow_9am_utc_ms(now_ms, tz_override),
+                other => {
+                    return api_error(
+                        StatusCode::BAD_REQUEST,
+                        format!("unknown snooze preset '{other}' (expected: 1h, tomorrow)"),
+                    );
+                }
+            }
+        } else if let Some(mins) = req.duration_minutes {
+            if mins == 0 || mins > 43_200 {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "duration_minutes must be between 1 and 43200",
+                );
+            }
+            now_ms.saturating_add((mins as i64).saturating_mul(60_000))
+        } else {
+            now_ms.saturating_add(60 * 60_000)
+        };
+        Some(format_rfc3339_utc_ms(until_ms))
+    } else {
+        None
+    };
+
+    match state
+        .runtime
+        .triage_notification(notification_id, action, snoozed_until_utc)
+        .await
+    {
+        Ok(updated) => {
+            let storage = state.runtime.storage();
+            let counts = storage
+                .get_notification_counts(runtime::now_ms())
+                .unwrap_or_default();
+            let (active_ids, active_targets) = storage.active_watch_lookup().unwrap_or_default();
+            let enriched =
+                enrich_notification_json(&updated, &active_ids, &active_targets, runtime::now_ms());
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "notification": enriched,
+                    "counts": counts,
+                })),
+            )
+                .into_response()
+        }
+        Err(RuntimeError::Kernel(KernelError::NotificationNotFound(_))) => {
+            api_error(StatusCode::NOT_FOUND, "notification not found")
+        }
+        Err(e) => api_error(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct OpenNotificationInChatReq {
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    auto_send: bool,
+}
+
+fn default_triage_initial_message(notif: &NotificationRecord) -> String {
+    match (notif.target_kind.as_deref(), notif.target_id.as_deref()) {
+        (Some("quartermaster"), Some(tid)) => {
+            format!("What does {tid} need, and what should we do next?")
+        }
+        (Some("github_pr"), Some(pr)) => {
+            format!("What is blocking {pr}, and what should we do next?")
+        }
+        (Some("systemd_unit"), Some(unit)) => {
+            format!("Why did {unit} need attention, and what should we check next?")
+        }
+        (Some("meridian_run"), Some(run_id)) => {
+            format!("What is blocking Meridian run {run_id}, and what should we do next?")
+        }
+        (_, Some(tid)) => format!("What does {tid} need, and what should we do next?"),
+        _ => format!(
+            "Triage alert \"{}\" — what happened and what should we do next?",
+            notif.title
+        ),
+    }
+}
+
+async fn build_notification_triage_context(
+    runtime: &RuntimeHandle,
+    notif: &NotificationRecord,
+) -> String {
+    let scrubber = SecretScrubber::new();
+    let mut md = format!(
+        "### Alert Triage Context: {}\n\n",
+        scrubber.scrub(&notif.title)
+    );
+    md.push_str(&format!("- Severity: `{}`\n", notif.urgency.as_str()));
+    md.push_str(&format!(
+        "- Triage state: `{}`\n",
+        notif.triage_state.as_str()
+    ));
+    if notif.occurrence_count > 1 {
+        md.push_str(&format!("- Occurrences: `x{}`\n", notif.occurrence_count));
+    }
+    if let Some(ref seen) = notif.last_seen_at {
+        md.push_str(&format!("- Last seen: `{seen}`\n"));
+    }
+    if let Some(ref tk) = notif.target_key {
+        md.push_str(&format!("- Target: `{tk}`\n"));
+    }
+    md.push_str(&format!(
+        "\n**Alert Summary:**\n{}\n",
+        scrubber.scrub(&notif.body)
+    ));
+
+    if let Ok(meta) = serde_json::from_str::<Value>(&notif.metadata_json) {
+        if let Some(blocker) = meta
+            .get("blocker")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != notif.body.trim())
+        {
+            md.push_str(&format!("\n**Blocker:**\n{}\n", scrubber.scrub(blocker)));
+        }
+        if let Some(next_action) = meta
+            .get("suggested_next_action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            md.push_str(&format!(
+                "\n**Suggested Next Action (read-only):**\n{}\n",
+                scrubber.scrub(next_action)
+            ));
+        }
+    }
+
+    // Linked watch snapshot (read-only from SQLite)
+    let linked_watch = notif
+        .watch_id
+        .as_deref()
+        .and_then(|s| WatchId::from_str(s).ok())
+        .and_then(|wid| runtime.storage().get_watch(wid).ok().flatten())
+        .or_else(|| {
+            let kind = notif
+                .target_kind
+                .as_deref()
+                .and_then(|k| WatchKind::from_str(k).ok())?;
+            let tid = notif.target_id.as_deref()?;
+            runtime
+                .storage()
+                .get_active_watch_by_target(kind, tid)
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    runtime
+                        .storage()
+                        .list_watches(Some(kind), None)
+                        .ok()
+                        .and_then(|list| list.into_iter().find(|w| w.target == tid))
+                })
+        });
+
+    if let Some(w) = linked_watch {
+        md.push_str("\n#### Linked Watch Snapshot\n\n");
+        md.push_str(&format!("- Kind: `{}`\n", w.kind.as_str()));
+        md.push_str(&format!("- Target: `{}`\n", w.target));
+        md.push_str(&format!("- Status: `{}`\n", w.status.as_str()));
+        md.push_str(&format!("- Last state: `{}`\n", w.last_state));
+        if let Some(ref summary) = w.last_summary
+            && !summary.trim().is_empty()
+        {
+            md.push_str(&format!(
+                "- Last summary: {}\n",
+                scrubber.scrub(summary.trim())
+            ));
+        }
+        if let Some(ref err) = w.last_error
+            && !err.trim().is_empty()
+        {
+            md.push_str(&format!("- Last error: {}\n", scrubber.scrub(err.trim())));
+        }
+    }
+
+    // Live read-only Quartermaster task snapshot (strict target validation, argv only, bounded timeout)
+    if notif.target_kind.as_deref() == Some("quartermaster")
+        && let Some(task_id) = notif.target_id.as_deref()
+    {
+        if !is_valid_safe_target_id(task_id) {
+            md.push_str(
+                "\n*(Skipped live Quartermaster lookup: target identifier failed strict validation.)*\n",
+            );
+        } else if runtime.quartermaster().is_enabled() {
+            let action = QuartermasterAction::Task(QuartermasterTaskRequest {
+                id: task_id.to_string(),
+                notes_limit: Some(10),
+            });
+            match runtime.quartermaster().execute_action(&action).await {
+                Ok(res) => {
+                    md.push('\n');
+                    md.push_str(&scrubber.scrub(&res.summary));
+                    md.push('\n');
+                }
+                Err(err) => {
+                    md.push_str(&format!(
+                        "\n*(Live Quartermaster lookup unavailable: {})*\n",
+                        scrubber.scrub(&err.to_string())
+                    ));
+                }
+            }
+        } else {
+            md.push_str(
+                "\n*(Quartermaster bridge disabled; showing alert and watch context only.)*\n",
+            );
+        }
+    }
+
+    md.trim().to_string()
+}
+
+async fn post_open_notification_in_chat(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<OpenNotificationInChatReq>>,
+) -> Response {
+    let Ok(notification_id) = NotificationId::from_str(id.trim()) else {
+        return api_error(StatusCode::NOT_FOUND, "notification not found");
+    };
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let custom_prompt = req
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    if req.auto_send && custom_prompt.is_none() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "auto_send requires a non-empty prompt",
+        );
+    }
+
+    let storage = state.runtime.storage();
+    let Some(notif) = (match storage.get_notification(notification_id) {
+        Ok(n) => n,
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }) else {
+        return api_error(StatusCode::NOT_FOUND, "notification not found");
+    };
+
+    // Reuse linked thread if it still exists and is not archived; otherwise create a new thread.
+    let existing_thread_id = notif.thread_id.and_then(|tid| {
+        storage
+            .list_threads(false)
+            .ok()?
+            .into_iter()
+            .find(|t| t.thread_id == tid && !t.archived)
+            .map(|t| t.thread_id)
+    });
+
+    let (thread_id, reused) = if let Some(tid) = existing_thread_id {
+        (tid, true)
+    } else {
+        let raw_title = match notif.target_id.as_deref() {
+            Some(tid) => format!("Triage: {tid}"),
+            None => format!("Triage: {}", notif.title),
+        };
+        let title: String = raw_title.chars().take(120).collect();
+        let cfg = &state.runtime.config().harness;
+        match state
+            .runtime
+            .create_thread(title, cfg.default_tier, cfg.primary)
+            .await
+        {
+            Ok(tid) => (tid, false),
+            Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        }
+    };
+
+    // Hydrate read-only triage context when creating a new thread (or if linked thread is empty).
+    let needs_context = !reused
+        || storage
+            .list_messages(thread_id)
+            .map(|m| m.is_empty())
+            .unwrap_or(false);
+    if needs_context {
+        let context_md = build_notification_triage_context(&state.runtime, &notif).await;
+        let model_tag = format!("triage:{}", notif.target_kind.as_deref().unwrap_or("alert"));
+        if let Err(e) = state
+            .runtime
+            .append_thread_notice(thread_id, context_md, model_tag)
+            .await
+        {
+            return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
+    }
+
+    let updated = if notif.thread_id == Some(thread_id) {
+        notif.clone()
+    } else {
+        match state
+            .runtime
+            .link_notification_thread(notification_id, thread_id)
+            .await
+        {
+            Ok(n) => n,
+            Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        }
+    };
+
+    let initial_message = custom_prompt
+        .clone()
+        .unwrap_or_else(|| default_triage_initial_message(&updated));
+
+    let turn_id = if req.auto_send {
+        let prompt_to_send = custom_prompt.unwrap_or_default();
+        match state
+            .runtime
+            .submit_user_message_with_media(
+                thread_id,
+                prompt_to_send,
+                Vec::new(),
+                None,
+                "web-triage".to_string(),
+            )
+            .await
+        {
+            Ok(tid) => Some(tid),
+            Err(RuntimeError::Kernel(KernelError::ThreadBusy { .. })) => {
+                return api_error(StatusCode::CONFLICT, "thread already has an active turn");
+            }
+            Err(e) => return api_error(StatusCode::BAD_REQUEST, e.to_string()),
+        }
+    } else {
+        None
+    };
+
+    let now_ms = runtime::now_ms();
+    let (active_ids, active_targets) = storage.active_watch_lookup().unwrap_or_default();
+    let enriched = enrich_notification_json(&updated, &active_ids, &active_targets, now_ms);
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "thread_id": thread_id,
+            "initial_message": initial_message,
+            "notification": enriched,
+            "reused": reused,
+            "turn_id": turn_id,
+        })),
+    )
+        .into_response()
+}
+
+async fn post_unwatch_notification(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let Ok(notification_id) = NotificationId::from_str(id.trim()) else {
+        return api_error(StatusCode::NOT_FOUND, "notification not found");
+    };
+    let storage = state.runtime.storage();
+    let Some(notif) = (match storage.get_notification(notification_id) {
+        Ok(n) => n,
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }) else {
+        return api_error(StatusCode::NOT_FOUND, "notification not found");
+    };
+
+    let now_ms = runtime::now_ms();
+    let mut canceled_watch = None;
+    let mut saw_inactive_watch: Option<String> = None;
+
+    if let Some(ref wid_str) = notif.watch_id
+        && let Ok(wid) = WatchId::from_str(wid_str)
+    {
+        match storage.get_watch(wid) {
+            Ok(Some(w)) if w.status == WatchStatus::Active => {
+                match state
+                    .runtime
+                    .watches()
+                    .cancel_watch(&state.runtime, wid, now_ms)
+                    .await
+                {
+                    Ok(Some(cw)) => canceled_watch = Some(cw),
+                    Ok(None) => {}
+                    Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                }
+            }
+            Ok(Some(w)) => {
+                saw_inactive_watch = Some(w.status.as_str().to_string());
+            }
+            Ok(None) => {}
+            Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        }
+    }
+
+    if canceled_watch.is_none()
+        && let Some(kind_str) = notif.target_kind.as_deref()
+        && let Ok(kind) = WatchKind::from_str(kind_str)
+        && let Some(target_id) = notif.target_id.as_deref()
+    {
+        match state
+            .runtime
+            .watches()
+            .cancel_watch_by_target(&state.runtime, kind, target_id, now_ms)
+            .await
+        {
+            Ok(Some(cw)) => canceled_watch = Some(cw),
+            Ok(None) => {
+                if saw_inactive_watch.is_none()
+                    && let Ok(existing) = storage.list_watches(Some(kind), None)
+                    && let Some(w) = existing.into_iter().find(|w| w.target == target_id)
+                {
+                    saw_inactive_watch = Some(w.status.as_str().to_string());
+                }
+            }
+            Err(e) => return api_error(StatusCode::BAD_REQUEST, e.to_string()),
+        }
+    }
+
+    let Some(watch) = canceled_watch else {
+        if let Some(status) = saw_inactive_watch {
+            return api_error(
+                StatusCode::CONFLICT,
+                format!("linked watch is already {status}"),
+            );
+        }
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "notification has no active linked watch",
+        );
+    };
+
+    // Ensure the notification itself is resolved (cancel_watch reconciles by target_key/watch_id,
+    // and we also explicitly resolve notification_id as a safeguard).
+    let updated = match storage.get_notification(notification_id) {
+        Ok(Some(n)) if n.triage_state.is_reconcilable() => match state
+            .runtime
+            .triage_notification(notification_id, NotificationTriageAction::Resolve, None)
+            .await
+        {
+            Ok(u) => u,
+            Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        },
+        Ok(Some(n)) => n,
+        Ok(None) => return api_error(StatusCode::NOT_FOUND, "notification not found"),
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    state
+        .runtime
+        .notifier()
+        .acknowledge_escalation(&updated.dedup_key);
+
+    let counts = storage
+        .get_notification_counts(runtime::now_ms())
+        .unwrap_or_default();
+    let (active_ids, active_targets) = storage.active_watch_lookup().unwrap_or_default();
+    let enriched =
+        enrich_notification_json(&updated, &active_ids, &active_targets, runtime::now_ms());
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "canceled": true,
+            "watch": watch,
+            "notification": enriched,
+            "counts": counts,
+        })),
+    )
+        .into_response()
 }
 
 async fn get_vapid_public_key(State(state): State<AppState>) -> impl IntoResponse {
@@ -3344,5 +3959,1008 @@ mod tests {
 
         runtime2.shutdown().await;
         mux_task.abort();
+    }
+
+    async fn read_json_body(resp: Response) -> Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    }
+
+    #[tokio::test]
+    async fn notification_triage_collapse_snooze_escalation_and_api_validation() {
+        let dir = tempdir().unwrap();
+        let mut cfg = MeridianConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        cfg.harness.primary = HarnessKind::Mock;
+        cfg.mcp.token_path = dir.path().join("no-token");
+        cfg.notifications.enable_dbus = false;
+
+        let storage = Storage::open(&cfg.data_dir).unwrap();
+        let mcp = McpMuxClient::from_config(&cfg.mcp).unwrap();
+        let runtime =
+            RuntimeHandle::spawn(cfg, storage.clone(), mcp, Arc::new(SecretScrubber::new()))
+                .unwrap();
+        let app = build_router(AppState::new(runtime.clone()));
+        let t0 = runtime::now_ms();
+
+        // 1. Emit repeated alerts for same target -> collapses into 1 row with occurrence_count=2
+        runtime
+            .emit_notification_with_meta(
+                meridian_types::NotificationUrgency::P1Action,
+                "watch:test",
+                "Needs Attention: t-946b2d",
+                "First blocker",
+                Some("/inbox".into()),
+                "watch:quartermaster:t-946b2d:needs_attention",
+                false,
+                t0,
+                runtime::NotificationMeta {
+                    target_key: Some("quartermaster:t-946b2d".into()),
+                    target_kind: Some("quartermaster".into()),
+                    target_id: Some("t-946b2d".into()),
+                    watch_id: None,
+                    metadata_json: Some(
+                        json!({"blocker":"First blocker","suggested_next_action":"Open in Chat"})
+                            .to_string(),
+                    ),
+                    initial_triage_state: None,
+                },
+            )
+            .await;
+
+        runtime
+            .emit_notification_with_meta(
+                meridian_types::NotificationUrgency::P1Action,
+                "watch:test",
+                "Needs Attention: t-946b2d",
+                "Second blocker detail",
+                Some("/inbox".into()),
+                "watch:quartermaster:t-946b2d:needs_attention",
+                false,
+                t0 + 2_000,
+                runtime::NotificationMeta {
+                    target_key: Some("quartermaster:t-946b2d".into()),
+                    target_kind: Some("quartermaster".into()),
+                    target_id: Some("t-946b2d".into()),
+                    watch_id: None,
+                    metadata_json: Some(
+                        json!({"blocker":"Second blocker detail","suggested_next_action":"Open in Chat"})
+                            .to_string(),
+                    ),
+                    initial_triage_state: None,
+                },
+            )
+            .await;
+
+        // Also emit an untargeted legacy-style notification (target_key = None)
+        runtime
+            .emit_notification(
+                meridian_types::NotificationUrgency::P2Digest,
+                "system",
+                "Disk space digest",
+                "80% full on /var",
+                Some("/inbox".into()),
+                "system:disk:digest",
+                false,
+                t0 + 3_000,
+            )
+            .await;
+
+        // Verify backwards-compatible GET /api/v1/notifications response shape + counts
+        let list_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/notifications")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_json = read_json_body(list_resp).await;
+        assert_eq!(list_json["counts"]["active"], 2);
+        assert_eq!(list_json["counts"]["snoozed"], 0);
+        assert_eq!(list_json["counts"]["resolved"], 0);
+        let notifs = list_json["notifications"].as_array().unwrap();
+        assert_eq!(notifs.len(), 2);
+
+        let qm_notif = notifs
+            .iter()
+            .find(|n| n["target_id"].as_str() == Some("t-946b2d"))
+            .unwrap();
+        let qm_id = qm_notif["notification_id"].as_str().unwrap().to_string();
+        assert_eq!(qm_notif["occurrence_count"], 2);
+        assert_eq!(qm_notif["body"], "Second blocker detail");
+        assert_eq!(qm_notif["triage_state"], "open");
+        assert_eq!(qm_notif["target_key"], "quartermaster:t-946b2d");
+
+        let legacy_notif = notifs
+            .iter()
+            .find(|n| n["title"].as_str() == Some("Disk space digest"))
+            .unwrap();
+        let legacy_id = legacy_notif["notification_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(legacy_notif["target_key"].is_null());
+
+        // 2. Snooze qm_id for 60 minutes -> moves out of active into snoozed
+        let snz_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/notifications/{qm_id}/triage"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"action":"snooze","duration_minutes":60}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(snz_resp.status(), StatusCode::OK);
+        let snz_json = read_json_body(snz_resp).await;
+        assert_eq!(snz_json["notification"]["triage_state"], "snoozed");
+        assert!(snz_json["notification"]["snoozed_until"].is_string());
+        assert_eq!(snz_json["counts"]["active"], 1);
+        assert_eq!(snz_json["counts"]["snoozed"], 1);
+
+        // Same-state repeat while snoozed increments occurrence_count but keeps snoozed
+        runtime
+            .emit_notification_with_meta(
+                meridian_types::NotificationUrgency::P1Action,
+                "watch:test",
+                "Needs Attention: t-946b2d",
+                "Still same blocker",
+                Some("/inbox".into()),
+                "watch:quartermaster:t-946b2d:needs_attention",
+                false,
+                t0 + 4_000,
+                runtime::NotificationMeta {
+                    target_key: Some("quartermaster:t-946b2d".into()),
+                    target_kind: Some("quartermaster".into()),
+                    target_id: Some("t-946b2d".into()),
+                    watch_id: None,
+                    metadata_json: None,
+                    initial_triage_state: None,
+                },
+            )
+            .await;
+        let rec_after_same = storage
+            .get_notification(NotificationId::from_str(&qm_id).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec_after_same.occurrence_count, 3);
+        assert_eq!(
+            rec_after_same.triage_state,
+            NotificationTriageState::Snoozed
+        );
+
+        // Higher severity / genuinely new state change while snoozed RE-OPENS the card!
+        runtime
+            .emit_notification_with_meta(
+                meridian_types::NotificationUrgency::P0Critical,
+                "watch:test",
+                "Failed: t-946b2d",
+                "Worker crashed",
+                Some("/inbox".into()),
+                "watch:quartermaster:t-946b2d:failed",
+                true,
+                t0 + 5_000,
+                runtime::NotificationMeta {
+                    target_key: Some("quartermaster:t-946b2d".into()),
+                    target_kind: Some("quartermaster".into()),
+                    target_id: Some("t-946b2d".into()),
+                    watch_id: None,
+                    metadata_json: None,
+                    initial_triage_state: None,
+                },
+            )
+            .await;
+        let rec_reopened = storage
+            .get_notification(NotificationId::from_str(&qm_id).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec_reopened.occurrence_count, 4);
+        assert_eq!(rec_reopened.triage_state, NotificationTriageState::Open);
+        assert!(rec_reopened.snoozed_until.is_none());
+
+        // 3. Test "tomorrow" snooze preset, acknowledge, dismiss, reopen on untargeted legacy row
+        let tom_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/notifications/{legacy_id}/triage"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"action":"snooze","preset":"tomorrow"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tom_resp.status(), StatusCode::OK);
+        let tom_json = read_json_body(tom_resp).await;
+        assert_eq!(tom_json["notification"]["triage_state"], "snoozed");
+        assert!(tom_json["notification"]["snoozed_until"].is_string());
+
+        let dismiss_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/notifications/{legacy_id}/triage"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"action":"dismiss"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dismiss_resp.status(), StatusCode::OK);
+        let dismiss_json = read_json_body(dismiss_resp).await;
+        assert_eq!(dismiss_json["notification"]["triage_state"], "dismissed");
+        assert_eq!(dismiss_json["counts"]["resolved"], 1);
+        assert_eq!(dismiss_json["counts"]["dismissed"], 1);
+
+        // Dismissed item appears in ?state=resolved and can be reopened
+        let res_list = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/notifications?state=resolved")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_list.status(), StatusCode::OK);
+        let res_json = read_json_body(res_list).await;
+        assert_eq!(res_json["notifications"].as_array().unwrap().len(), 1);
+
+        let reopen_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/notifications/{legacy_id}/triage"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"action":"reopen"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reopen_resp.status(), StatusCode::OK);
+        assert_eq!(
+            read_json_body(reopen_resp).await["notification"]["triage_state"],
+            "open"
+        );
+
+        // 4. Input validation: 404 unknown id, 400 bad action, 400 bad state, 400 past snooze_until
+        let not_found = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/notifications/nonexistent-id/triage")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"action":"dismiss"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+
+        let bad_action = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/notifications/{qm_id}/triage"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"action":"explode"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_action.status(), StatusCode::BAD_REQUEST);
+
+        let past_snooze = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/notifications/{qm_id}/triage"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"action":"snooze","snooze_until":"2020-01-01T00:00:00Z"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(past_snooze.status(), StatusCode::BAD_REQUEST);
+
+        let bad_state = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/notifications?state=bogus")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_state.status(), StatusCode::BAD_REQUEST);
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn notification_watch_auto_reconcile_and_unwatch_endpoints() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let state_file = dir.path().join("qm_state.json");
+        let stub_path = dir.path().join("fake-qm-reconcile");
+        std::fs::write(
+            &stub_path,
+            format!("#!/usr/bin/env bash\ncat \"{}\"\n", state_file.display()),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&stub_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&stub_path, perms).unwrap();
+
+        let mut cfg = MeridianConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        cfg.harness.primary = HarnessKind::Mock;
+        cfg.mcp.token_path = dir.path().join("no-token");
+        cfg.notifications.enable_dbus = false;
+        cfg.quartermaster.enabled = true;
+        cfg.quartermaster.bin = stub_path.to_string_lossy().to_string();
+
+        let storage = Storage::open(&cfg.data_dir).unwrap();
+        let mcp = McpMuxClient::from_config(&cfg.mcp).unwrap();
+        let runtime =
+            RuntimeHandle::spawn(cfg, storage.clone(), mcp, Arc::new(SecretScrubber::new()))
+                .unwrap();
+        let app = build_router(AppState::new(runtime.clone()));
+        let t0 = runtime::now_ms();
+
+        // Register watch for t-rec1, poll needs_me -> active alert with metadata + watch_active=true
+        let (w1, _) = runtime
+            .watches()
+            .register_watch(
+                &runtime,
+                RegisterWatchRequest {
+                    kind: WatchKind::Quartermaster,
+                    target: "t-rec1".into(),
+                    thread_id: None,
+                    source: meridian_types::WatchSource::Manual,
+                    label: None,
+                    title: None,
+                    options: json!({}),
+                    poll_interval_secs: Some(30),
+                    max_duration_hours: Some(2),
+                    follow_up_prompt: None,
+                    follow_up_on: Vec::new(),
+                    follow_up_thread_id: None,
+                    follow_up_max_runs: None,
+                },
+                t0,
+            )
+            .unwrap();
+        std::fs::write(
+            &state_file,
+            r#"{"id":"t-rec1","title":"Fix cache","status":"needs_me","notes":[{"body":"Approve Redis TTL"}]}"#,
+        )
+        .unwrap();
+        runtime
+            .watches()
+            .poll_watch_once(&runtime, w1.watch_id, t0 + 1_000)
+            .await
+            .unwrap();
+
+        let active1 = read_json_body(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/notifications?state=active")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(active1["counts"]["active"], 1);
+        let n1 = &active1["notifications"][0];
+        assert_eq!(n1["watch_active"], true);
+        let meta1: Value = serde_json::from_str(n1["metadata_json"].as_str().unwrap()).unwrap();
+        assert!(
+            meta1["blocker"]
+                .as_str()
+                .unwrap()
+                .contains("Approve Redis TTL")
+        );
+        assert!(meta1["suggested_next_action"].as_str().is_some());
+
+        // Transition t-rec1 out of needs_me -> for_review => auto-reconciles active alert to resolved!
+        std::fs::write(
+            &state_file,
+            r#"{"id":"t-rec1","title":"Fix cache","status":"for_review","notes":[]}"#,
+        )
+        .unwrap();
+        runtime
+            .watches()
+            .poll_watch_once(&runtime, w1.watch_id, t0 + 2_000)
+            .await
+            .unwrap();
+
+        let active2 = read_json_body(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/notifications?state=active")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(active2["counts"]["active"], 0);
+        assert_eq!(active2["counts"]["resolved"], 1);
+
+        // Register watch w2 for t-rec2, emit needs_me, then DELETE /api/v1/quartermaster/watches/t-rec2
+        let (w2, _) = runtime
+            .watches()
+            .register_watch(
+                &runtime,
+                RegisterWatchRequest {
+                    kind: WatchKind::Quartermaster,
+                    target: "t-rec2".into(),
+                    thread_id: None,
+                    source: meridian_types::WatchSource::Manual,
+                    label: None,
+                    title: None,
+                    options: json!({}),
+                    poll_interval_secs: Some(30),
+                    max_duration_hours: Some(2),
+                    follow_up_prompt: None,
+                    follow_up_on: Vec::new(),
+                    follow_up_thread_id: None,
+                    follow_up_max_runs: None,
+                },
+                t0 + 3_000,
+            )
+            .unwrap();
+        std::fs::write(
+            &state_file,
+            r#"{"id":"t-rec2","title":"Deploy DB","status":"needs_me","notes":[]}"#,
+        )
+        .unwrap();
+        runtime
+            .watches()
+            .poll_watch_once(&runtime, w2.watch_id, t0 + 4_000)
+            .await
+            .unwrap();
+        assert_eq!(
+            storage.get_notification_counts(t0 + 4_000).unwrap().active,
+            1
+        );
+
+        let del_qm = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/api/v1/quartermaster/watches/t-rec2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_qm.status(), StatusCode::OK);
+        assert_eq!(
+            storage.get_notification_counts(t0 + 5_000).unwrap().active,
+            0
+        );
+
+        // Register watch w3 for t-rec3, emit needs_me, then POST /api/v1/notifications/{id}/unwatch
+        let (w3, _) = runtime
+            .watches()
+            .register_watch(
+                &runtime,
+                RegisterWatchRequest {
+                    kind: WatchKind::Quartermaster,
+                    target: "t-rec3".into(),
+                    thread_id: None,
+                    source: meridian_types::WatchSource::Manual,
+                    label: None,
+                    title: None,
+                    options: json!({}),
+                    poll_interval_secs: Some(30),
+                    max_duration_hours: Some(2),
+                    follow_up_prompt: None,
+                    follow_up_on: Vec::new(),
+                    follow_up_thread_id: None,
+                    follow_up_max_runs: None,
+                },
+                t0 + 6_000,
+            )
+            .unwrap();
+        std::fs::write(
+            &state_file,
+            r#"{"id":"t-rec3","title":"Check DNS","status":"needs_me","notes":[]}"#,
+        )
+        .unwrap();
+        runtime
+            .watches()
+            .poll_watch_once(&runtime, w3.watch_id, t0 + 7_000)
+            .await
+            .unwrap();
+
+        let active3 = read_json_body(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/notifications?state=active")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let n3_id = active3["notifications"][0]["notification_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let unwatch_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/notifications/{n3_id}/unwatch"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unwatch_resp.status(), StatusCode::OK);
+        let unwatch_json = read_json_body(unwatch_resp).await;
+        assert_eq!(unwatch_json["canceled"], true);
+        assert_eq!(unwatch_json["watch"]["status"], "canceled");
+        assert_eq!(unwatch_json["notification"]["triage_state"], "resolved");
+        assert_eq!(unwatch_json["notification"]["watch_active"], false);
+
+        // Second unwatch returns 409 Conflict because linked watch is already canceled
+        let unwatch_again = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/notifications/{n3_id}/unwatch"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unwatch_again.status(), StatusCode::CONFLICT);
+
+        // Register watch w4 for t-rec4, emit needs_me, then DELETE /api/v1/watches/{watch_id}
+        let (w4, _) = runtime
+            .watches()
+            .register_watch(
+                &runtime,
+                RegisterWatchRequest {
+                    kind: WatchKind::Quartermaster,
+                    target: "t-rec4".into(),
+                    thread_id: None,
+                    source: meridian_types::WatchSource::Manual,
+                    label: None,
+                    title: None,
+                    options: json!({}),
+                    poll_interval_secs: Some(30),
+                    max_duration_hours: Some(2),
+                    follow_up_prompt: None,
+                    follow_up_on: Vec::new(),
+                    follow_up_thread_id: None,
+                    follow_up_max_runs: None,
+                },
+                t0 + 8_000,
+            )
+            .unwrap();
+        std::fs::write(
+            &state_file,
+            r#"{"id":"t-rec4","title":"Check TLS","status":"needs_me","notes":[]}"#,
+        )
+        .unwrap();
+        runtime
+            .watches()
+            .poll_watch_once(&runtime, w4.watch_id, t0 + 9_000)
+            .await
+            .unwrap();
+        assert_eq!(
+            storage.get_notification_counts(t0 + 9_000).unwrap().active,
+            1
+        );
+
+        let del_w4 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/v1/watches/{}", w4.watch_id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_w4.status(), StatusCode::OK);
+        assert_eq!(
+            storage.get_notification_counts(t0 + 10_000).unwrap().active,
+            0
+        );
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn notification_open_in_chat_hydrates_readonly_context_reuses_thread_and_handles_auto_send()
+     {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let stub_path = dir.path().join("fake-qm-openchat");
+        std::fs::write(
+            &stub_path,
+            r#"#!/usr/bin/env bash
+cat <<'EOF'
+{"id":"t-946b2d","title":"Rotate prod key","status":"needs_me","repo":"meridian","priority":1,"description":"Confirm rotation window.","notes":[{"body":"Waiting on operator sign-off"}]}
+EOF
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&stub_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&stub_path, perms).unwrap();
+
+        let mut cfg = MeridianConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        cfg.harness.primary = HarnessKind::Mock;
+        cfg.mcp.token_path = dir.path().join("no-token");
+        cfg.notifications.enable_dbus = false;
+        cfg.quartermaster.enabled = true;
+        cfg.quartermaster.require_approval_for_dispatch = true;
+        cfg.quartermaster.bin = stub_path.to_string_lossy().to_string();
+
+        let storage = Storage::open(&cfg.data_dir).unwrap();
+        let mcp = McpMuxClient::from_config(&cfg.mcp).unwrap();
+        let runtime =
+            RuntimeHandle::spawn(cfg, storage.clone(), mcp, Arc::new(SecretScrubber::new()))
+                .unwrap();
+        let app = build_router(AppState::new(runtime.clone()));
+        let t0 = runtime::now_ms();
+
+        let (watch, _) = runtime
+            .watches()
+            .register_watch(
+                &runtime,
+                RegisterWatchRequest {
+                    kind: WatchKind::Quartermaster,
+                    target: "t-946b2d".into(),
+                    thread_id: None,
+                    source: meridian_types::WatchSource::Manual,
+                    label: Some("Key rotation".into()),
+                    title: None,
+                    options: json!({}),
+                    poll_interval_secs: Some(30),
+                    max_duration_hours: Some(2),
+                    follow_up_prompt: None,
+                    follow_up_on: Vec::new(),
+                    follow_up_thread_id: None,
+                    follow_up_max_runs: None,
+                },
+                t0,
+            )
+            .unwrap();
+        runtime
+            .watches()
+            .poll_watch_once(&runtime, watch.watch_id, t0 + 1_000)
+            .await
+            .unwrap();
+
+        let active = read_json_body(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/notifications")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let notif_id = active["notifications"][0]["notification_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 1. Open in Chat creates thread, pre-hydrates read-only QM + watch context, does NOT auto-send
+        let open1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/notifications/{notif_id}/open-in-chat"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(open1.status(), StatusCode::OK);
+        let open1_json = read_json_body(open1).await;
+        let thread_id = open1_json["thread_id"].as_str().unwrap().to_string();
+        assert_eq!(open1_json["reused"], false);
+        assert!(open1_json["turn_id"].is_null());
+        assert!(
+            open1_json["initial_message"]
+                .as_str()
+                .unwrap()
+                .contains("t-946b2d")
+        );
+        assert_eq!(open1_json["notification"]["thread_id"], thread_id);
+
+        let tid = ThreadId::from_str(&thread_id).unwrap();
+        let msgs_after_1 = storage.list_messages(tid).unwrap();
+        assert!(
+            msgs_after_1
+                .iter()
+                .any(|m| m.content_text.contains("Waiting on operator sign-off")
+                    && m.content_text.contains("Linked Watch Snapshot"))
+        );
+
+        // 2. Second Open in Chat REUSES the existing thread and does not duplicate context
+        let open2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/notifications/{notif_id}/open-in-chat"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(open2.status(), StatusCode::OK);
+        let open2_json = read_json_body(open2).await;
+        assert_eq!(open2_json["thread_id"], thread_id);
+        assert_eq!(open2_json["reused"], true);
+        assert_eq!(
+            storage.list_messages(tid).unwrap().len(),
+            msgs_after_1.len()
+        );
+
+        // 3. auto_send=true without prompt returns 400; with prompt submits a normal user turn
+        let bad_auto = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/notifications/{notif_id}/open-in-chat"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"auto_send":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_auto.status(), StatusCode::BAD_REQUEST);
+
+        let ok_auto = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/notifications/{notif_id}/open-in-chat"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"prompt":"Summarize next steps for t-946b2d","auto_send":true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_auto.status(), StatusCode::OK);
+        let ok_auto_json = read_json_body(ok_auto).await;
+        assert!(ok_auto_json["turn_id"].is_string());
+
+        // 4. Quartermaster Dispatch from card still routes through BLAKE3 approval gate
+        let disp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/quartermaster/dispatch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"id":"t-946b2d"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disp.status(), StatusCode::ACCEPTED);
+        let disp_json = read_json_body(disp).await;
+        assert_eq!(disp_json["staged_for_approval"], true);
+        assert!(disp_json["payload_blake3"].as_str().unwrap().len() == 64);
+
+        // 5. Projection rebuild preserves thread link & triage state bit-identically
+        let hash_before = storage.compute_projection_hash().unwrap();
+        storage.rebuild_projections().unwrap();
+        let hash_after = storage.compute_projection_hash().unwrap();
+        assert_eq!(hash_before, hash_after);
+        let rebuilt = storage
+            .get_notification(NotificationId::from_str(&notif_id).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(rebuilt.thread_id, Some(tid));
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn notification_mutating_endpoints_enforce_session_cookie_and_csrf() {
+        let dir = tempdir().unwrap();
+        let mut cfg = MeridianConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        cfg.harness.primary = HarnessKind::Mock;
+        cfg.mcp.token_path = dir.path().join("no-token");
+        cfg.auth.require_session_cookie = true;
+        cfg.auth.require_csrf = true;
+        cfg.notifications.enable_dbus = false;
+
+        let storage = Storage::open(&cfg.data_dir).unwrap();
+        let mcp = McpMuxClient::from_config(&cfg.mcp).unwrap();
+        let runtime =
+            RuntimeHandle::spawn(cfg, storage.clone(), mcp, Arc::new(SecretScrubber::new()))
+                .unwrap();
+        let state = AppState::new(runtime.clone());
+        let app = build_router(state.clone());
+
+        runtime
+            .emit_notification(
+                meridian_types::NotificationUrgency::P1Action,
+                "test",
+                "Needs Attention: t-csrf01",
+                "CSRF test alert",
+                Some("/inbox".into()),
+                "watch:quartermaster:t-csrf01:needs_attention",
+                false,
+                runtime::now_ms(),
+            )
+            .await;
+        let notif_id = storage.list_notifications(10).unwrap()[0].notification_id;
+
+        // Mint valid session via GET /api/v1/health
+        let health_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let set_cookie = health_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+        let health_json = read_json_body(health_resp).await;
+        let csrf = health_json["csrf_token"].as_str().unwrap().to_string();
+
+        let endpoints = [
+            (
+                format!("/api/v1/notifications/{notif_id}/triage"),
+                r#"{"action":"acknowledge"}"#,
+            ),
+            (
+                format!("/api/v1/notifications/{notif_id}/open-in-chat"),
+                r#"{}"#,
+            ),
+            (format!("/api/v1/notifications/{notif_id}/unwatch"), r#"{}"#),
+        ];
+
+        for (uri, body_str) in endpoints {
+            // Missing session cookie -> 401
+            let no_cookie = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(&uri)
+                        .header(header::ORIGIN, "http://127.0.0.1:8787")
+                        .header("sec-fetch-site", "same-origin")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body_str))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(no_cookie.status(), StatusCode::UNAUTHORIZED, "uri={uri}");
+
+            // Valid cookie, missing CSRF -> 403
+            let no_csrf = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(&uri)
+                        .header(header::ORIGIN, "http://127.0.0.1:8787")
+                        .header("sec-fetch-site", "same-origin")
+                        .header(header::COOKIE, &cookie_pair)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body_str))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN, "uri={uri}");
+
+            // Valid cookie + CSRF, cross-site Sec-Fetch-Site -> 403
+            let cross_site = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(&uri)
+                        .header(header::ORIGIN, "https://evil.example")
+                        .header("sec-fetch-site", "cross-site")
+                        .header(header::COOKIE, &cookie_pair)
+                        .header("x-meridian-csrf", &csrf)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body_str))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(cross_site.status(), StatusCode::FORBIDDEN, "uri={uri}");
+        }
+
+        // Valid cookie + valid CSRF + same-origin succeeds on triage & open-in-chat
+        let ok_triage = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/notifications/{notif_id}/triage"))
+                    .header(header::ORIGIN, "http://127.0.0.1:8787")
+                    .header("sec-fetch-site", "same-origin")
+                    .header(header::COOKIE, &cookie_pair)
+                    .header("x-meridian-csrf", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"action":"acknowledge"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_triage.status(), StatusCode::OK);
+
+        runtime.shutdown().await;
     }
 }

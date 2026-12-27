@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import {
     archiveThread,
     callMcpTool,
@@ -39,7 +39,9 @@
     HealthResponse,
     KvCacheTelemetry,
     MediaAttachment,
+    NotificationCounts,
     NotificationRecord,
+    OpenNotificationInChatResponse,
     OutboxIntentRecord,
     ProvenanceSlice,
     ReflectorProposalRecord,
@@ -78,6 +80,13 @@
   let approvals = $state<OutboxIntentRecord[]>([]);
   let leases = $state<CapabilityLeaseRecord[]>([]);
   let inboxNotifications = $state<NotificationRecord[]>([]);
+  let notificationCounts = $state<NotificationCounts>({
+    active: 0,
+    snoozed: 0,
+    resolved: 0,
+    dismissed: 0,
+  });
+  let alertFilter = $state<'active' | 'snoozed' | 'resolved'>('active');
   let highlightedIntentId = $state<string | null>(null);
   let webauthnEnrolled = $state(false);
 
@@ -233,7 +242,9 @@
   const pendingReflectorCount = $derived(
     reflectorProposals.filter((p) => p.status === 'pending').length,
   );
-  const totalInboxBadgeCount = $derived(pendingApprovalCount + pendingReflectorCount);
+  const totalInboxBadgeCount = $derived(
+    pendingApprovalCount + pendingReflectorCount + notificationCounts.active,
+  );
 
   async function refreshArtifacts(threadId?: string | null) {
     try {
@@ -395,12 +406,29 @@
     }
   }
 
-  async function refreshNotifications() {
+  async function refreshNotifications(nextFilter: 'active' | 'snoozed' | 'resolved' = alertFilter) {
     try {
-      inboxNotifications = await listNotifications();
+      const res = await listNotifications(nextFilter);
+      inboxNotifications = res.notifications;
+      notificationCounts = res.counts;
     } catch {
       // non-fatal if notifications endpoint unavailable
     }
+  }
+
+  async function handleAlertFilterChange(nextFilter: 'active' | 'snoozed' | 'resolved') {
+    alertFilter = nextFilter;
+    await refreshNotifications(nextFilter);
+  }
+
+  async function handleOpenAlertInChat(result: OpenNotificationInChatResponse) {
+    activeTab = 'chat';
+    await refreshThreadsAndSelect(result.thread_id);
+    composerText = result.initial_message ?? '';
+    void refreshNotifications(alertFilter);
+    await tick();
+    autoResizeTextarea();
+    textareaEl?.focus();
   }
 
   async function refreshInbox() {
@@ -411,7 +439,7 @@
     } catch {
       // keep previous snapshot on transient failure
     }
-    void refreshNotifications();
+    await refreshNotifications(alertFilter);
   }
 
   async function refreshWork() {
@@ -1175,27 +1203,18 @@
         break;
       }
       case 'notification': {
-        if (frame.notification) {
+        if (frame.notification?.title) {
           notificationToast = {
             title: frame.notification.title,
-            body: frame.notification.body,
+            body: frame.notification.body ?? '',
             route: frame.notification.route,
           };
-          inboxNotifications = [
-            {
-              notification_id: `live-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-              urgency: frame.notification.urgency ?? 'p2_digest',
-              channel: 'inline',
-              title: frame.notification.title,
-              body: frame.notification.body,
-              route: frame.notification.route ?? null,
-              dedup_key: '',
-              status: 'delivered',
-              created_at_ms: Date.now(),
-            },
-            ...inboxNotifications.slice(0, 49),
-          ];
         }
+        void refreshNotifications(alertFilter);
+        break;
+      }
+      case 'notification_updated': {
+        void refreshNotifications(alertFilter);
         break;
       }
       case 'security_violation': {
@@ -1546,7 +1565,7 @@
             Inbox · Approvals &amp; Outbox
           </div>
           <div class="truncate text-[11px] text-slate-400">
-            BLAKE3 payload-bound · {pendingApprovalCount} pending
+            BLAKE3 payload-bound · {pendingApprovalCount} pending · {notificationCounts.active} active alert{notificationCounts.active === 1 ? '' : 's'}
           </div>
         {:else if activeTab === 'work'}
           <div class="truncate text-sm font-semibold text-slate-100" data-testid="header-title">
@@ -1681,11 +1700,15 @@
           {approvals}
           {leases}
           notifications={inboxNotifications}
+          {notificationCounts}
+          {alertFilter}
           {reflectorProposals}
           {highlightedIntentId}
           vapidPublicKey={health?.vapid_public_key ?? ''}
           {webauthnEnrolled}
           onRefresh={refreshInbox}
+          onAlertFilterChange={handleAlertFilterChange}
+          onOpenAlertInChat={handleOpenAlertInChat}
           onRefreshReflector={refreshReflectorProposals}
           onInspectProvenance={(id) => void openProvenanceFor(id)}
           onPasskeyEnrolled={() => {
