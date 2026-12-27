@@ -1,9 +1,11 @@
 use crate::policy::{HarnessPolicy, PiAdapterKind};
 use crate::process::{apply_isolated_env_with_extra, kill_process_group_and_reap};
 use crate::{
-    AgentHarness, HarnessCapabilities, HarnessError, HarnessEvent, StepRequest, StepUsage,
+    AgentHarness, HarnessAttachment, HarnessCapabilities, HarnessError, HarnessEvent, StepRequest,
+    StepUsage,
 };
 use async_trait::async_trait;
+use base64::Engine as _;
 use meridian_types::{HarnessKind, SecretScrubber};
 use serde_json::{Value, json};
 use std::process::Stdio;
@@ -98,7 +100,19 @@ impl PiJsonHarness {
         }
         args.push("-p".to_string());
         args.push("--".to_string());
-        args.push(req.compiled_prompt.clone());
+        let mut image_count = 0usize;
+        for att in &req.attachments {
+            if att.is_image() {
+                args.push(format!("@{}", att.path.display()));
+                image_count += 1;
+            }
+        }
+        let prompt = if req.compiled_prompt.trim().is_empty() && image_count > 0 {
+            "Inspect the attached image(s) and respond.".to_string()
+        } else {
+            req.compiled_prompt.clone()
+        };
+        args.push(prompt);
         args
     }
 }
@@ -339,6 +353,49 @@ impl PiRpcHarness {
         }
         args
     }
+
+    /// Builds the JSON-RPC `prompt` command sent to `pi --mode rpc` stdin, attaching any verified
+    /// image files as base64 `ImageContent` items (verified against `pi 1.10.0` `rpc-types.d.ts`).
+    pub fn build_prompt_command(req: &StepRequest) -> Value {
+        let images: Vec<Value> = req
+            .attachments
+            .iter()
+            .filter(|a| a.is_image())
+            .filter_map(encode_pi_rpc_image)
+            .collect();
+        let message = if req.compiled_prompt.trim().is_empty() && !images.is_empty() {
+            "Inspect the attached image(s) and respond.".to_string()
+        } else {
+            req.compiled_prompt.clone()
+        };
+        if images.is_empty() {
+            json!({
+                "id": format!("turn-{}", req.turn_id),
+                "type": "prompt",
+                "message": message,
+            })
+        } else {
+            json!({
+                "id": format!("turn-{}", req.turn_id),
+                "type": "prompt",
+                "message": message,
+                "images": images,
+            })
+        }
+    }
+}
+
+fn encode_pi_rpc_image(att: &HarnessAttachment) -> Option<Value> {
+    let bytes = std::fs::read(&att.path).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Some(json!({
+        "type": "image",
+        "mimeType": att.mime_type,
+        "data": data,
+    }))
 }
 
 #[async_trait]
@@ -415,11 +472,7 @@ impl AgentHarness for PiRpcHarness {
             .take()
             .ok_or_else(|| HarnessError::Protocol("missing pi rpc stdout".into()))?;
 
-        let prompt_cmd = json!({
-            "id": format!("turn-{}", req.turn_id),
-            "type": "prompt",
-            "message": req.compiled_prompt,
-        });
+        let prompt_cmd = Self::build_prompt_command(&req);
         stdin
             .write_all(format!("{prompt_cmd}\n").as_bytes())
             .await?;
@@ -628,6 +681,7 @@ mod tests {
             system_prompt: "sys".into(),
             compiled_prompt: "prompt".into(),
             user_message: "hi".into(),
+            attachments: Vec::new(),
             external_conversation_id: None,
             model_override: None,
             effort_override: None,
@@ -685,5 +739,78 @@ mod tests {
             deltas.push(ev);
         }
         assert_eq!(deltas.len(), 2);
+    }
+
+    #[test]
+    fn pi_json_passes_image_at_files_after_double_dash_and_keeps_no_mcp() {
+        let scrubber = Arc::new(SecretScrubber::new());
+        let pj = PiJsonHarness::new(
+            "pi".into(),
+            Some("meta".into()),
+            Some("muse-spark-1.2".into()),
+            scrubber,
+        );
+        let req = StepRequest {
+            thread_id: ThreadId::from_parts(1, 1),
+            turn_id: TurnId::from_parts(1, 2),
+            tier: ModelTier::T1Balanced,
+            system_prompt: "sys".into(),
+            compiled_prompt: "What color is the sky?".into(),
+            user_message: "What color is the sky?".into(),
+            attachments: vec![
+                HarnessAttachment {
+                    media_id: "01TESTIMG1".into(),
+                    mime_type: "image/png".into(),
+                    path: PathBuf::from("/tmp/media/01TESTIMG1.png"),
+                },
+                HarnessAttachment {
+                    media_id: "01TESTAUD1".into(),
+                    mime_type: "audio/webm".into(),
+                    path: PathBuf::from("/tmp/media/01TESTAUD1.webm"),
+                },
+                HarnessAttachment {
+                    media_id: "01TESTIMG2".into(),
+                    mime_type: "image/jpeg".into(),
+                    path: PathBuf::from("/tmp/media/01TESTIMG2.jpg"),
+                },
+            ],
+            external_conversation_id: None,
+            model_override: None,
+            effort_override: None,
+            timeout_secs: 30,
+            scratch_cwd: PathBuf::from("/tmp"),
+            capability_mask: meridian_types::CapabilityMask::READ_ONLY,
+        };
+        let args = pj.build_args(&req);
+        assert!(args.contains(&"--no-mcp".to_string()));
+        let sep_pos = args.iter().position(|a| a == "--").expect("-- separator");
+        assert_eq!(
+            &args[sep_pos + 1..],
+            &[
+                "@/tmp/media/01TESTIMG1.png".to_string(),
+                "@/tmp/media/01TESTIMG2.jpg".to_string(),
+                "What color is the sky?".to_string(),
+            ]
+        );
+
+        // Verify PiRpcHarness encodes image file as base64 ImageContent
+        let tmp = tempfile::tempdir().unwrap();
+        let img_file = tmp.path().join("sample.png");
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake";
+        std::fs::write(&img_file, png_bytes).unwrap();
+        let mut rpc_req = req;
+        rpc_req.attachments = vec![HarnessAttachment {
+            media_id: "01TESTIMG1".into(),
+            mime_type: "image/png".into(),
+            path: img_file,
+        }];
+        let cmd = PiRpcHarness::build_prompt_command(&rpc_req);
+        assert_eq!(cmd["type"], "prompt");
+        assert_eq!(cmd["images"][0]["type"], "image");
+        assert_eq!(cmd["images"][0]["mimeType"], "image/png");
+        assert_eq!(
+            cmd["images"][0]["data"],
+            base64::engine::general_purpose::STANDARD.encode(png_bytes)
+        );
     }
 }

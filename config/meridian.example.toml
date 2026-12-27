@@ -182,3 +182,47 @@ max_concurrent_polls = 4
 error_notify_threshold = 3
 systemctl_bin = "systemctl"
 gh_bin = "gh"
+
+[media]
+# Photo attachments, inbound voice memos (STT), and outbound TTS voice replies.
+# Files are stored under <data_dir>/media/<ulid>.<ext> with strict MIME + magic-byte validation.
+enabled = true
+max_image_bytes = 15728640    # 15 MiB per image
+max_audio_bytes = 26214400    # 25 MiB per audio clip
+ffmpeg_bin = "ffmpeg"
+ffprobe_bin = "ffprobe"
+
+[media.stt]
+# Engine mode: "auto" (default) | "command" | "http" | "disabled"
+# In "auto" mode Meridian probes: custom command -> HTTP endpoint -> whisper-cli -> whisper -> faster-whisper.
+# If no engine is installed, voice clips are still stored & playable with transcript_status = "unavailable".
+engine = "auto"
+# command = ["whisper-cli", "-m", "/path/to/ggml-small.en.bin", "-f", "{input}", "-otxt", "-of", "{output_dir}/out"]
+# whisper_cli_bin = "whisper-cli"
+# whisper_model_path = "~/.local/share/meridian/models/ggml-small.en.bin"
+# whisper_bin = "whisper"
+# faster_whisper_bin = "faster-whisper"
+# model = "whisper-1"
+# language = "en"
+timeout_secs = 120
+# OpenAI-compatible HTTP transcription endpoint (calls POST {endpoint}/audio/transcriptions):
+# endpoint = "http://127.0.0.1:8000/v1"
+# api_key_env = "OPENAI_API_KEY"
+
+[media.tts]
+# Engine mode: "auto" (default) | "command" | "http" | "disabled"
+# In "auto" mode Meridian probes: custom command -> HTTP endpoint -> piper (requires piper_model_path) -> espeak-ng/espeak -> kokoro.
+engine = "auto"
+# command = ["piper", "--model", "/path/to/voice.onnx", "--output_file", "{output}"]
+# piper_bin = "piper"
+# piper_model_path = "~/.local/share/meridian/models/en_US-lessac-medium.onnx"
+# espeak_bin = "espeak-ng"
+# kokoro_bin = "kokoro"
+voice = "alloy"
+format = "mp3"                # Preferred Safari-safe format: "mp3" | "m4a" | "wav"
+timeout_secs = 60
+max_text_chars = 4000
+# OpenAI-compatible HTTP speech endpoint (calls POST {endpoint}/audio/speech):
+# endpoint = "http://127.0.0.1:8000/v1"
+# api_key_env = "OPENAI_API_KEY"
+# model = "tts-1"

@@ -383,6 +383,8 @@ pub struct MeridianConfig {
     pub web: WebConfig,
     #[serde(default)]
     pub watches: WatchesConfig,
+    #[serde(default)]
+    pub media: MediaConfig,
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
 }
@@ -401,6 +403,7 @@ impl Default for MeridianConfig {
             quartermaster: QuartermasterConfig::default(),
             web: WebConfig::default(),
             watches: WatchesConfig::default(),
+            media: MediaConfig::default(),
             data_dir: default_data_dir(),
         }
     }
@@ -417,6 +420,7 @@ impl MeridianConfig {
         self.web.validate()?;
         self.watches.validate()?;
         self.effective_watches_config().validate()?;
+        self.media.validate()?;
         if !self.server.listen_addr.starts_with("127.0.0.1:")
             && !self.server.listen_addr.starts_with("[::1]:")
             && !self.server.listen_addr.starts_with("localhost:")
@@ -478,6 +482,12 @@ impl MeridianConfig {
             if let Some(ref wd) = ov.working_dir {
                 ov.working_dir = Some(expand_tilde_path(wd));
             }
+        }
+        if let Some(ref p) = self.media.stt.whisper_model_path {
+            self.media.stt.whisper_model_path = Some(expand_tilde_path(p));
+        }
+        if let Some(ref p) = self.media.tts.piper_model_path {
+            self.media.tts.piper_model_path = Some(expand_tilde_path(p));
         }
     }
 }
@@ -1529,6 +1539,468 @@ fn default_skills_dir() -> PathBuf {
     }
 }
 
+/// Engine selection mode for `[media.stt]` and `[media.tts]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaEngineMode {
+    #[default]
+    Auto,
+    Command,
+    Http,
+    Disabled,
+}
+
+impl MediaEngineMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Command => "command",
+            Self::Http => "http",
+            Self::Disabled => "disabled",
+        }
+    }
+}
+
+impl fmt::Display for MediaEngineMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for MediaEngineMode {
+    type Err = ConfigError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "command" => Ok(Self::Command),
+            "http" => Ok(Self::Http),
+            "disabled" => Ok(Self::Disabled),
+            other => Err(ConfigError::Invalid(format!(
+                "unknown media engine '{other}': expected one of \"auto\", \"command\", \"http\", \"disabled\""
+            ))),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for MediaEngineMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse::<Self>().map_err(serde::de::Error::custom)
+    }
+}
+
+/// Media attachment, photo, inbound voice STT, and outbound TTS configuration (`[media]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Maximum upload size for images in bytes (default: 15 MiB).
+    #[serde(default = "default_media_max_image_bytes")]
+    pub max_image_bytes: usize,
+    /// Maximum upload size for audio in bytes (default: 25 MiB).
+    #[serde(default = "default_media_max_audio_bytes")]
+    pub max_audio_bytes: usize,
+    /// Binary path or name for `ffmpeg` (used for WAV/MP3/M4A transcoding when available).
+    #[serde(default = "default_ffmpeg_bin")]
+    pub ffmpeg_bin: String,
+    /// Binary path or name for `ffprobe` (used for probing audio duration when available).
+    #[serde(default = "default_ffprobe_bin")]
+    pub ffprobe_bin: String,
+    #[serde(default)]
+    pub stt: SttConfig,
+    #[serde(default)]
+    pub tts: TtsConfig,
+}
+
+impl Default for MediaConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_image_bytes: default_media_max_image_bytes(),
+            max_audio_bytes: default_media_max_audio_bytes(),
+            ffmpeg_bin: default_ffmpeg_bin(),
+            ffprobe_bin: default_ffprobe_bin(),
+            stt: SttConfig::default(),
+            tts: TtsConfig::default(),
+        }
+    }
+}
+
+impl MediaConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.max_image_bytes < 1024 || self.max_image_bytes > 100 * 1024 * 1024 {
+            return Err(ConfigError::Invalid(format!(
+                "media.max_image_bytes '{}' must be in 1024..=104857600",
+                self.max_image_bytes
+            )));
+        }
+        if self.max_audio_bytes < 1024 || self.max_audio_bytes > 200 * 1024 * 1024 {
+            return Err(ConfigError::Invalid(format!(
+                "media.max_audio_bytes '{}' must be in 1024..=209715200",
+                self.max_audio_bytes
+            )));
+        }
+        validate_safe_binary_name("media.ffmpeg_bin", &self.ffmpeg_bin)?;
+        validate_safe_binary_name("media.ffprobe_bin", &self.ffprobe_bin)?;
+        self.stt.validate()?;
+        self.tts.validate()?;
+        Ok(())
+    }
+}
+
+/// Speech-to-text configuration (`[media.stt]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SttConfig {
+    /// `"auto"` | `"command"` | `"http"` | `"disabled"`
+    #[serde(default)]
+    pub engine: MediaEngineMode,
+    /// Argv template executed WITHOUT a shell when `engine = "command"` (or in `"auto"` when non-empty).
+    /// Supports `{input}`, `{output_dir}`, and `{language}` placeholders.
+    #[serde(default)]
+    pub command: Vec<String>,
+    /// Binary path/name probed first in `auto` mode (`whisper-cli`).
+    #[serde(default = "default_whisper_cli_bin")]
+    pub whisper_cli_bin: String,
+    /// Optional ggml model file path passed via `-m` to `whisper-cli`.
+    #[serde(default)]
+    pub whisper_model_path: Option<PathBuf>,
+    /// Binary path/name probed second in `auto` mode (`whisper`).
+    #[serde(default = "default_whisper_bin")]
+    pub whisper_bin: String,
+    /// Binary path/name probed third in `auto` mode (`faster-whisper`).
+    #[serde(default = "default_faster_whisper_bin")]
+    pub faster_whisper_bin: String,
+    /// Optional model identifier for CLI (`whisper`/`faster-whisper`) or OpenAI-compatible HTTP endpoint.
+    #[serde(default = "default_stt_http_model")]
+    pub model: String,
+    /// Per-transcription timeout in seconds.
+    #[serde(default = "default_stt_timeout_secs")]
+    pub timeout_secs: u64,
+    /// Optional BCP-47 / ISO-639-1 language hint (e.g. `"en"`).
+    #[serde(default)]
+    pub language: Option<String>,
+    /// OpenAI-compatible base URL (calls `POST {endpoint}/audio/transcriptions` multipart).
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// Optional environment variable name holding the Bearer API key for `http` mode (never logged).
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+}
+
+impl Default for SttConfig {
+    fn default() -> Self {
+        Self {
+            engine: MediaEngineMode::Auto,
+            command: Vec::new(),
+            whisper_cli_bin: default_whisper_cli_bin(),
+            whisper_model_path: None,
+            whisper_bin: default_whisper_bin(),
+            faster_whisper_bin: default_faster_whisper_bin(),
+            model: default_stt_http_model(),
+            timeout_secs: default_stt_timeout_secs(),
+            language: None,
+            endpoint: None,
+            api_key_env: None,
+        }
+    }
+}
+
+impl SttConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.timeout_secs == 0 || self.timeout_secs > 600 {
+            return Err(ConfigError::Invalid(format!(
+                "media.stt.timeout_secs '{}' must be in 1..=600",
+                self.timeout_secs
+            )));
+        }
+        validate_safe_binary_name("media.stt.whisper_cli_bin", &self.whisper_cli_bin)?;
+        validate_safe_binary_name("media.stt.whisper_bin", &self.whisper_bin)?;
+        validate_safe_binary_name("media.stt.faster_whisper_bin", &self.faster_whisper_bin)?;
+        if let Some(first) = self.command.first() {
+            validate_safe_binary_name("media.stt.command[0]", first)?;
+            if is_forbidden_server(first) {
+                return Err(ConfigError::SecurityPolicyViolation {
+                    server: first.clone(),
+                    rule: "admitter_hard_excluded_media_stt_command".to_string(),
+                });
+            }
+        }
+        for arg in &self.command {
+            if arg.chars().any(|c| c.is_control()) {
+                return Err(ConfigError::Invalid(
+                    "media.stt.command arguments must not contain control characters".to_string(),
+                ));
+            }
+        }
+        if self.engine == MediaEngineMode::Command && self.command.is_empty() {
+            return Err(ConfigError::Invalid(
+                "media.stt.command must be non-empty when media.stt.engine = \"command\""
+                    .to_string(),
+            ));
+        }
+        if let Some(ref lang) = self.language {
+            let trimmed = lang.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 24
+                || !trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "media.stt.language '{lang}' must be a valid ASCII language code"
+                )));
+            }
+        }
+        validate_optional_http_endpoint("media.stt.endpoint", self.endpoint.as_deref())?;
+        if self.engine == MediaEngineMode::Http
+            && self
+                .endpoint
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                .is_empty()
+        {
+            return Err(ConfigError::Invalid(
+                "media.stt.endpoint is required when media.stt.engine = \"http\"".to_string(),
+            ));
+        }
+        validate_optional_env_var_name("media.stt.api_key_env", self.api_key_env.as_deref())?;
+        Ok(())
+    }
+}
+
+/// Text-to-speech configuration (`[media.tts]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TtsConfig {
+    /// `"auto"` | `"command"` | `"http"` | `"disabled"`
+    #[serde(default)]
+    pub engine: MediaEngineMode,
+    /// Argv template executed WITHOUT a shell when `engine = "command"` (or in `"auto"` when non-empty).
+    /// Supports `{text_file}`, `{output}`, and `{voice}` placeholders.
+    #[serde(default)]
+    pub command: Vec<String>,
+    /// Binary path/name probed first in `auto` mode (`piper`, requires `piper_model_path`).
+    #[serde(default = "default_piper_bin")]
+    pub piper_bin: String,
+    /// Path to a local Piper `.onnx` voice model (required when using auto-detected `piper`).
+    #[serde(default)]
+    pub piper_model_path: Option<PathBuf>,
+    /// Binary path/name probed second in `auto` mode (`espeak-ng`, with fallback to `espeak`).
+    #[serde(default = "default_espeak_bin")]
+    pub espeak_bin: String,
+    /// Binary path/name probed third in `auto` mode (`kokoro`).
+    #[serde(default = "default_kokoro_bin")]
+    pub kokoro_bin: String,
+    /// Optional voice name (used by HTTP API, espeak-ng, kokoro, or `{voice}` placeholder).
+    #[serde(default = "default_tts_voice")]
+    pub voice: String,
+    /// Preferred output format (`"mp3"` | `"m4a"` | `"wav"`).
+    #[serde(default = "default_tts_format")]
+    pub format: String,
+    /// Per-synthesis timeout in seconds.
+    #[serde(default = "default_tts_timeout_secs")]
+    pub timeout_secs: u64,
+    /// Maximum speakable text length after Markdown stripping.
+    #[serde(default = "default_tts_max_text_chars")]
+    pub max_text_chars: usize,
+    /// OpenAI-compatible base URL (calls `POST {endpoint}/audio/speech`).
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// Optional environment variable name holding the Bearer API key for `http` mode (never logged).
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    /// Model name sent in OpenAI-compatible `POST {endpoint}/audio/speech` requests.
+    #[serde(default = "default_tts_http_model")]
+    pub model: String,
+}
+
+impl Default for TtsConfig {
+    fn default() -> Self {
+        Self {
+            engine: MediaEngineMode::Auto,
+            command: Vec::new(),
+            piper_bin: default_piper_bin(),
+            piper_model_path: None,
+            espeak_bin: default_espeak_bin(),
+            kokoro_bin: default_kokoro_bin(),
+            voice: default_tts_voice(),
+            format: default_tts_format(),
+            timeout_secs: default_tts_timeout_secs(),
+            max_text_chars: default_tts_max_text_chars(),
+            endpoint: None,
+            api_key_env: None,
+            model: default_tts_http_model(),
+        }
+    }
+}
+
+impl TtsConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.timeout_secs == 0 || self.timeout_secs > 600 {
+            return Err(ConfigError::Invalid(format!(
+                "media.tts.timeout_secs '{}' must be in 1..=600",
+                self.timeout_secs
+            )));
+        }
+        if self.max_text_chars < 100 || self.max_text_chars > 32_000 {
+            return Err(ConfigError::Invalid(format!(
+                "media.tts.max_text_chars '{}' must be in 100..=32000",
+                self.max_text_chars
+            )));
+        }
+        let fmt = self.format.trim().to_ascii_lowercase();
+        if !matches!(fmt.as_str(), "mp3" | "m4a" | "wav") {
+            return Err(ConfigError::Invalid(format!(
+                "media.tts.format '{}' must be one of \"mp3\", \"m4a\", \"wav\"",
+                self.format
+            )));
+        }
+        validate_safe_binary_name("media.tts.piper_bin", &self.piper_bin)?;
+        validate_safe_binary_name("media.tts.espeak_bin", &self.espeak_bin)?;
+        validate_safe_binary_name("media.tts.kokoro_bin", &self.kokoro_bin)?;
+        if let Some(first) = self.command.first() {
+            validate_safe_binary_name("media.tts.command[0]", first)?;
+            if is_forbidden_server(first) {
+                return Err(ConfigError::SecurityPolicyViolation {
+                    server: first.clone(),
+                    rule: "admitter_hard_excluded_media_tts_command".to_string(),
+                });
+            }
+        }
+        for arg in &self.command {
+            if arg.chars().any(|c| c.is_control()) {
+                return Err(ConfigError::Invalid(
+                    "media.tts.command arguments must not contain control characters".to_string(),
+                ));
+            }
+        }
+        if self.engine == MediaEngineMode::Command && self.command.is_empty() {
+            return Err(ConfigError::Invalid(
+                "media.tts.command must be non-empty when media.tts.engine = \"command\""
+                    .to_string(),
+            ));
+        }
+        validate_optional_http_endpoint("media.tts.endpoint", self.endpoint.as_deref())?;
+        if self.engine == MediaEngineMode::Http
+            && self
+                .endpoint
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                .is_empty()
+        {
+            return Err(ConfigError::Invalid(
+                "media.tts.endpoint is required when media.tts.engine = \"http\"".to_string(),
+            ));
+        }
+        validate_optional_env_var_name("media.tts.api_key_env", self.api_key_env.as_deref())?;
+        Ok(())
+    }
+}
+
+fn validate_optional_http_endpoint(field: &str, raw: Option<&str>) -> Result<(), ConfigError> {
+    if let Some(val) = raw {
+        let trimmed = val.trim();
+        if !(trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+            || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(ConfigError::Invalid(format!(
+                "{field} '{val}' must be a valid http:// or https:// URL"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_optional_env_var_name(field: &str, raw: Option<&str>) -> Result<(), ConfigError> {
+    if let Some(name) = raw {
+        let trimmed = name.trim();
+        if trimmed.is_empty()
+            || trimmed.chars().next().is_none_or(|c| c.is_ascii_digit())
+            || !trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Err(ConfigError::Invalid(format!(
+                "{field} '{name}' must be a valid environment variable name"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn default_media_max_image_bytes() -> usize {
+    15 * 1024 * 1024
+}
+
+fn default_media_max_audio_bytes() -> usize {
+    25 * 1024 * 1024
+}
+
+fn default_ffmpeg_bin() -> String {
+    "ffmpeg".to_string()
+}
+
+fn default_ffprobe_bin() -> String {
+    "ffprobe".to_string()
+}
+
+fn default_whisper_cli_bin() -> String {
+    "whisper-cli".to_string()
+}
+
+fn default_whisper_bin() -> String {
+    "whisper".to_string()
+}
+
+fn default_faster_whisper_bin() -> String {
+    "faster-whisper".to_string()
+}
+
+fn default_stt_http_model() -> String {
+    "whisper-1".to_string()
+}
+
+fn default_stt_timeout_secs() -> u64 {
+    120
+}
+
+fn default_piper_bin() -> String {
+    "piper".to_string()
+}
+
+fn default_espeak_bin() -> String {
+    "espeak-ng".to_string()
+}
+
+fn default_kokoro_bin() -> String {
+    "kokoro".to_string()
+}
+
+fn default_tts_voice() -> String {
+    "alloy".to_string()
+}
+
+fn default_tts_format() -> String {
+    "mp3".to_string()
+}
+
+fn default_tts_timeout_secs() -> u64 {
+    60
+}
+
+fn default_tts_max_text_chars() -> usize {
+    4_000
+}
+
+fn default_tts_http_model() -> String {
+    "tts-1".to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1738,6 +2210,41 @@ mod tests {
         let mut bad_bin = MeridianConfig::default();
         bad_bin.watches.systemctl_bin = "systemctl; rm -rf /".into();
         assert!(bad_bin.validate().is_err());
+    }
+
+    #[test]
+    fn media_config_defaults_and_validation() {
+        let cfg: MeridianConfig = serde_json::from_str("{}").expect("empty config parses");
+        assert!(cfg.media.enabled);
+        assert_eq!(cfg.media.max_image_bytes, 15 * 1024 * 1024);
+        assert_eq!(cfg.media.max_audio_bytes, 25 * 1024 * 1024);
+        assert_eq!(cfg.media.stt.engine, MediaEngineMode::Auto);
+        assert_eq!(cfg.media.tts.engine, MediaEngineMode::Auto);
+        assert_eq!(cfg.media.tts.format, "mp3");
+        assert!(cfg.validate().is_ok());
+
+        // command mode requires non-empty command
+        let mut bad_stt = MeridianConfig::default();
+        bad_stt.media.stt.engine = MediaEngineMode::Command;
+        assert!(bad_stt.validate().is_err());
+        bad_stt.media.stt.command = vec!["whisper-cli".into(), "-f".into(), "{input}".into()];
+        assert!(bad_stt.validate().is_ok());
+
+        // http mode requires valid endpoint
+        let mut bad_tts = MeridianConfig::default();
+        bad_tts.media.tts.engine = MediaEngineMode::Http;
+        assert!(bad_tts.validate().is_err());
+        bad_tts.media.tts.endpoint = Some("http://127.0.0.1:8080/v1".into());
+        assert!(bad_tts.validate().is_ok());
+
+        // reject bad format and shell metacharacters
+        let mut bad_fmt = MeridianConfig::default();
+        bad_fmt.media.tts.format = "exe".into();
+        assert!(bad_fmt.validate().is_err());
+
+        let mut bad_ff = MeridianConfig::default();
+        bad_ff.media.ffmpeg_bin = "ffmpeg; id".into();
+        assert!(bad_ff.validate().is_err());
     }
 
     #[test]

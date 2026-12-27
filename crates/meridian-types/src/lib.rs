@@ -7,6 +7,7 @@ pub mod dag;
 pub mod events;
 pub mod fsm;
 pub mod ids;
+pub mod media;
 pub mod memory;
 pub mod notify;
 pub mod proactive;
@@ -29,11 +30,12 @@ pub use canonical::{
 };
 pub use config::{
     AuthConfig, ConfigError, DEFAULT_ALLOWED_SERVERS, FORBIDDEN_SERVERS, HarnessConfig,
-    HarnessExecutionMode, HarnessPolicyOverride, HarnessRole, McpConfig, MemoryConfig,
-    MeridianConfig, ProactiveConfig, QuartermasterConfig, QuartermasterWatchOverride,
-    ResolvedAgyModelConfig, ResolvedHarnessPolicyConfig, ServerConfig, SkillsConfig,
-    VALID_AGY_EFFORTS, WatchesConfig, WebConfig, WebSearchBackend, is_forbidden_server,
-    is_forbidden_subprocess_env_var, is_harness_mcp_tool_pattern, normalize_server_name,
+    HarnessExecutionMode, HarnessPolicyOverride, HarnessRole, McpConfig, MediaConfig,
+    MediaEngineMode, MemoryConfig, MeridianConfig, ProactiveConfig, QuartermasterConfig,
+    QuartermasterWatchOverride, ResolvedAgyModelConfig, ResolvedHarnessPolicyConfig, ServerConfig,
+    SkillsConfig, SttConfig, TtsConfig, VALID_AGY_EFFORTS, WatchesConfig, WebConfig,
+    WebSearchBackend, is_forbidden_server, is_forbidden_subprocess_env_var,
+    is_harness_mcp_tool_pattern, normalize_server_name,
 };
 pub use context::{
     CasPointerStub, CompactionNode, KvCacheTelemetry, RecallCasMode, RecallCasRequest,
@@ -48,10 +50,11 @@ pub use events::{EventActor, EventEnvelope, EventPayload, SecurityLayer};
 pub use fsm::{ApprovalState, OutboxState, ToolState, TurnState, WorkerState};
 pub use ids::{
     ArtifactId, CadenceId, CallId, CasHash, ClaimId, CompactionId, EdgeId, EntityId, EpisodeId,
-    EventId, FeedbackId, LeaseId, MessageId, NodeId, NotificationId, OutboxIntentId,
+    EventId, FeedbackId, LeaseId, MediaId, MessageId, NodeId, NotificationId, OutboxIntentId,
     ProactiveRunId, ProposalId, ReflectorProposalId, SentinelId, ThreadId, TimestampMs, TraceId,
     TurnId, WatchId,
 };
+pub use media::{MediaAttachmentDto, MediaAttachmentRecord, MediaKind};
 pub use memory::{
     ConsolidationReport, EntityKind, MemoryClaim, MemoryEdge, MemoryEntity, MemoryEpisode,
     MemoryProposal, MemoryProposalStatus, MemorySearchHit, MemorySourceKind,

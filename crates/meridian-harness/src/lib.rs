@@ -61,6 +61,20 @@ pub struct HarnessCapabilities {
     pub read_only_enforced: bool,
 }
 
+/// Verified on-disk media attachment forwarded into a harness step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessAttachment {
+    pub media_id: String,
+    pub mime_type: String,
+    pub path: PathBuf,
+}
+
+impl HarnessAttachment {
+    pub fn is_image(&self) -> bool {
+        self.mime_type.starts_with("image/")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StepRequest {
     pub thread_id: ThreadId,
@@ -69,6 +83,7 @@ pub struct StepRequest {
     pub system_prompt: String,
     pub compiled_prompt: String,
     pub user_message: String,
+    pub attachments: Vec<HarnessAttachment>,
     pub external_conversation_id: Option<String>,
     pub model_override: Option<String>,
     pub effort_override: Option<String>,
@@ -173,11 +188,19 @@ impl AgentHarness for MockHarness {
         if let Some(ref log) = self.captured_requests {
             log.lock().expect("mock harness log lock").push(req.clone());
         }
-        let reply = format!(
-            "Meridian mock response ({:?}) for: {}",
-            req.tier,
-            req.user_message.trim()
-        );
+        let reply = if req.user_message.trim().is_empty() && !req.attachments.is_empty() {
+            format!(
+                "Meridian mock response ({:?}) for {} attached media item(s)",
+                req.tier,
+                req.attachments.len()
+            )
+        } else {
+            format!(
+                "Meridian mock response ({:?}) for: {}",
+                req.tier,
+                req.user_message.trim()
+            )
+        };
         let mut full = String::new();
         for chunk in reply.as_bytes().chunks(16) {
             if cancel.is_cancelled() {
@@ -515,6 +538,7 @@ mod tests {
             system_prompt: "sys".into(),
             compiled_prompt: "hi".into(),
             user_message: "hi".into(),
+            attachments: Vec::new(),
             external_conversation_id: None,
             model_override: None,
             effort_override: None,
@@ -679,6 +703,7 @@ mod tests {
             system_prompt: "sys".into(),
             compiled_prompt: "hi".into(),
             user_message: "hi".into(),
+            attachments: Vec::new(),
             external_conversation_id: None,
             model_override: None,
             effort_override: None,
@@ -779,6 +804,7 @@ log.close()
             system_prompt: "sys".into(),
             compiled_prompt: "hello".into(),
             user_message: "hello".into(),
+            attachments: Vec::new(),
             external_conversation_id: None,
             model_override: None,
             effort_override: None,
@@ -907,6 +933,7 @@ log.close()
             system_prompt: "sys".into(),
             compiled_prompt: "hi".into(),
             user_message: "hi".into(),
+            attachments: Vec::new(),
             external_conversation_id: None,
             model_override: None,
             effort_override: None,

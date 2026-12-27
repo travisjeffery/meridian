@@ -11,7 +11,8 @@ use meridian_mcp::{McpMuxClient, McpPolicyError};
 use meridian_storage::Storage;
 use meridian_types::{
     BudgetEnvelope, CapabilityClass, HarnessExecutionMode, HarnessKind, HarnessRole, McpConfig,
-    MeridianConfig, ModelTier, SecurityLayer, ThreadId, TimestampMs, TurnId,
+    MediaEngineMode, MeridianConfig, MessageId, ModelTier, SecurityLayer, ThreadId, TimestampMs,
+    TurnId,
 };
 use serde_json::{Value, json};
 use std::ffi::CString;
@@ -73,8 +74,48 @@ enum Commands {
         /// Optional harness override (agy_stream_json, pi_json, pi_rpc, mock)
         #[arg(long)]
         harness: Option<String>,
-        /// Prompt text
+        /// Attach one or more image files to the message (repeatable)
+        #[arg(long = "image")]
+        images: Vec<PathBuf>,
+        /// Prompt text (optional when --image is provided)
+        #[arg(default_value = "")]
         prompt: String,
+    },
+    /// Upload and manage media attachments
+    Media {
+        #[command(subcommand)]
+        action: MediaCommands,
+    },
+    /// Upload an audio clip for transcription and optionally send to a chat thread
+    Voice {
+        /// Path to audio file (wav, mp3, m4a, webm, ogg)
+        file: PathBuf,
+        /// Existing thread ID to send the voice memo + transcript to
+        #[arg(long)]
+        thread: Option<String>,
+        /// Optional harness override when sending to a thread
+        #[arg(long)]
+        harness: Option<String>,
+        /// Create a new thread and send if --thread is omitted
+        #[arg(long)]
+        send: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Synthesize speech (TTS) for a message ID or plain text
+    Speak {
+        /// Assistant/user message ID (ULID) or literal text to speak
+        target: String,
+        /// Optional output file path to download the generated audio clip
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Optional TTS voice override
+        #[arg(long)]
+        voice: Option<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Read-only MCP connector inspection
     Mcp {
@@ -248,6 +289,21 @@ enum QmCommands {
 }
 
 #[derive(Debug, Subcommand)]
+enum MediaCommands {
+    /// Upload an image or audio file to meridiand
+    Upload {
+        /// Path to image or audio file
+        file: PathBuf,
+        /// Optional thread ID to associate with the uploaded file
+        #[arg(long)]
+        thread: Option<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum McpCommands {
     /// List allowed MCP servers
     Servers,
@@ -374,14 +430,48 @@ async fn main() -> ExitCode {
         Commands::Chat {
             thread,
             harness,
+            images,
             prompt,
-        } => match run_chat(&http, &base, thread, harness, &prompt).await {
+        } => match run_chat(&http, &base, thread, harness, &images, &prompt).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("chat failed: {e}");
                 ExitCode::FAILURE
             }
         },
+
+        Commands::Media { action } => match action {
+            MediaCommands::Upload {
+                file,
+                thread,
+                json: as_json,
+            } => run_media_upload(&http, &base, &file, thread.as_deref(), as_json).await,
+        },
+
+        Commands::Voice {
+            file,
+            thread,
+            harness,
+            send,
+            json: as_json,
+        } => run_voice(&http, &base, &file, thread, harness, send, as_json).await,
+
+        Commands::Speak {
+            target,
+            out,
+            voice,
+            json: as_json,
+        } => {
+            run_speak(
+                &http,
+                &base,
+                &target,
+                out.as_deref(),
+                voice.as_deref(),
+                as_json,
+            )
+            .await
+        }
 
         Commands::Mcp { action } => match action {
             McpCommands::Servers => {
@@ -894,6 +984,29 @@ async fn run_doctor(
                 );
             }
         }
+    }
+
+    // 4a. Media / STT / TTS engine readiness
+    {
+        let ffmpeg_ok = find_executable_in_path(&cfg.media.ffmpeg_bin).is_some();
+        let ffprobe_ok = find_executable_in_path(&cfg.media.ffprobe_bin).is_some();
+        let (stt_ok, stt_desc) = probe_stt_status(&cfg);
+        let (tts_ok, tts_desc) = probe_tts_status(&cfg);
+        let status = if !cfg.media.enabled {
+            "warn"
+        } else if stt_ok && tts_ok {
+            "ok"
+        } else {
+            "warn"
+        };
+        record(
+            "media_engines",
+            status,
+            format!(
+                "enabled={}, ffmpeg={}, ffprobe={}, stt={}, tts={}",
+                cfg.media.enabled, ffmpeg_ok, ffprobe_ok, stt_desc, tts_desc
+            ),
+        );
     }
 
     // 4b. Controlled Quartermaster bridge probe (non-fatal WARN when disabled or binary absent)
@@ -1511,8 +1624,13 @@ async fn run_chat(
     base: &str,
     thread: Option<String>,
     harness: Option<String>,
+    images: &[PathBuf],
     prompt: &str,
 ) -> Result<(), String> {
+    if prompt.trim().is_empty() && images.is_empty() {
+        return Err("provide a prompt or at least one --image attachment".to_string());
+    }
+
     let thread_id = match thread {
         Some(tid) => tid,
         None => {
@@ -1534,6 +1652,35 @@ async fn run_chat(
         }
     };
 
+    let mut media_ids = Vec::with_capacity(images.len());
+    for img_path in images {
+        let uploaded = upload_media_file(http, base, img_path, Some(&thread_id)).await?;
+        let mid = uploaded["media_id"]
+            .as_str()
+            .ok_or_else(|| format!("upload response missing media_id: {uploaded}"))?
+            .to_string();
+        media_ids.push(mid);
+    }
+
+    submit_and_stream_chat(
+        http,
+        base,
+        &thread_id,
+        harness.as_deref(),
+        prompt,
+        &media_ids,
+    )
+    .await
+}
+
+async fn submit_and_stream_chat(
+    http: &reqwest::Client,
+    base: &str,
+    thread_id: &str,
+    harness: Option<&str>,
+    prompt: &str,
+    media_ids: &[String],
+) -> Result<(), String> {
     let sse_resp = http
         .get(format!("{base}/api/v1/stream?thread_id={thread_id}"))
         .send()
@@ -1541,7 +1688,10 @@ async fn run_chat(
         .map_err(|e| e.to_string())?;
 
     let mut msg_body = json!({ "text": prompt, "device_id": "mrd-cli" });
-    if let Some(ref h) = harness {
+    if !media_ids.is_empty() {
+        msg_body["media_ids"] = json!(media_ids);
+    }
+    if let Some(h) = harness {
         msg_body["harness_override"] = json!(h);
     }
     let post_resp = http
@@ -1629,6 +1779,489 @@ async fn run_chat(
     }
 
     Ok(())
+}
+
+fn detect_cli_media_mime(path: &Path, bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some("image/png");
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return Some("audio/wav");
+    }
+    if bytes.len() >= 4 && bytes[0..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+        return Some("audio/webm");
+    }
+    if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
+        return Some("audio/mp4");
+    }
+    if bytes.len() >= 4 && &bytes[0..4] == b"OggS" {
+        return Some("audio/ogg");
+    }
+    if (bytes.len() >= 3 && &bytes[0..3] == b"ID3")
+        || (bytes.len() >= 2
+            && bytes[0] == 0xFF
+            && (bytes[1] & 0xE0) == 0xE0
+            && (bytes[1] & 0x18) != 0x08
+            && (bytes[1] & 0x06) != 0x00)
+    {
+        return Some("audio/mpeg");
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())?;
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "webm" => Some("audio/webm"),
+        "m4a" | "mp4" => Some("audio/mp4"),
+        "mp3" => Some("audio/mpeg"),
+        "ogg" => Some("audio/ogg"),
+        "wav" => Some("audio/wav"),
+        _ => None,
+    }
+}
+
+async fn upload_media_file(
+    http: &reqwest::Client,
+    base: &str,
+    path: &Path,
+    thread_id: Option<&str>,
+) -> Result<Value, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("reading '{}': {e}", path.display()))?;
+    if bytes.is_empty() {
+        return Err(format!("file '{}' is empty", path.display()));
+    }
+    let mime = detect_cli_media_mime(path, &bytes).ok_or_else(|| {
+        format!(
+            "unsupported media file '{}': expected png, jpg, webp, gif, webm, m4a/mp4, mp3, ogg, or wav",
+            path.display()
+        )
+    })?;
+    let mut url = format!("{base}/api/v1/media/upload");
+    if let Some(tid) = thread_id {
+        url.push_str(&format!("?thread_id={tid}"));
+    }
+    let resp = http
+        .post(&url)
+        .header(reqwest::header::CONTENT_TYPE, mime)
+        .body(bytes)
+        .send()
+        .await
+        .map_err(|e| format!("upload failed: {e}"))?;
+    let status = resp.status();
+    let val: Value = resp.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        let detail = val["detail"]
+            .as_str()
+            .or_else(|| val["error"].as_str())
+            .unwrap_or("upload rejected");
+        return Err(format!("HTTP {}: {detail}", status.as_u16()));
+    }
+    Ok(val)
+}
+
+async fn run_media_upload(
+    http: &reqwest::Client,
+    base: &str,
+    file: &Path,
+    thread_id: Option<&str>,
+    as_json: bool,
+) -> ExitCode {
+    match upload_media_file(http, base, file, thread_id).await {
+        Ok(val) => {
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+            } else {
+                println!(
+                    "Uploaded {} ({}, {} bytes) -> {}",
+                    val["media_id"].as_str().unwrap_or(""),
+                    val["mime_type"].as_str().unwrap_or(""),
+                    val["byte_size"].as_u64().unwrap_or(0),
+                    val["url"].as_str().unwrap_or("")
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("media upload failed: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_voice(
+    http: &reqwest::Client,
+    base: &str,
+    file: &Path,
+    thread: Option<String>,
+    harness: Option<String>,
+    send: bool,
+    as_json: bool,
+) -> ExitCode {
+    let bytes = match std::fs::read(file) {
+        Ok(b) if !b.is_empty() => b,
+        Ok(_) => {
+            eprintln!("voice file '{}' is empty", file.display());
+            return ExitCode::FAILURE;
+        }
+        Err(e) => {
+            eprintln!("failed to read '{}': {e}", file.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let Some(mime) = detect_cli_media_mime(file, &bytes) else {
+        eprintln!("unsupported audio file '{}'", file.display());
+        return ExitCode::FAILURE;
+    };
+    let mut url = format!("{base}/api/v1/media/voice");
+    if let Some(ref tid) = thread {
+        url.push_str(&format!("?thread_id={tid}"));
+    }
+
+    let resp = match http
+        .post(&url)
+        .header(reqwest::header::CONTENT_TYPE, mime)
+        .body(bytes)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("meridiand unreachable at {base}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let status = resp.status();
+    let val: Value = resp.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+        } else {
+            let detail = val["detail"]
+                .as_str()
+                .or_else(|| val["error"].as_str())
+                .unwrap_or("voice upload failed");
+            eprintln!("error (HTTP {}): {detail}", status.as_u16());
+        }
+        return ExitCode::FAILURE;
+    }
+
+    let media_id = val["media_id"].as_str().unwrap_or("").to_string();
+    let transcript = val["transcript"].as_str().map(str::to_string);
+    let transcript_status = val["transcript_status"].as_str().unwrap_or("unknown");
+
+    if as_json && thread.is_none() && !send {
+        println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+        return ExitCode::SUCCESS;
+    }
+
+    if !as_json {
+        println!(
+            "Voice clip {} stored ({}) -> {}",
+            media_id,
+            val["mime_type"].as_str().unwrap_or(""),
+            val["url"].as_str().unwrap_or("")
+        );
+        if let Some(ref tr) = transcript {
+            println!("Transcript: {tr}");
+        } else {
+            let reason = val["detail"]
+                .as_str()
+                .or_else(|| val["transcript_error"].as_str())
+                .unwrap_or("transcript unavailable");
+            println!("Transcript ({transcript_status}): {reason}");
+        }
+    }
+
+    if thread.is_some() || send {
+        let tid = match thread {
+            Some(existing) => existing,
+            None => {
+                let mut body = json!({ "title": "Voice Memo" });
+                if let Some(ref h) = harness {
+                    body["harness_kind"] = json!(h);
+                }
+                match http
+                    .post(format!("{base}/api/v1/threads"))
+                    .json(&body)
+                    .send()
+                    .await
+                {
+                    Ok(r) => match r.json::<Value>().await {
+                        Ok(tv) => match tv["thread"]["thread_id"].as_str() {
+                            Some(s) => s.to_string(),
+                            None => {
+                                eprintln!("unexpected create thread response: {tv}");
+                                return ExitCode::FAILURE;
+                            }
+                        },
+                        Err(e) => {
+                            eprintln!("failed to parse create thread response: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("failed to create thread: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+        };
+        let msg_text = transcript
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| "[voice memo]".to_string());
+        if let Err(e) =
+            submit_and_stream_chat(http, base, &tid, harness.as_deref(), &msg_text, &[media_id])
+                .await
+        {
+            eprintln!("voice message submit failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    ExitCode::SUCCESS
+}
+
+async fn run_speak(
+    http: &reqwest::Client,
+    base: &str,
+    target: &str,
+    out_path: Option<&Path>,
+    voice: Option<&str>,
+    as_json: bool,
+) -> ExitCode {
+    let mut payload = if MessageId::from_str(target.trim()).is_ok() {
+        json!({ "message_id": target.trim() })
+    } else {
+        json!({ "text": target })
+    };
+    if let Some(v) = voice {
+        payload["voice"] = json!(v);
+    }
+
+    let resp = match http
+        .post(format!("{base}/api/v1/media/tts"))
+        .json(&payload)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("meridiand unreachable at {base}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let status = resp.status();
+    let val: Value = resp.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+        } else {
+            let detail = val["detail"]
+                .as_str()
+                .or_else(|| val["error"].as_str())
+                .unwrap_or("TTS failed");
+            eprintln!("error (HTTP {}): {detail}", status.as_u16());
+        }
+        return ExitCode::FAILURE;
+    }
+
+    if let Some(dest) = out_path {
+        let rel_url = val["url"].as_str().unwrap_or("");
+        match http.get(format!("{base}{rel_url}")).send().await {
+            Ok(audio_resp) if audio_resp.status().is_success() => match audio_resp.bytes().await {
+                Ok(bytes) => {
+                    if let Err(e) = std::fs::write(dest, &bytes) {
+                        eprintln!("failed to write '{}': {e}", dest.display());
+                        return ExitCode::FAILURE;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("failed to read audio bytes: {e}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            Ok(r) => {
+                eprintln!(
+                    "failed to download TTS audio (HTTP {})",
+                    r.status().as_u16()
+                );
+                return ExitCode::FAILURE;
+            }
+            Err(e) => {
+                eprintln!("failed to download TTS audio: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+    } else {
+        let saved = out_path
+            .map(|p| format!(" -> saved to {}", p.display()))
+            .unwrap_or_default();
+        println!(
+            "TTS {} ({}, {} bytes, cached={}){saved}",
+            val["media_id"].as_str().unwrap_or(""),
+            val["mime_type"].as_str().unwrap_or(""),
+            val["byte_size"].as_u64().unwrap_or(0),
+            val["cached"].as_bool().unwrap_or(false),
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn find_executable_in_path(bin: &str) -> Option<PathBuf> {
+    let trimmed = bin.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let check = |p: &Path| -> bool {
+        let Ok(meta) = std::fs::metadata(p) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            (meta.permissions().mode() & 0o111) != 0
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    };
+    let candidate = Path::new(trimmed);
+    if trimmed.contains('/') || candidate.is_absolute() {
+        return check(candidate).then(|| candidate.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let full = dir.join(trimmed);
+        if check(&full) {
+            return Some(full);
+        }
+    }
+    None
+}
+
+fn probe_stt_status(cfg: &MeridianConfig) -> (bool, String) {
+    let stt = &cfg.media.stt;
+    match stt.engine {
+        MediaEngineMode::Disabled => (false, "disabled".into()),
+        MediaEngineMode::Command => {
+            if let Some(first) = stt.command.first()
+                && find_executable_in_path(first).is_some()
+            {
+                return (true, format!("command({first})"));
+            }
+            (false, "command(missing)".into())
+        }
+        MediaEngineMode::Http => {
+            if stt
+                .endpoint
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                (true, "http".into())
+            } else {
+                (false, "http(no_endpoint)".into())
+            }
+        }
+        MediaEngineMode::Auto => {
+            if let Some(first) = stt.command.first()
+                && find_executable_in_path(first).is_some()
+            {
+                return (true, format!("command({first})"));
+            }
+            if stt
+                .endpoint
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                return (true, "http".into());
+            }
+            if find_executable_in_path(&stt.whisper_cli_bin).is_some() {
+                return (true, "whisper-cli".into());
+            }
+            if find_executable_in_path(&stt.whisper_bin).is_some() {
+                return (true, "whisper".into());
+            }
+            if find_executable_in_path(&stt.faster_whisper_bin).is_some() {
+                return (true, "faster-whisper".into());
+            }
+            (false, "unavailable".into())
+        }
+    }
+}
+
+fn probe_tts_status(cfg: &MeridianConfig) -> (bool, String) {
+    let tts = &cfg.media.tts;
+    match tts.engine {
+        MediaEngineMode::Disabled => (false, "disabled".into()),
+        MediaEngineMode::Command => {
+            if let Some(first) = tts.command.first()
+                && find_executable_in_path(first).is_some()
+            {
+                return (true, format!("command({first})"));
+            }
+            (false, "command(missing)".into())
+        }
+        MediaEngineMode::Http => {
+            if tts
+                .endpoint
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                (true, "http".into())
+            } else {
+                (false, "http(no_endpoint)".into())
+            }
+        }
+        MediaEngineMode::Auto => {
+            if let Some(first) = tts.command.first()
+                && find_executable_in_path(first).is_some()
+            {
+                return (true, format!("command({first})"));
+            }
+            if tts
+                .endpoint
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                return (true, "http".into());
+            }
+            if find_executable_in_path(&tts.piper_bin).is_some()
+                && tts.piper_model_path.as_ref().is_some_and(|p| p.is_file())
+            {
+                return (true, "piper".into());
+            }
+            if find_executable_in_path(&tts.espeak_bin).is_some()
+                || find_executable_in_path("espeak").is_some()
+            {
+                return (true, "espeak-ng".into());
+            }
+            if find_executable_in_path(&tts.kokoro_bin).is_some() {
+                return (true, "kokoro".into());
+            }
+            (false, "unavailable".into())
+        }
+    }
 }
 
 async fn run_web_search(
@@ -2267,5 +2900,86 @@ skills_dir = "~/.config/meridian/skills"
             cfg.mcp.token_path,
             PathBuf::from(&home).join(".local/state/mcp-mux/token")
         );
+    }
+
+    #[test]
+    fn cli_parses_media_voice_speak_and_chat_image_subcommands() {
+        let cli = Cli::try_parse_from([
+            "mrd",
+            "chat",
+            "--thread",
+            "01JH0000000000000000000001",
+            "--image",
+            "./photo.jpg",
+            "what is this?",
+        ])
+        .expect("parse mrd chat --image");
+        match cli.command {
+            Commands::Chat {
+                thread,
+                images,
+                prompt,
+                ..
+            } => {
+                assert_eq!(thread.as_deref(), Some("01JH0000000000000000000001"));
+                assert_eq!(images, vec![PathBuf::from("./photo.jpg")]);
+                assert_eq!(prompt, "what is this?");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["mrd", "chat", "--image", "./only-photo.png"])
+            .expect("parse mrd chat --image without prompt");
+        match cli.command {
+            Commands::Chat { images, prompt, .. } => {
+                assert_eq!(images, vec![PathBuf::from("./only-photo.png")]);
+                assert!(prompt.is_empty());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "mrd",
+            "--url",
+            "http://127.0.0.1:8788",
+            "media",
+            "upload",
+            "./photo.png",
+            "--json",
+        ])
+        .expect("parse mrd media upload");
+        assert_eq!(cli.url, "http://127.0.0.1:8788");
+        assert!(matches!(
+            cli.command,
+            Commands::Media {
+                action: MediaCommands::Upload { json: true, .. }
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "mrd",
+            "voice",
+            "./memo.wav",
+            "--thread",
+            "01JH0000000000000000000001",
+        ])
+        .expect("parse mrd voice");
+        assert!(matches!(
+            cli.command,
+            Commands::Voice {
+                thread: Some(_),
+                ..
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["mrd", "speak", "hello world", "--out", "./reply.mp3"])
+            .expect("parse mrd speak");
+        match cli.command {
+            Commands::Speak { target, out, .. } => {
+                assert_eq!(target, "hello world");
+                assert_eq!(out, Some(PathBuf::from("./reply.mp3")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }
