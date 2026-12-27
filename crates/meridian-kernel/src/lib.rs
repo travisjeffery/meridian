@@ -1,6 +1,7 @@
 pub mod compaction;
 pub mod context;
 pub mod dag;
+pub mod decision;
 pub mod directives;
 pub mod fsm;
 pub mod mailbox;
@@ -31,14 +32,22 @@ pub use dag::{
     critical_path_lengths, evaluate_node_readiness, is_graph_acyclic,
     select_ready_nodes_to_dispatch,
 };
+pub use decision::{
+    DECISION_OPTIONS_SYSTEM_PROMPT, apply_derived_options, build_decision_options_prompt,
+    build_fallback_decision_payload, compute_decision_content_hash, detect_external_write_option,
+    format_needs_me_answer_note, format_qm_decision_answer, merge_notification_answer_metadata,
+    parse_helium_derived_options, parse_quartermaster_decision_row,
+    parse_quartermaster_task_decision,
+};
 pub use directives::{
-    DirectiveError, MAX_CONTINUATIONS_PER_TURN, MAX_DIRECTIVES_PER_TURN, ModelDirective,
-    ParsedModelReply, QuartermasterAction, QuartermasterDispatchRequest, QuartermasterTaskRequest,
-    QuartermasterTaskStatus, QuartermasterTasksRequest, StagedQuartermasterDispatch,
-    is_qm_slash_command, parse_model_directives, parse_qm_slash_command,
-    render_directive_protocol_block, strip_model_directives, validate_actor, validate_agent,
-    validate_candidates, validate_limit, validate_model, validate_repo, validate_task_id,
-    validate_ttl,
+    DirectiveError, MAX_CONTINUATIONS_PER_TURN, MAX_DIRECTIVES_PER_TURN, MAX_QM_ANSWER_TEXT_CHARS,
+    ModelDirective, ParsedModelReply, QuartermasterAction, QuartermasterDecisionAnswerRequest,
+    QuartermasterDecisionListRequest, QuartermasterDispatchRequest, QuartermasterNoteRequest,
+    QuartermasterTaskRequest, QuartermasterTaskStatus, QuartermasterTasksRequest,
+    StagedQuartermasterDispatch, is_qm_slash_command, parse_model_directives,
+    parse_qm_slash_command, render_directive_protocol_block, strip_model_directives,
+    validate_actor, validate_agent, validate_candidates, validate_decision_id, validate_limit,
+    validate_model, validate_qm_text, validate_repo, validate_task_id, validate_ttl, validate_via,
 };
 pub use fsm::{
     ApprovalFsm, FsmError, OutboxFsm, ToolCallFsm, TurnFsm, WorkerFsm,
@@ -82,14 +91,15 @@ pub use wheel::{
 use meridian_types::{
     ApprovalState, ArtifactId, ArtifactRecord, BudgetEnvelope, BudgetError, BudgetUsage, CallId,
     CapabilityClass, CapabilityMask, CasHash, CasPointerStub, CompactionId, CompactionNode,
-    CriticVerdict, DEFAULT_ALLOWED_SERVERS, DeadLetterResolution, EdgeCondition, EventActor,
-    EventEnvelope, EventId, EventPayload, FeedbackId, FeedbackRecord, FeedbackSignalKind,
-    HarnessKind, KvCacheTelemetry, LeaseId, MAX_CRITIC_REVISIONS, MAX_WORKER_DEPTH, MessageId,
-    ModelFamily, ModelTier, NodeId, NodeKind, NotificationId, NotificationTriageAction,
-    NotificationTriageState, NotificationUrgency, OutboxIntentId, OutboxState, ReconcileOutcome,
-    ReflectorProposalId, ReflectorProposalKind, ReflectorProposalRecord, ReflectorProposalStatus,
-    SecurityLayer, ThreadId, ThreadTitleSource, TimestampMs, ToolState, TraceId, TurnId, TurnState,
-    WorkerState, canonicalize_json_str, derive_idempotency_key, derive_notification_target,
+    CriticVerdict, DEFAULT_ALLOWED_SERVERS, DeadLetterResolution, DecisionDeliveryMode,
+    DecisionDeliveryRecord, DecisionDeliveryStatus, EdgeCondition, EventActor, EventEnvelope,
+    EventId, EventPayload, FeedbackId, FeedbackRecord, FeedbackSignalKind, HarnessKind,
+    KvCacheTelemetry, LeaseId, MAX_CRITIC_REVISIONS, MAX_WORKER_DEPTH, MessageId, ModelFamily,
+    ModelTier, NodeId, NodeKind, NotificationId, NotificationTriageAction, NotificationTriageState,
+    NotificationUrgency, OutboxIntentId, OutboxState, ReconcileOutcome, ReflectorProposalId,
+    ReflectorProposalKind, ReflectorProposalRecord, ReflectorProposalStatus, SecurityLayer,
+    ThreadId, ThreadTitleSource, TimestampMs, ToolState, TraceId, TurnId, TurnState, WorkerState,
+    canonicalize_json_str, derive_idempotency_key, derive_notification_target,
     format_rfc3339_utc_ms, is_forbidden_server, is_high_risk_action, is_snooze_expired,
     normalize_server_name, parse_target_key,
 };
@@ -897,6 +907,16 @@ pub enum KernelInput {
     ReconcileNotifications {
         target_key: Option<String>,
         watch_id: Option<String>,
+    },
+    RecordNotificationAnswer {
+        notification_id: NotificationId,
+        delivery_mode: DecisionDeliveryMode,
+        delivery_status: DecisionDeliveryStatus,
+        target_ref: Option<String>,
+        selected_option_id: Option<String>,
+        selected_option_label: Option<String>,
+        answer_text: Option<String>,
+        error: Option<String>,
     },
     AppendThreadNotice {
         thread_id: ThreadId,
@@ -4755,6 +4775,55 @@ impl Kernel {
                 }
             }
 
+            KernelInput::RecordNotificationAnswer {
+                notification_id,
+                delivery_mode,
+                delivery_status,
+                target_ref,
+                selected_option_id,
+                selected_option_label,
+                answer_text,
+                error,
+            } => {
+                if !state
+                    .notifications
+                    .iter()
+                    .any(|n| n.notification_id == notification_id)
+                {
+                    return Err(KernelError::NotificationNotFound(notification_id));
+                }
+                let trace_id = state.rng.next_trace_id(now_ms);
+                let now_rfc = format_rfc3339_utc_ms(now_ms);
+                let resolved_at = if delivery_status == DecisionDeliveryStatus::Delivered {
+                    Some(now_rfc.clone())
+                } else {
+                    None
+                };
+                emit(
+                    state,
+                    &mut out,
+                    None,
+                    trace_id,
+                    SmallVec::new(),
+                    now_ms,
+                    EventActor::User {
+                        device_id: "decision_inbox".to_string(),
+                    },
+                    EventPayload::NotificationAnswered {
+                        notification_id,
+                        delivery_mode,
+                        delivery_status,
+                        target_ref,
+                        selected_option_id,
+                        selected_option_label,
+                        answer_text,
+                        error,
+                        attempted_at: now_rfc,
+                        resolved_at,
+                    },
+                )?;
+            }
+
             KernelInput::AppendThreadNotice {
                 thread_id,
                 text,
@@ -6573,6 +6642,44 @@ impl Kernel {
                         n.triage_state = NotificationTriageState::Resolved;
                         n.snoozed_until = None;
                         n.resolved_at = Some(resolved_at.clone());
+                    }
+                }
+            }
+
+            EventPayload::NotificationAnswered {
+                notification_id,
+                delivery_mode,
+                delivery_status,
+                target_ref,
+                selected_option_id,
+                selected_option_label,
+                answer_text,
+                error,
+                attempted_at,
+                resolved_at,
+            } => {
+                if let Some(n) = state
+                    .notifications
+                    .iter_mut()
+                    .find(|n| n.notification_id == *notification_id)
+                {
+                    let delivery = DecisionDeliveryRecord {
+                        status: *delivery_status,
+                        mode: *delivery_mode,
+                        target_ref: target_ref.clone(),
+                        selected_option_id: selected_option_id.clone(),
+                        selected_option_label: selected_option_label.clone(),
+                        answer_text: answer_text.clone(),
+                        error: error.clone(),
+                        attempted_at: Some(attempted_at.clone()),
+                        delivered_at: resolved_at.clone(),
+                    };
+                    n.metadata_json =
+                        merge_notification_answer_metadata(&n.metadata_json, &delivery);
+                    if *delivery_status == DecisionDeliveryStatus::Delivered {
+                        n.triage_state = NotificationTriageState::Resolved;
+                        n.snoozed_until = None;
+                        n.resolved_at = resolved_at.clone();
                     }
                 }
             }

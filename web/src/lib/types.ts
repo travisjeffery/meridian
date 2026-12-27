@@ -1063,6 +1063,63 @@ export interface NotificationCounts {
   dismissed?: number;
 }
 
+export type DecisionDeliveryMode = 'qm_task_note' | 'qm_decision' | 'chat_fallback';
+export type DecisionOptionSource = 'parsed' | 'helium_derived';
+export type RecommendationSource =
+  | 'source_explicit'
+  | 'conservative_default'
+  | 'helium_suggested';
+export type DecisionDeliveryStatus = 'pending' | 'delivered' | 'failed' | 'fallback';
+
+export interface DecisionReference {
+  label: string;
+  url?: string | null;
+  head_sha?: string | null;
+  summary?: string | null;
+}
+
+export interface DecisionChoice {
+  id: string;
+  number: number;
+  label: string;
+  full_text: string;
+  detail?: string | null;
+  recommended: boolean;
+  implies_external_write: boolean;
+}
+
+export interface DecisionDeliveryRecord {
+  status: DecisionDeliveryStatus;
+  mode: DecisionDeliveryMode;
+  target_ref?: string | null;
+  selected_option_id?: string | null;
+  selected_option_label?: string | null;
+  answer_text?: string | null;
+  error?: string | null;
+  attempted_at?: string | null;
+  delivered_at?: string | null;
+}
+
+export interface DecisionCardPayload {
+  question: string;
+  warning?: string | null;
+  context_title?: string | null;
+  summary?: string | null;
+  references: DecisionReference[];
+  options: DecisionChoice[];
+  option_source?: DecisionOptionSource | null;
+  recommendation_source?: RecommendationSource | null;
+  recommendation_reason?: string | null;
+  details?: string | null;
+  delivery_mode: DecisionDeliveryMode;
+  delivery_effect: string;
+  delivery_target?: string | null;
+  content_hash: string;
+  deriving_options?: boolean;
+  already_answered_note?: string | null;
+  last_delivery?: DecisionDeliveryRecord | null;
+}
+
 export interface NotificationMetadata {
   source?: string;
   blocker?: string;
@@ -1071,6 +1128,7 @@ export interface NotificationMetadata {
   watch_state?: string;
   state_key?: string;
   target_title?: string | null;
+  last_delivery?: DecisionDeliveryRecord | null;
 }
 
 export interface NotificationRecord {
@@ -1097,6 +1155,22 @@ export interface NotificationRecord {
   occurrence_count?: number;
   last_seen_at?: string | null;
   metadata_json?: string;
+  decision?: DecisionCardPayload | null;
+}
+
+export interface AnswerNotificationResponse {
+  ok: boolean;
+  delivery_status: DecisionDeliveryStatus;
+  already_delivered?: boolean;
+  delivery?: DecisionDeliveryRecord | null;
+  notification: NotificationRecord;
+  counts?: NotificationCounts;
+  error?: string;
+  chat_handoff?: {
+    thread_id: string;
+    initial_message: string;
+    reused?: boolean;
+  } | null;
 }
 
 export interface NotificationsListResponse {

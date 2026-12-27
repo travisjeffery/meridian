@@ -11,7 +11,8 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use meridian_harness::process::kill_process_group_and_reap;
 use meridian_kernel::{
-    KernelError, QuartermasterAction, QuartermasterTaskRequest, TaskNodeRecord, validate_task_id,
+    KernelError, QuartermasterAction, QuartermasterTaskRequest, TaskNodeRecord,
+    parse_quartermaster_task_decision, validate_task_id,
 };
 use meridian_storage::{
     CreateWatchInput, Storage, StorageError, WatchPollObservationUpdate, WatchPollUpdate,
@@ -129,11 +130,12 @@ pub trait WatchProvider: Send + Sync {
 
 pub struct QuartermasterWatchProvider {
     bridge: QuartermasterBridge,
+    storage: Storage,
 }
 
 impl QuartermasterWatchProvider {
-    pub fn new(bridge: QuartermasterBridge) -> Self {
-        Self { bridge }
+    pub fn new(bridge: QuartermasterBridge, storage: Storage) -> Self {
+        Self { bridge, storage }
     }
 }
 
@@ -152,7 +154,7 @@ impl WatchProvider for QuartermasterWatchProvider {
     async fn poll(&self, watch: &WatchRecord) -> Result<WatchObservation, WatchError> {
         let action = QuartermasterAction::Task(QuartermasterTaskRequest {
             id: watch.target.clone(),
-            notes_limit: Some(5),
+            notes_limit: Some(10),
         });
         let res = self
             .bridge
@@ -166,6 +168,20 @@ impl WatchProvider for QuartermasterWatchProvider {
                 watch.target
             )));
         };
+
+        // Proactively warm Decision Inbox cache from the already-fetched task JSON (zero extra CLI calls).
+        let task_val = Value::Object(obj.clone());
+        if let Some(parsed) = parse_quartermaster_task_decision(&task_val, &[]) {
+            let cache_key = format!("quartermaster:{}", watch.target);
+            let now_ms = runtime::now_ms();
+            let _ = self.storage.upsert_decision_context_cache(
+                &cache_key,
+                "quartermaster",
+                &parsed,
+                now_ms,
+                now_ms,
+            );
+        }
 
         let raw_status = obj
             .get("status")
@@ -1415,7 +1431,10 @@ impl WatchService {
         let mut map: HashMap<WatchKind, Arc<dyn WatchProvider>> = HashMap::new();
         map.insert(
             WatchKind::Quartermaster,
-            Arc::new(QuartermasterWatchProvider::new(quartermaster.clone())),
+            Arc::new(QuartermasterWatchProvider::new(
+                quartermaster.clone(),
+                storage.clone(),
+            )),
         );
         map.insert(
             WatchKind::SystemdUnit,

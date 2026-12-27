@@ -1,6 +1,7 @@
 use crate::artifacts::{FeedbackSignalKind, ReflectorProposalKind};
 use crate::budget::{BudgetEnvelope, BudgetUsage};
 use crate::dag::{CriticVerdict, EdgeCondition, ModelFamily, NodeKind};
+use crate::decision::{DecisionDeliveryMode, DecisionDeliveryStatus};
 use crate::fsm::{ApprovalState, OutboxState, ToolState, TurnState, WorkerState};
 use crate::ids::{
     ArtifactId, CadenceId, CallId, CasHash, ClaimId, CompactionId, EntityId, EventId, FeedbackId,
@@ -338,6 +339,24 @@ pub enum EventPayload {
         watch_id: Option<String>,
         resolved_at: String,
     },
+    NotificationAnswered {
+        notification_id: NotificationId,
+        delivery_mode: DecisionDeliveryMode,
+        delivery_status: DecisionDeliveryStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_ref: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selected_option_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selected_option_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer_text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        attempted_at: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_at: Option<String>,
+    },
     SecurityPolicyViolation {
         attempted_server: String,
         attempted_tool: String,
@@ -513,6 +532,7 @@ impl EventPayload {
             Self::NotificationTriaged { .. } => "notification_triaged",
             Self::NotificationThreadLinked { .. } => "notification_thread_linked",
             Self::NotificationsReconciled { .. } => "notifications_reconciled",
+            Self::NotificationAnswered { .. } => "notification_answered",
             Self::SecurityPolicyViolation { .. } => "security_policy_violation",
             Self::ContextCompacted { .. } => "context_compacted",
             Self::ToolsMounted { .. } => "tools_mounted",

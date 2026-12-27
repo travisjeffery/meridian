@@ -84,7 +84,8 @@ pub struct QuartermasterExecResult {
 /// Security invariants:
 /// - Executes ONLY the configured binary via `tokio::process::Command::new(bin).args(argv)`
 ///   (never `sh -c`, `bash -c`, or shell string interpolation).
-/// - Strict 4-action allowlist: `catchup`, `tasks`, `task`, `dispatch`.
+/// - Narrow typed allowlist: `catchup`, `tasks`, `task`, `dispatch`, `decision list`,
+///   and human-initiated Inbox decision answers (`note`, `decision answer`).
 /// - Enforces wall-clock timeout (reaping the child process group on timeout), output size cap,
 ///   secret scrubbing, `kill_on_drop(true)`, and allowlisted child environment.
 /// - `dispatch` executes only from validated, BLAKE3-hash-bound staged payloads when
@@ -312,6 +313,13 @@ pub fn render_readable_summary(
         ("tasks", Some(val)) => render_tasks_markdown(val),
         ("task", Some(Value::Object(obj))) => render_task_markdown(obj),
         ("dispatch", Some(Value::Object(obj))) => render_dispatch_markdown(obj),
+        ("note", _) => {
+            "### Quartermaster Note Recorded\n\nAnswer note appended to task.".to_string()
+        }
+        ("decision_answer", Some(Value::Object(obj))) => {
+            let id = obj.get("id").and_then(Value::as_str).unwrap_or("decision");
+            format!("### Quartermaster Decision Answered\n\nRecorded answer on `{id}`.")
+        }
         _ => {
             let preview: String = raw_output.chars().take(3500).collect();
             format!("### Quartermaster `{action}`\n\n```json\n{preview}\n```")

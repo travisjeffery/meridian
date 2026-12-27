@@ -512,21 +512,24 @@ test('Desktop Inbox actionable triage cards: filters, snooze, dismiss, reopen, d
   await expect(page.getByTestId('alert-filter-resolved')).toContainText('Resolved (0)');
   await expect(page.getByTestId('inbox-alert-card')).toHaveCount(2);
 
-  // Quartermaster card shows target pill, occurrence count x3, blocker, suggested next action, Dispatch & Unwatch
+  // Quartermaster card shows target pill, occurrence count x3, question/blocker, and overflow actions
   const qmCard = page.getByTestId('inbox-alert-card').first();
   await expect(qmCard.getByTestId('alert-target-pill')).toContainText('qm · t-946b2d');
   await expect(qmCard.getByTestId('alert-occurrence-pill')).toHaveText('x3');
-  await expect(qmCard.getByTestId('alert-blocker')).toContainText('key rotation window');
-  await expect(qmCard.getByTestId('alert-next-action')).toContainText('Open in Chat');
+  await expect(qmCard.getByTestId('decision-question')).toContainText('key rotation window');
+  await qmCard.getByTestId('alert-overflow-trigger').click();
+  await expect(qmCard.getByTestId('alert-overflow-menu')).toBeVisible();
   await expect(qmCard.getByTestId('alert-dispatch')).toBeVisible();
   await expect(qmCard.getByTestId('alert-unwatch')).toBeVisible();
 
-  // GitHub PR card does NOT show Dispatch button
+  // GitHub PR card does NOT show Dispatch button in its overflow menu
   const prCard = page.getByTestId('inbox-alert-card').nth(1);
   await expect(prCard.getByTestId('alert-target-pill')).toContainText('pr · travisjeffery/meridian#12');
+  await prCard.getByTestId('alert-overflow-trigger').click();
   await expect(prCard.getByTestId('alert-dispatch')).toHaveCount(0);
 
-  // Clicking Dispatch routes through /api/v1/quartermaster/dispatch and stages an approval card at top of Inbox
+  // Clicking Dispatch in QM overflow menu routes through /api/v1/quartermaster/dispatch and stages an approval card
+  await qmCard.getByTestId('alert-overflow-trigger').click();
   await qmCard.getByTestId('alert-dispatch').click();
   expect(spy.getDispatchCalls()).toBe(1);
   await expect(page.getByTestId('approval-card')).toHaveCount(1);
@@ -534,12 +537,15 @@ test('Desktop Inbox actionable triage cards: filters, snooze, dismiss, reopen, d
   // Badge now shows 1 pending approval + 2 active alerts = 3
   await expect(page.getByTestId('inbox-badge-count')).toHaveText('3');
 
-  // Simulated dismiss failure renders inline card error (never silent)
+  // Simulated dismiss failure restores card and renders inline card error (never silent)
+  await prCard.getByTestId('alert-overflow-trigger').click();
   await prCard.getByTestId('alert-dismiss').click();
   await expect(prCard.getByTestId('alert-error')).toContainText('simulated storage write error');
 
-  // Retry Dismiss succeeds -> moves PR card to Resolved
+  // Retry Dismiss succeeds -> moves PR card to Resolved and offers Undo toast
+  await prCard.getByTestId('alert-overflow-trigger').click();
   await prCard.getByTestId('alert-dismiss').click();
+  await expect(page.getByTestId('inbox-undo-button')).toBeVisible();
   await expect(page.getByTestId('alert-filter-active')).toContainText('Active (1)');
   await expect(page.getByTestId('alert-filter-resolved')).toContainText('Resolved (1)');
   await expect(page.getByTestId('inbox-alert-card')).toHaveCount(1);
@@ -554,9 +560,10 @@ test('Desktop Inbox actionable triage cards: filters, snooze, dismiss, reopen, d
   await expect(page.getByTestId('alert-filter-active')).toContainText('Active (2)');
   await expect(page.getByTestId('alert-filter-resolved')).toContainText('Resolved (0)');
 
-  // Back to Active -> Snooze PR card for 1h -> check Snoozed tab -> Unwatch it from Snoozed
+  // Back to Active -> Snooze PR card for 1h via overflow menu -> check Snoozed tab -> Unwatch it from Snoozed
   await page.getByTestId('alert-filter-active').click();
   const prCardAgain = page.getByTestId('inbox-alert-card').nth(1);
+  await prCardAgain.getByTestId('alert-overflow-trigger').click();
   await prCardAgain.getByTestId('alert-snooze').click();
   await expect(prCardAgain.getByTestId('alert-snooze-options')).toBeVisible();
   await prCardAgain.getByTestId('alert-snooze-1h').click();
@@ -569,9 +576,11 @@ test('Desktop Inbox actionable triage cards: filters, snooze, dismiss, reopen, d
   await expect(page.getByTestId('alert-filter-snoozed')).toContainText('Snoozed (0)');
   await expect(page.getByTestId('alert-filter-resolved')).toContainText('Resolved (1)');
 
-  // Back to Active -> Open Quartermaster card in Chat -> navigates to Chat thread, shows context, prefills & focuses composer
+  // Back to Active -> Open Quartermaster card in Chat via overflow menu -> navigates to Chat thread
   await page.getByTestId('alert-filter-active').click();
-  await page.getByTestId('inbox-alert-card').first().getByTestId('alert-open-in-chat').click();
+  const activeQm = page.getByTestId('inbox-alert-card').first();
+  await activeQm.getByTestId('alert-overflow-trigger').click();
+  await activeQm.getByTestId('alert-open-in-chat').click();
 
   await expect(page.getByTestId('header-title')).toContainText('Triage: t-946b2d');
   await expect(page.getByTestId('composer-input')).toHaveValue(
@@ -602,8 +611,15 @@ test('iPhone SE (375x667) actionable Inbox cards have >=44px touch targets, work
     expect(box!.height, `${tid} height < 44px`).toBeGreaterThanOrEqual(44);
   }
 
-  // Verify every action button on the primary Quartermaster card is >= 44px and fits without horizontal overflow
+  // Verify overflow trigger and every housekeeping action inside overflow meet >= 44px without overflow
   const card = page.getByTestId('inbox-alert-card').first();
+  const triggerBox = await card.getByTestId('alert-overflow-trigger').boundingBox();
+  expect(triggerBox, 'missing bounding box for alert-overflow-trigger').not.toBeNull();
+  expect(triggerBox!.height).toBeGreaterThanOrEqual(44);
+  expect(triggerBox!.x + triggerBox!.width).toBeLessThanOrEqual(375);
+
+  await card.getByTestId('alert-overflow-trigger').click();
+  await expect(card.getByTestId('alert-overflow-menu')).toBeVisible();
   for (const tid of [
     'alert-open-in-chat',
     'alert-dispatch',
@@ -642,7 +658,9 @@ test('iPhone SE (375x667) actionable Inbox cards have >=44px touch targets, work
 
   // Open in Chat from 375px iPhone SE switches straight into Chat with prefilled composer and zero overflow
   await page.getByTestId('alert-filter-active').click();
-  await page.getByTestId('inbox-alert-card').first().getByTestId('alert-open-in-chat').click();
+  const activeCard = page.getByTestId('inbox-alert-card').first();
+  await activeCard.getByTestId('alert-overflow-trigger').click();
+  await activeCard.getByTestId('alert-open-in-chat').click();
   await expect(page.getByTestId('header-title')).toContainText('Triage: t-946b2d');
   await expect(page.getByTestId('composer-input')).toHaveValue(
     'What does t-946b2d need, and what should we do next?',
