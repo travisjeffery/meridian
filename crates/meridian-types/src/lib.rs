@@ -29,8 +29,10 @@ pub use canonical::{
     is_high_risk_action, supports_remote_idempotency_key,
 };
 pub use config::{
-    AuthConfig, ConfigError, DEFAULT_ALLOWED_SERVERS, DEFAULT_SYSTEM_PROMPT_MAX_BYTES,
-    FORBIDDEN_SERVERS, HarnessConfig, HarnessExecutionMode, HarnessPolicyOverride, HarnessRole,
+    AuthConfig, CompactionConfig, ConfigError, DEFAULT_ALLOWED_SERVERS,
+    DEFAULT_AUTO_TITLE_TIMEOUT_SECS, DEFAULT_COMPACTION_LLM_TIMEOUT_SECS,
+    DEFAULT_COMPACTION_MAX_INPUT_CHARS, DEFAULT_SYSTEM_PROMPT_MAX_BYTES, FORBIDDEN_SERVERS,
+    HarnessConfig, HarnessExecutionMode, HarnessPolicyOverride, HarnessRole,
     MAX_SYSTEM_PROMPT_MAX_BYTES, McpConfig, MediaConfig, MediaEngineMode, MemoryConfig,
     MeridianConfig, ProactiveConfig, QuartermasterConfig, QuartermasterWatchOverride,
     ResolvedAgyModelConfig, ResolvedHarnessPolicyConfig, ServerConfig, SkillsConfig, SttConfig,
@@ -46,7 +48,7 @@ pub use dag::{
     MAX_CRITIC_REVISIONS, MAX_WORKER_DEPTH, MergeReducer, ModelFamily, NodeKind, ReconcileOutcome,
     ToolInvocationSpec,
 };
-pub use events::{EventActor, EventEnvelope, EventPayload, SecurityLayer};
+pub use events::{EventActor, EventEnvelope, EventPayload, SecurityLayer, ThreadTitleSource};
 pub use fsm::{ApprovalState, OutboxState, ToolState, TurnState, WorkerState};
 pub use ids::{
     ArtifactId, CadenceId, CallId, CasHash, ClaimId, CompactionId, EdgeId, EntityId, EpisodeId,

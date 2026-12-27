@@ -3273,6 +3273,7 @@ fn run_sprint3_compaction_and_prefix_invariants(
                 protect_recent_tokens: 1,
                 ..Default::default()
             }),
+            precomputed_summary: None,
         },
         clock.advance(10),
     )

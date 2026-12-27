@@ -148,7 +148,10 @@ pub fn build_router(state: AppState) -> Router {
             post(post_webauthn_stepup_finish),
         )
         .route("/threads", get(list_threads).post(create_thread))
-        .route("/threads/{id}", get(get_thread).delete(delete_thread))
+        .route(
+            "/threads/{id}",
+            get(get_thread).patch(patch_thread).delete(delete_thread),
+        )
         .route("/threads/{id}/messages", post(post_message))
         .route("/threads/{id}/stop", post(post_stop))
         .route("/threads/{id}/steer", post(post_steer))
@@ -732,6 +735,28 @@ async fn get_thread(State(state): State<AppState>, Path(id): Path<String>) -> Re
         })),
     )
         .into_response()
+}
+
+#[derive(Deserialize)]
+struct PatchThreadReq {
+    title: String,
+}
+
+async fn patch_thread(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<PatchThreadReq>,
+) -> Response {
+    let Ok(thread_id) = ThreadId::from_str(&id) else {
+        return api_error(StatusCode::BAD_REQUEST, "invalid thread_id");
+    };
+    match state.runtime.rename_thread(thread_id, req.title).await {
+        Ok(thread) => (StatusCode::OK, Json(json!({ "thread": thread }))).into_response(),
+        Err(RuntimeError::Kernel(meridian_kernel::KernelError::ThreadNotFound(_))) => {
+            api_error(StatusCode::NOT_FOUND, "thread not found")
+        }
+        Err(e) => api_error(StatusCode::BAD_REQUEST, e.to_string()),
+    }
 }
 
 async fn delete_thread(State(state): State<AppState>, Path(id): Path<String>) -> Response {

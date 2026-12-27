@@ -21,8 +21,8 @@ use meridian_types::{
     NotificationId, NotificationTriageState, NotificationUrgency, OutboxIntentId, OutboxState,
     ProactiveRunId, ProactiveRunRecord, ReflectorProposalId, ReflectorProposalKind,
     ReflectorProposalRecord, ReflectorProposalStatus, SecurityLayer, SentinelId, SentinelRecord,
-    SentinelSnooze, SentinelSpec, ThreadId, TimestampMs, ToolState, TraceId, TurnId, TurnState,
-    WatchId, WatchKind, WatchRecord, WatchSource, WatchStatus, WorkerState,
+    SentinelSnooze, SentinelSpec, ThreadId, ThreadTitleSource, TimestampMs, ToolState, TraceId,
+    TurnId, TurnState, WatchId, WatchKind, WatchRecord, WatchSource, WatchStatus, WorkerState,
     derive_notification_target, format_rfc3339_utc_ms, is_notification_effectively_active,
     is_snooze_expired, parse_target_key,
 };
@@ -47,6 +47,8 @@ const MEDIA_ATTACHMENTS_SCHEMA_SQL: &str =
     include_str!("../../../migrations/0007_media_attachments.sql");
 const NOTIFICATION_TRIAGE_SCHEMA_SQL: &str =
     include_str!("../../../migrations/0008_notification_triage.sql");
+const THREAD_TITLE_SOURCE_SCHEMA_SQL: &str =
+    include_str!("../../../migrations/0009_thread_title_source.sql");
 const READER_POOL_SIZE: usize = 8;
 
 const NOTIFICATION_SELECT_SQL: &str =
@@ -576,11 +578,11 @@ impl Storage {
     pub fn list_threads(&self, include_archived: bool) -> Result<Vec<ThreadRecord>, StorageError> {
         self.with_reader(|conn| {
             let sql = if include_archived {
-                "SELECT thread_id, title, default_tier, harness_kind, external_conv_id, mounted_tools_json,
+                "SELECT thread_id, title, title_source, default_tier, harness_kind, external_conv_id, mounted_tools_json,
                         mounted_skills_json, active_turn_id, last_stream_seq, created_at_ms, updated_at_ms, archived
                  FROM threads ORDER BY thread_id ASC"
             } else {
-                "SELECT thread_id, title, default_tier, harness_kind, external_conv_id, mounted_tools_json,
+                "SELECT thread_id, title, title_source, default_tier, harness_kind, external_conv_id, mounted_tools_json,
                         mounted_skills_json, active_turn_id, last_stream_seq, created_at_ms, updated_at_ms, archived
                  FROM threads WHERE archived = 0 ORDER BY updated_at_ms DESC, thread_id DESC"
             };
@@ -592,14 +594,15 @@ impl Storage {
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, String>(3)?,
-                        row.get::<_, Option<String>>(4)?,
-                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, Option<String>>(5)?,
                         row.get::<_, String>(6)?,
-                        row.get::<_, Option<String>>(7)?,
-                        row.get::<_, i64>(8)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, Option<String>>(8)?,
                         row.get::<_, i64>(9)?,
                         row.get::<_, i64>(10)?,
                         row.get::<_, i64>(11)?,
+                        row.get::<_, i64>(12)?,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -608,6 +611,7 @@ impl Storage {
             for (
                 tid_s,
                 title,
+                title_source_s,
                 tier_s,
                 harness_s,
                 ext_conv,
@@ -622,6 +626,8 @@ impl Storage {
             {
                 let thread_id = ThreadId::from_str(&tid_s)
                     .map_err(|e| StorageError::CorruptRow(format!("thread_id: {e}")))?;
+                let title_source =
+                    ThreadTitleSource::from_db_str(&title_source_s).unwrap_or_default();
                 let default_tier: ModelTier = serde_json::from_str(&format!("\"{tier_s}\""))?;
                 let harness_kind: HarnessKind = serde_json::from_str(&format!("\"{harness_s}\""))?;
                 let mounted_tools: Vec<String> = serde_json::from_str(&mounted_json)?;
@@ -636,6 +642,7 @@ impl Storage {
                 out.push(ThreadRecord {
                     thread_id,
                     title,
+                    title_source,
                     default_tier,
                     harness_kind,
                     external_conversation_id: ext_conv,
@@ -3521,6 +3528,54 @@ fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
             [],
         )?;
     }
+    let has_v9: bool = conn
+        .query_row(
+            "SELECT 1 FROM schema_migrations WHERE version = 9",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if !has_v9 {
+        apply_migration_0009(conn)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (9, 0)",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+fn apply_migration_0009(conn: &Connection) -> Result<(), StorageError> {
+    let mut existing_cols = HashSet::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(threads)")?;
+        let cols = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for col in cols {
+            existing_cols.insert(col);
+        }
+    }
+    if !existing_cols.contains("title_source") {
+        conn.execute_batch(THREAD_TITLE_SOURCE_SCHEMA_SQL)?;
+    }
+    // Deterministic backfill matching event-log replay semantics so `mrd replay-verify`
+    // stays bit-identical across pre-0009 databases upgraded in place.
+    conn.execute_batch(
+        "UPDATE threads
+         SET title_source = CASE
+             WHEN title = 'New conversation' THEN 'default'
+             WHEN EXISTS (
+                 SELECT 1 FROM events e
+                 WHERE e.thread_id = threads.thread_id
+                   AND e.kind = 'thread_created'
+                   AND json_extract(e.payload_json, '$.title') = 'New conversation'
+             ) THEN 'fallback_snippet'
+             ELSE 'user'
+         END
+         WHERE title_source = 'default' AND title != 'New conversation';",
+    )?;
     Ok(())
 }
 
@@ -4227,20 +4282,37 @@ fn apply_projection_tx(tx: &Transaction<'_>, ev: &EventEnvelope) -> Result<(), S
             let tid = ev.thread_id.ok_or_else(|| {
                 StorageError::CorruptRow("ThreadCreated missing thread_id".into())
             })?;
+            let title_source = if title == meridian_kernel::DEFAULT_THREAD_TITLE {
+                ThreadTitleSource::Default
+            } else {
+                ThreadTitleSource::User
+            };
             tx.execute(
                 "INSERT INTO threads
-                 (thread_id, title, default_tier, harness_kind, mounted_tools_json, mounted_skills_json,
+                 (thread_id, title, title_source, default_tier, harness_kind, mounted_tools_json, mounted_skills_json,
                   active_turn_id, last_stream_seq, created_at_ms, updated_at_ms, archived)
-                 VALUES (?1, ?2, ?3, ?4, '[]', '[]', NULL, ?5, ?6, ?6, 0)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, '[]', '[]', NULL, ?6, ?7, ?7, 0)",
                 params![
                     tid.to_string(),
                     title,
+                    title_source.as_str(),
                     default_tier.as_str(),
                     harness_kind.as_str(),
                     ev.stream_seq.unwrap_or(1) as i64,
                     ev.occurred_at_ms,
                 ],
             )?;
+        }
+
+        EventPayload::ThreadTitleUpdated { title, source } => {
+            if let Some(tid) = ev.thread_id {
+                tx.execute(
+                    "UPDATE threads
+                     SET title = ?1, title_source = ?2, updated_at_ms = ?3
+                     WHERE thread_id = ?4",
+                    params![title, source.as_str(), ev.occurred_at_ms, tid.to_string()],
+                )?;
+            }
         }
 
         EventPayload::ThreadArchived { thread_id } => {
@@ -4314,6 +4386,7 @@ fn apply_projection_tx(tx: &Transaction<'_>, ev: &EventEnvelope) -> Result<(), S
                 "UPDATE threads
                  SET active_turn_id = ?1,
                      title = CASE WHEN title = 'New conversation' AND length(?2) > 0 THEN ?2 ELSE title END,
+                     title_source = CASE WHEN title = 'New conversation' AND length(?2) > 0 THEN 'fallback_snippet' ELSE title_source END,
                      updated_at_ms = ?3
                  WHERE thread_id = ?4",
                 params![
@@ -5803,7 +5876,7 @@ mod tests {
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
-            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
         }
 
         // 2. Existing DB stuck at version 5 upgrades cleanly through versions 6 and 7.
@@ -5842,7 +5915,7 @@ mod tests {
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
-            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
 
             // Idempotent re-run of run_migrations + SQL batch succeeds cleanly.
             run_migrations(&conn).unwrap();
@@ -6032,7 +6105,7 @@ mod tests {
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
-            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
         }
 
         // 2. Existing v7 DB with legacy notifications upgrades cleanly and backfills targets & last_seen_at.
@@ -6292,6 +6365,106 @@ mod tests {
         );
         assert_eq!(rebuilt.thread_id, Some(thread_id));
         assert_eq!(rebuilt.occurrence_count, 2);
+
+        let mut hydrated = KernelState::with_defaults(999);
+        storage.hydrate_kernel(&mut hydrated).unwrap();
+        assert_eq!(kernel.canonical_hash(), hydrated.canonical_hash());
+    }
+
+    #[test]
+    fn thread_title_updated_and_migration_0009_stay_replay_deterministic() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        let mut kernel = KernelState::with_defaults(77);
+
+        let o1 = Kernel::step(
+            &mut kernel,
+            KernelInput::CreateThread {
+                title: "".into(),
+                default_tier: ModelTier::T1Balanced,
+                harness_kind: HarnessKind::Mock,
+            },
+            1_000,
+        )
+        .unwrap();
+        storage.commit_events(&o1.events).unwrap();
+        let thread_id = o1.events[0].thread_id.unwrap();
+
+        let o2 = Kernel::step(
+            &mut kernel,
+            KernelInput::SubmitUserMessage {
+                thread_id,
+                text: "Investigate slow SQLite WAL checkpoint contention".into(),
+                attachment_hashes: vec![],
+                budget: BudgetEnvelope::default(),
+                device_id: "test".into(),
+                harness_override: None,
+                context: meridian_kernel::TurnContextBundle::default(),
+            },
+            2_000,
+        )
+        .unwrap();
+        storage.commit_events(&o2.events).unwrap();
+
+        let after_msg = storage
+            .list_threads(true)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.thread_id == thread_id)
+            .unwrap();
+        assert_eq!(after_msg.title_source, ThreadTitleSource::FallbackSnippet);
+
+        // Apply Helium auto-title via WAL event
+        let o3 = Kernel::step(
+            &mut kernel,
+            KernelInput::ApplyAutoThreadTitle {
+                thread_id,
+                title: "Debug SQLite WAL Checkpoint Contention".into(),
+                expected_title: after_msg.title.clone(),
+            },
+            3_000,
+        )
+        .unwrap();
+        storage.commit_events(&o3.events).unwrap();
+
+        // Manual user rename overrides provenance to User
+        let o4 = Kernel::step(
+            &mut kernel,
+            KernelInput::RenameThread {
+                thread_id,
+                title: "WAL Checkpoint Investigation".into(),
+            },
+            4_000,
+        )
+        .unwrap();
+        storage.commit_events(&o4.events).unwrap();
+
+        // Subsequent stale auto-title attempt must be a no-op
+        let o5 = Kernel::step(
+            &mut kernel,
+            KernelInput::ApplyAutoThreadTitle {
+                thread_id,
+                title: "Stale Auto Title Candidate".into(),
+                expected_title: after_msg.title,
+            },
+            5_000,
+        )
+        .unwrap();
+        assert!(o5.events.is_empty());
+
+        let hash_before = storage.compute_projection_hash().unwrap();
+        storage.rebuild_projections().unwrap();
+        let hash_after = storage.compute_projection_hash().unwrap();
+        assert_eq!(hash_before, hash_after);
+
+        let rebuilt = storage
+            .list_threads(true)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.thread_id == thread_id)
+            .unwrap();
+        assert_eq!(rebuilt.title, "WAL Checkpoint Investigation");
+        assert_eq!(rebuilt.title_source, ThreadTitleSource::User);
 
         let mut hydrated = KernelState::with_defaults(999);
         storage.hydrate_kernel(&mut hydrated).unwrap();

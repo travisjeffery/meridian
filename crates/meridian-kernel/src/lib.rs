@@ -8,13 +8,18 @@ pub mod policy;
 pub mod proactive;
 pub mod progressive;
 pub mod provenance;
+pub mod roles;
 pub mod system_prompt;
+pub mod title;
 pub mod wheel;
 
 pub use compaction::{
-    CompactableTurnItem, CompactionPolicy, DEFAULT_PROTECT_RECENT_TOKENS,
-    DEFAULT_PROTECT_RECENT_TURNS, PlannedCompaction, estimate_tokens_str, execute_recall_cas,
-    normalize_cas_hash_query, plan_compaction,
+    COMPACTION_SECTION_HEADINGS, COMPACTION_SUMMARIZER_SYSTEM_PROMPT, CompactableTurnItem,
+    CompactionPolicy, DEFAULT_PROTECT_RECENT_TOKENS, DEFAULT_PROTECT_RECENT_TURNS,
+    MAX_STRUCTURED_SUMMARY_CHARS, PlannedCompaction, PrecomputedCompactionSummary,
+    StructuredCompactionSummary, build_compaction_summarization_prompt, estimate_tokens_str,
+    execute_recall_cas, extract_prior_summary_narrative, normalize_cas_hash_query,
+    parse_and_validate_structured_summary, plan_compaction, plan_compaction_with_summary,
 };
 pub use context::{
     CompiledContext, ContextBudgetConfig, ContextBuildRequest, HistoryEntry, MerkleContextBuilder,
@@ -55,9 +60,19 @@ pub use progressive::{
     default_allowed_server_set, render_stage0_directory_block,
 };
 pub use provenance::{DEFAULT_PROVENANCE_MAX_HOPS, compute_provenance_slice, is_root_trigger};
+pub use roles::{
+    AgentRole, CRITIC_SYSTEM_PROMPT, EXPLORER_SYSTEM_PROMPT, PLANNER_SYSTEM_PROMPT,
+    WORKER_SYSTEM_PROMPT, compose_critic_prompt, compose_explorer_prompt, compose_planner_prompt,
+    compose_worker_prompt, resolve_agent_role, role_system_prompt,
+};
 pub use system_prompt::{
     FileFingerprint, LoadedSystemPrompt, SystemPromptLoadState, SystemPromptMetadata,
     load_system_prompt, stat_file_fingerprint,
+};
+pub use title::{
+    AUTO_TITLE_MAX_CHARS, AUTO_TITLE_MAX_WORDS, AUTO_TITLE_MIN_WORDS, AUTO_TITLE_SYSTEM_PROMPT,
+    DEFAULT_THREAD_TITLE, MANUAL_TITLE_MAX_CHARS, build_auto_title_prompt,
+    derive_fallback_title_snippet, sanitize_auto_thread_title, sanitize_manual_thread_title,
 };
 pub use wheel::{
     ExpiredTimer, L0_SLOTS, L1_SLOTS, L2_SLOTS, L3_SLOTS, TimerToken, TimingWheel,
@@ -73,8 +88,8 @@ use meridian_types::{
     ModelFamily, ModelTier, NodeId, NodeKind, NotificationId, NotificationTriageAction,
     NotificationTriageState, NotificationUrgency, OutboxIntentId, OutboxState, ReconcileOutcome,
     ReflectorProposalId, ReflectorProposalKind, ReflectorProposalRecord, ReflectorProposalStatus,
-    SecurityLayer, ThreadId, TimestampMs, ToolState, TraceId, TurnId, TurnState, WorkerState,
-    canonicalize_json_str, derive_idempotency_key, derive_notification_target,
+    SecurityLayer, ThreadId, ThreadTitleSource, TimestampMs, ToolState, TraceId, TurnId, TurnState,
+    WorkerState, canonicalize_json_str, derive_idempotency_key, derive_notification_target,
     format_rfc3339_utc_ms, is_forbidden_server, is_high_risk_action, is_snooze_expired,
     normalize_server_name, parse_target_key,
 };
@@ -242,6 +257,8 @@ pub enum KernelError {
 pub struct ThreadRecord {
     pub thread_id: ThreadId,
     pub title: String,
+    #[serde(default)]
+    pub title_source: ThreadTitleSource,
     pub default_tier: ModelTier,
     pub harness_kind: HarnessKind,
     pub external_conversation_id: Option<String>,
@@ -574,6 +591,19 @@ pub enum KernelInput {
         default_tier: ModelTier,
         harness_kind: HarnessKind,
     },
+    /// Manually renames a thread and records provenance as `ThreadTitleSource::User` so
+    /// asynchronous Helium auto-titling never overwrites it.
+    RenameThread {
+        thread_id: ThreadId,
+        title: String,
+    },
+    /// Applies an asynchronously generated Helium thread title ONLY if the thread is still
+    /// default-titled or holding the exact expected auto-derived fallback snippet.
+    ApplyAutoThreadTitle {
+        thread_id: ThreadId,
+        title: String,
+        expected_title: String,
+    },
     ArchiveThread {
         thread_id: ThreadId,
     },
@@ -904,6 +934,7 @@ pub enum KernelInput {
         thread_id: ThreadId,
         force: bool,
         policy: Option<CompactionPolicy>,
+        precomputed_summary: Option<PrecomputedCompactionSummary>,
     },
     RecordSprint3Event {
         thread_id: Option<ThreadId>,
@@ -1082,7 +1113,7 @@ impl Kernel {
                 harness_kind,
             } => {
                 let clean_title = if title.trim().is_empty() {
-                    "New conversation".to_string()
+                    DEFAULT_THREAD_TITLE.to_string()
                 } else {
                     title.trim().to_string()
                 };
@@ -1100,6 +1131,71 @@ impl Kernel {
                         title: clean_title,
                         default_tier,
                         harness_kind,
+                    },
+                )?;
+            }
+
+            KernelInput::RenameThread { thread_id, title } => {
+                let thread = state
+                    .threads
+                    .get(&thread_id)
+                    .ok_or(KernelError::ThreadNotFound(thread_id))?
+                    .clone();
+                let clean_title =
+                    sanitize_manual_thread_title(&title).map_err(KernelError::InvalidInput)?;
+                let trace_id = state.rng.next_trace_id(now_ms);
+                let parents = thread.last_event_id.into_iter().collect();
+                emit(
+                    state,
+                    &mut out,
+                    Some(thread_id),
+                    trace_id,
+                    parents,
+                    now_ms,
+                    EventActor::User {
+                        device_id: "user".to_string(),
+                    },
+                    EventPayload::ThreadTitleUpdated {
+                        title: clean_title,
+                        source: ThreadTitleSource::User,
+                    },
+                )?;
+            }
+
+            KernelInput::ApplyAutoThreadTitle {
+                thread_id,
+                title,
+                expected_title,
+            } => {
+                let thread = state
+                    .threads
+                    .get(&thread_id)
+                    .ok_or(KernelError::ThreadNotFound(thread_id))?
+                    .clone();
+                if thread.archived || !thread.title_source.allows_auto_title() {
+                    return Ok(out);
+                }
+                if thread.title != expected_title && thread.title != DEFAULT_THREAD_TITLE {
+                    return Ok(out);
+                }
+                let Some(clean_title) = sanitize_auto_thread_title(&title) else {
+                    return Ok(out);
+                };
+                let trace_id = state.rng.next_trace_id(now_ms);
+                let parents = thread.last_event_id.into_iter().collect();
+                emit(
+                    state,
+                    &mut out,
+                    Some(thread_id),
+                    trace_id,
+                    parents,
+                    now_ms,
+                    EventActor::Proactive {
+                        source_id: "helium_auto_title".to_string(),
+                    },
+                    EventPayload::ThreadTitleUpdated {
+                        title: clean_title,
+                        source: ThreadTitleSource::AutoHelium,
                     },
                 )?;
             }
@@ -4985,6 +5081,7 @@ impl Kernel {
                 thread_id,
                 force,
                 policy,
+                precomputed_summary,
             } => {
                 let thread = state
                     .threads
@@ -5031,7 +5128,7 @@ impl Kernel {
 
                 let compaction_id = state.rng.next_compaction_id(now_ms);
                 let pol = policy.unwrap_or_default();
-                if let Some(planned) = plan_compaction(
+                if let Some(planned) = plan_compaction_with_summary(
                     thread_id,
                     compaction_id,
                     parent_comp.as_ref(),
@@ -5040,6 +5137,7 @@ impl Kernel {
                     &pol,
                     force,
                     now_ms,
+                    precomputed_summary.as_ref(),
                 ) {
                     // Persist raw message blobs for the compacted span into CAS so pointer stubs
                     // are ALWAYS verbatim-recallable via meridian.recall_cas!
@@ -5583,11 +5681,17 @@ impl Kernel {
                 let thread_id = event.thread_id.ok_or_else(|| {
                     KernelError::InvalidInput("ThreadCreated missing thread_id".into())
                 })?;
+                let title_source = if title == DEFAULT_THREAD_TITLE {
+                    ThreadTitleSource::Default
+                } else {
+                    ThreadTitleSource::User
+                };
                 state.threads.insert(
                     thread_id,
                     ThreadRecord {
                         thread_id,
                         title: title.clone(),
+                        title_source,
                         default_tier: *default_tier,
                         harness_kind: *harness_kind,
                         external_conversation_id: None,
@@ -5601,6 +5705,16 @@ impl Kernel {
                         archived: false,
                     },
                 );
+            }
+
+            EventPayload::ThreadTitleUpdated { title, source } => {
+                if let Some(tid) = event.thread_id
+                    && let Some(thread) = state.threads.get_mut(&tid)
+                {
+                    thread.title = title.clone();
+                    thread.title_source = *source;
+                    thread.updated_at_ms = event.occurred_at_ms;
+                }
             }
 
             EventPayload::ThreadArchived { thread_id } => {
@@ -5633,11 +5747,11 @@ impl Kernel {
                 })?;
                 if let Some(thread) = state.threads.get_mut(&thread_id) {
                     thread.active_turn_id = Some(*turn_id);
-                    if thread.title == "New conversation" {
-                        let snippet: String = text.trim().chars().take(60).collect();
-                        if !snippet.is_empty() {
-                            thread.title = snippet;
-                        }
+                    if thread.title == DEFAULT_THREAD_TITLE
+                        && let Some(snippet) = derive_fallback_title_snippet(text)
+                    {
+                        thread.title = snippet;
+                        thread.title_source = ThreadTitleSource::FallbackSnippet;
                     }
                 }
                 state.turns.insert(

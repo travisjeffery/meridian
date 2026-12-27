@@ -17,6 +17,7 @@
     listNotifications,
     listReflectorProposals,
     listThreads,
+    renameThread,
     reportDesktopPresence,
     sendMessage,
     steerTurn,
@@ -72,6 +73,9 @@
   let health = $state<HealthResponse | null>(null);
   let threads = $state<ThreadSummary[]>([]);
   let activeThreadId = $state<string | null>(null);
+  let editingThreadId = $state<string | null>(null);
+  let editingThreadTitle = $state('');
+  let renamingThread = $state(false);
   let messages = $state<ChatMessage[]>([]);
   let turns = $state<TurnSummary[]>([]);
   let toolCalls = $state<ToolCallTrace[]>([]);
@@ -524,8 +528,39 @@
     }
   }
 
+  function startRenameThread(t: ThreadSummary, ev: MouseEvent) {
+    ev.stopPropagation();
+    editingThreadId = t.thread_id;
+    editingThreadTitle = t.title;
+  }
+
+  function cancelRenameThread() {
+    editingThreadId = null;
+    editingThreadTitle = '';
+  }
+
+  async function submitRenameThread(threadId: string) {
+    const trimmed = editingThreadTitle.trim();
+    if (!trimmed || renamingThread) return;
+    renamingThread = true;
+    bannerError = null;
+    try {
+      const updated = await renameThread(threadId, trimmed);
+      threads = threads.map((x) => (x.thread_id === updated.thread_id ? updated : x));
+      editingThreadId = null;
+      editingThreadTitle = '';
+    } catch (e) {
+      bannerError = e instanceof Error ? e.message : String(e);
+    } finally {
+      renamingThread = false;
+    }
+  }
+
   async function handleArchive(threadId: string, ev: MouseEvent) {
     ev.stopPropagation();
+    if (editingThreadId === threadId) {
+      cancelRenameThread();
+    }
     try {
       await archiveThread(threadId);
       await refreshThreadsAndSelect();
@@ -1480,30 +1515,87 @@
       {/if}
       {#each threads as t (t.thread_id)}
         <div
+          data-testid="sidebar-thread-row"
+          data-thread-id={t.thread_id}
           class="group flex items-center gap-1 rounded-xl px-2 transition {activeTab === 'chat' &&
           t.thread_id === activeThreadId
             ? 'bg-teal-500/15 text-teal-100 ring-1 ring-teal-400/30'
             : 'text-slate-300 hover:bg-white/[0.04]'}"
         >
-          <button
-            type="button"
-            class="touch-target flex min-w-0 flex-1 items-center gap-2 py-2 text-left text-sm"
-            onclick={() => {
-              activeTab = 'chat';
-              void selectThread(t.thread_id);
-            }}
-          >
-            <span class="truncate">{t.title}</span>
-          </button>
-          <button
-            type="button"
-            class="touch-target shrink-0 rounded-lg px-2 text-xs text-slate-500 hover:text-rose-300 md:opacity-0 md:group-hover:opacity-100"
-            title="Archive thread"
-            aria-label="Archive thread"
-            onclick={(ev) => handleArchive(t.thread_id, ev)}
-          >
-            ✕
-          </button>
+          {#if editingThreadId === t.thread_id}
+            <form
+              class="flex min-w-0 flex-1 items-center gap-1 py-1"
+              onsubmit={(ev) => {
+                ev.preventDefault();
+                void submitRenameThread(t.thread_id);
+              }}
+            >
+              <input
+                type="text"
+                data-testid="rename-thread-input"
+                aria-label="New thread title"
+                maxlength="120"
+                class="mobile-safe-input min-w-0 flex-1 rounded-lg border border-teal-400/50 bg-[#0d1118] px-2 py-1 text-slate-100 outline-none"
+                bind:value={editingThreadTitle}
+                onkeydown={(ev) => {
+                  if (ev.key === 'Escape') {
+                    ev.preventDefault();
+                    cancelRenameThread();
+                  }
+                }}
+              />
+              <button
+                type="submit"
+                data-testid="rename-thread-save"
+                disabled={renamingThread || !editingThreadTitle.trim()}
+                class="touch-target shrink-0 rounded-lg px-2 text-xs text-teal-300 hover:text-teal-200 disabled:opacity-40"
+                title="Save title"
+                aria-label="Save title"
+              >
+                ✓
+              </button>
+              <button
+                type="button"
+                data-testid="rename-thread-cancel"
+                class="touch-target shrink-0 rounded-lg px-2 text-xs text-slate-400 hover:text-slate-200"
+                title="Cancel rename"
+                aria-label="Cancel rename"
+                onclick={cancelRenameThread}
+              >
+                ✕
+              </button>
+            </form>
+          {:else}
+            <button
+              type="button"
+              class="touch-target flex min-w-0 flex-1 items-center gap-2 py-2 text-left text-sm"
+              onclick={() => {
+                activeTab = 'chat';
+                void selectThread(t.thread_id);
+              }}
+            >
+              <span class="truncate">{t.title}</span>
+            </button>
+            <button
+              type="button"
+              data-testid="rename-thread-btn"
+              class="touch-target shrink-0 rounded-lg px-1.5 text-xs text-slate-500 hover:text-teal-300 md:opacity-0 md:group-hover:opacity-100"
+              title="Rename thread"
+              aria-label="Rename thread"
+              onclick={(ev) => startRenameThread(t, ev)}
+            >
+              ✎
+            </button>
+            <button
+              type="button"
+              class="touch-target shrink-0 rounded-lg px-2 text-xs text-slate-500 hover:text-rose-300 md:opacity-0 md:group-hover:opacity-100"
+              title="Archive thread"
+              aria-label="Archive thread"
+              onclick={(ev) => handleArchive(t.thread_id, ev)}
+            >
+              ✕
+            </button>
+          {/if}
         </div>
       {/each}
     </div>

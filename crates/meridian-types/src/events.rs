@@ -66,6 +66,46 @@ impl SecurityLayer {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadTitleSource {
+    /// Thread created untitled or with the default `"New conversation"` title.
+    #[default]
+    Default,
+    /// Auto-derived 60-character truncated snippet from the first user message.
+    FallbackSnippet,
+    /// Generated asynchronously by Helium after the first user turn.
+    AutoHelium,
+    /// Explicitly provided by the user (at creation or via manual rename).
+    User,
+}
+
+impl ThreadTitleSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::FallbackSnippet => "fallback_snippet",
+            Self::AutoHelium => "auto_helium",
+            Self::User => "user",
+        }
+    }
+
+    pub fn from_db_str(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "default" => Some(Self::Default),
+            "fallback_snippet" => Some(Self::FallbackSnippet),
+            "auto_helium" => Some(Self::AutoHelium),
+            "user" => Some(Self::User),
+            _ => None,
+        }
+    }
+
+    /// Returns true if an asynchronous Helium auto-title is allowed to replace this title.
+    pub fn allows_auto_title(self) -> bool {
+        matches!(self, Self::Default | Self::FallbackSnippet)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EventPayload {
@@ -73,6 +113,10 @@ pub enum EventPayload {
         title: String,
         default_tier: ModelTier,
         harness_kind: HarnessKind,
+    },
+    ThreadTitleUpdated {
+        title: String,
+        source: ThreadTitleSource,
     },
     ThreadArchived {
         thread_id: ThreadId,
@@ -441,6 +485,7 @@ impl EventPayload {
     pub fn kind_name(&self) -> &'static str {
         match self {
             Self::ThreadCreated { .. } => "thread_created",
+            Self::ThreadTitleUpdated { .. } => "thread_title_updated",
             Self::ThreadArchived { .. } => "thread_archived",
             Self::ThreadExternalConversationLinked { .. } => "thread_external_conversation_linked",
             Self::UserMessageReceived { .. } => "user_message_received",

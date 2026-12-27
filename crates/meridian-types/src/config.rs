@@ -13,6 +13,12 @@ pub const VALID_AGY_EFFORTS: &[&str] = &["none", "low", "medium", "high", "xhigh
 pub const DEFAULT_SYSTEM_PROMPT_MAX_BYTES: usize = 64 * 1024;
 /// Hard upper bound for `system_prompt_max_bytes` (1 MiB).
 pub const MAX_SYSTEM_PROMPT_MAX_BYTES: usize = 1024 * 1024;
+/// Default timeout (seconds) for optional Helium LLM compaction summarization.
+pub const DEFAULT_COMPACTION_LLM_TIMEOUT_SECS: u64 = 25;
+/// Default max characters of span transcript fed into Helium compaction summarization.
+pub const DEFAULT_COMPACTION_MAX_INPUT_CHARS: usize = 48_000;
+/// Default timeout (seconds) for async Helium thread auto-titling.
+pub const DEFAULT_AUTO_TITLE_TIMEOUT_SECS: u64 = 15;
 
 /// Resolved `agy` model and effort pair for either interactive chat or scheduled proactive runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -379,6 +385,8 @@ pub struct MeridianConfig {
     #[serde(default)]
     pub memory: MemoryConfig,
     #[serde(default)]
+    pub compaction: CompactionConfig,
+    #[serde(default)]
     pub proactive: ProactiveConfig,
     #[serde(default)]
     pub skills: SkillsConfig,
@@ -412,6 +420,7 @@ impl Default for MeridianConfig {
             mcp: McpConfig::default(),
             notifications: NotificationPolicyConfig::default(),
             memory: MemoryConfig::default(),
+            compaction: CompactionConfig::default(),
             proactive: ProactiveConfig::default(),
             skills: SkillsConfig::default(),
             quartermaster: QuartermasterConfig::default(),
@@ -431,6 +440,7 @@ impl MeridianConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.mcp.validate()?;
         self.harness.validate()?;
+        self.compaction.validate()?;
         self.proactive.validate()?;
         self.quartermaster.validate()?;
         self.web.validate()?;
@@ -696,8 +706,29 @@ impl HarnessConfig {
             validate_policy_override("harness.background", bg)?;
         }
         for (role_name, ov) in &self.roles {
-            let _ = HarnessRole::from_str(role_name)?;
+            let role = HarnessRole::from_str(role_name)?;
             validate_policy_override(&format!("harness.roles.{role_name}"), ov)?;
+            if role == HarnessRole::Critic {
+                if let Some(mode) = ov.execution_mode
+                    && mode != HarnessExecutionMode::Strict
+                {
+                    return Err(ConfigError::Invalid(format!(
+                        "harness.roles.critic.execution_mode '{mode}' is forbidden: the independent critic must stay strict and read-only"
+                    )));
+                }
+                if ov.allow_tools.as_deref().is_some_and(|v| !v.is_empty()) {
+                    return Err(ConfigError::Invalid(
+                        "harness.roles.critic.allow_tools must be empty: the independent critic must stay strict and read-only"
+                            .to_string(),
+                    ));
+                }
+                if ov.allow_commands.as_deref().is_some_and(|v| !v.is_empty()) {
+                    return Err(ConfigError::Invalid(
+                        "harness.roles.critic.allow_commands must be empty: the independent critic must stay strict and read-only"
+                            .to_string(),
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -747,6 +778,13 @@ impl HarnessConfig {
         }
         if let Some(role_ov) = self.roles.get(role.as_str()) {
             apply_policy_override(&mut resolved, role_ov);
+        }
+        if role == HarnessRole::Critic {
+            // Hard invariant: the Independent Critic ALWAYS executes in strict read-only mode,
+            // even when `[harness]` or `[harness.background]` is `liberal` or `unsandboxed`.
+            resolved.execution_mode = HarnessExecutionMode::Strict;
+            resolved.allow_tools.clear();
+            resolved.allow_commands.clear();
         }
         resolved
     }
@@ -1045,6 +1083,65 @@ impl Default for MemoryConfig {
     }
 }
 
+/// Optional structured Helium LLM summarization layered on top of Meridian's deterministic
+/// lossless CAS pointer compaction (`[compaction]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionConfig {
+    /// Enable optional structured Helium LLM summarization during compaction.
+    /// Defaults to `false` (off) to preserve zero-cost/zero-latency deterministic heuristic
+    /// compaction unless explicitly opted in. Whenever disabled, unavailable, timed out, or
+    /// returning malformed output, Meridian cleanly falls back to heuristic compaction while
+    /// keeping every verbatim CAS recall pointer attached.
+    #[serde(default)]
+    pub llm_summary_enabled: bool,
+    /// Hard wall-clock timeout in seconds for the Helium summarization step (1..=180, default 25).
+    #[serde(default = "default_compaction_llm_timeout_secs")]
+    pub llm_timeout_secs: u64,
+    /// Maximum characters of compacted span transcript supplied to Helium (1024..=200000, default 48000).
+    #[serde(default = "default_compaction_max_input_chars")]
+    pub max_input_chars: usize,
+}
+
+impl Default for CompactionConfig {
+    fn default() -> Self {
+        Self {
+            llm_summary_enabled: false,
+            llm_timeout_secs: default_compaction_llm_timeout_secs(),
+            max_input_chars: default_compaction_max_input_chars(),
+        }
+    }
+}
+
+impl CompactionConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.llm_timeout_secs == 0 || self.llm_timeout_secs > 180 {
+            return Err(ConfigError::Invalid(format!(
+                "compaction.llm_timeout_secs '{}' must be in 1..=180",
+                self.llm_timeout_secs
+            )));
+        }
+        if self.max_input_chars < 1_024 || self.max_input_chars > 200_000 {
+            return Err(ConfigError::Invalid(format!(
+                "compaction.max_input_chars '{}' must be in 1024..=200000",
+                self.max_input_chars
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn default_compaction_llm_timeout_secs() -> u64 {
+    DEFAULT_COMPACTION_LLM_TIMEOUT_SECS
+}
+
+fn default_compaction_max_input_chars() -> usize {
+    DEFAULT_COMPACTION_MAX_INPUT_CHARS
+}
+
+fn default_auto_title_timeout_secs() -> u64 {
+    DEFAULT_AUTO_TITLE_TIMEOUT_SECS
+}
+
 /// Proactive Cadences, Sentinels & Timing Wheel configuration (docs/DESIGN.md §11).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProactiveConfig {
@@ -1057,14 +1154,23 @@ pub struct ProactiveConfig {
     #[serde(default = "default_true")]
     pub seed_defaults: bool,
     /// Optional `agy` model override for scheduled proactive runs (Atlas cadences & sentinel
-    /// Stage-2 triage), independent of interactive chat's `[harness] agy_model`.
-    /// When unset, scheduled runs inherit `[harness] agy_model`.
+    /// Stage-2 triage), optional compaction summarization, and async thread auto-titling,
+    /// independent of interactive chat's `[harness] agy_model`.
+    /// When unset, proactive runs inherit `[harness] agy_model`.
     #[serde(default)]
     pub agy_model: Option<String>,
-    /// Optional `agy` effort override for scheduled proactive runs (`none|low|medium|high|xhigh|max`).
-    /// When unset, scheduled runs inherit `[harness] agy_effort`.
+    /// Optional `agy` effort override for proactive runs (`none|low|medium|high|xhigh|max`).
+    /// When unset, proactive runs inherit `[harness] agy_effort`.
     #[serde(default)]
     pub agy_effort: Option<String>,
+    /// Enable non-blocking async Helium thread auto-titling after the first user turn on
+    /// untitled / default-titled threads (default: `true`). Silently falls back to the
+    /// 60-char snippet on error/timeout and never overwrites manually renamed titles.
+    #[serde(default = "default_true")]
+    pub auto_title_enabled: bool,
+    /// Hard timeout in seconds for async Helium thread auto-titling (1..=120, default 15).
+    #[serde(default = "default_auto_title_timeout_secs")]
+    pub auto_title_timeout_secs: u64,
 }
 
 impl Default for ProactiveConfig {
@@ -1075,6 +1181,8 @@ impl Default for ProactiveConfig {
             seed_defaults: true,
             agy_model: None,
             agy_effort: None,
+            auto_title_enabled: true,
+            auto_title_timeout_secs: default_auto_title_timeout_secs(),
         }
     }
 }
@@ -1097,6 +1205,12 @@ impl ProactiveConfig {
                     VALID_AGY_EFFORTS.join(", ")
                 )));
             }
+        }
+        if self.auto_title_timeout_secs == 0 || self.auto_title_timeout_secs > 120 {
+            return Err(ConfigError::Invalid(format!(
+                "proactive.auto_title_timeout_secs '{}' must be in 1..=120",
+                self.auto_title_timeout_secs
+            )));
         }
         Ok(())
     }
@@ -2440,5 +2554,109 @@ mod tests {
             ..Default::default()
         };
         assert!(cfg_ctrl.validate().is_err());
+    }
+
+    #[test]
+    fn compaction_and_auto_title_config_defaults_and_validation() {
+        let cfg = MeridianConfig::default();
+        assert!(!cfg.compaction.llm_summary_enabled);
+        assert_eq!(
+            cfg.compaction.llm_timeout_secs,
+            DEFAULT_COMPACTION_LLM_TIMEOUT_SECS
+        );
+        assert_eq!(
+            cfg.compaction.max_input_chars,
+            DEFAULT_COMPACTION_MAX_INPUT_CHARS
+        );
+        assert!(cfg.proactive.auto_title_enabled);
+        assert_eq!(
+            cfg.proactive.auto_title_timeout_secs,
+            DEFAULT_AUTO_TITLE_TIMEOUT_SECS
+        );
+        assert!(cfg.validate().is_ok());
+
+        // Custom valid config
+        let parsed: MeridianConfig = serde_json::from_str(
+            r#"{
+                "compaction": {
+                    "llm_summary_enabled": true,
+                    "llm_timeout_secs": 30,
+                    "max_input_chars": 32000
+                },
+                "proactive": {
+                    "agy_model": "gemini-helium-medium",
+                    "agy_effort": "medium",
+                    "auto_title_enabled": true,
+                    "auto_title_timeout_secs": 12
+                }
+            }"#,
+        )
+        .expect("parse compaction and proactive config");
+        assert!(parsed.compaction.llm_summary_enabled);
+        assert_eq!(parsed.compaction.llm_timeout_secs, 30);
+        assert_eq!(parsed.compaction.max_input_chars, 32_000);
+        assert_eq!(parsed.proactive.auto_title_timeout_secs, 12);
+        assert!(parsed.validate().is_ok());
+
+        // Invalid timeout / input bounds rejected
+        let mut bad_comp = MeridianConfig::default();
+        bad_comp.compaction.llm_timeout_secs = 0;
+        assert!(bad_comp.validate().is_err());
+        bad_comp.compaction.llm_timeout_secs = 181;
+        assert!(bad_comp.validate().is_err());
+        bad_comp.compaction.llm_timeout_secs = 25;
+        bad_comp.compaction.max_input_chars = 512;
+        assert!(bad_comp.validate().is_err());
+
+        let mut bad_title = MeridianConfig::default();
+        bad_title.proactive.auto_title_timeout_secs = 0;
+        assert!(bad_title.validate().is_err());
+        bad_title.proactive.auto_title_timeout_secs = 121;
+        assert!(bad_title.validate().is_err());
+    }
+
+    #[test]
+    fn critic_role_stays_strict_and_read_only_even_when_background_is_unsandboxed() {
+        let mut cfg = HarnessConfig {
+            execution_mode: HarnessExecutionMode::Unsandboxed,
+            allow_tools: vec!["write_file".into()],
+            allow_commands: vec!["cargo test".into()],
+            background: Some(HarnessPolicyOverride {
+                execution_mode: Some(HarnessExecutionMode::Unsandboxed),
+                allow_tools: Some(vec!["edit_file".into()]),
+                allow_commands: Some(vec!["git diff".into()]),
+                deny_commands: Some(vec!["rm -rf /".into()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_ok());
+
+        // Even without an explicit [harness.roles.critic] block, Critic resolves strictly read-only.
+        let critic = cfg.resolve_policy(HarnessRole::Critic);
+        assert_eq!(critic.execution_mode, HarnessExecutionMode::Strict);
+        assert!(critic.allow_tools.is_empty());
+        assert!(critic.allow_commands.is_empty());
+        assert!(critic.deny_commands.contains(&"rm -rf /".to_string()));
+
+        // Explicitly weakening [harness.roles.critic] must be rejected at config validation.
+        cfg.roles.insert(
+            "critic".into(),
+            HarnessPolicyOverride {
+                execution_mode: Some(HarnessExecutionMode::Liberal),
+                ..Default::default()
+            },
+        );
+        assert!(cfg.validate().is_err());
+
+        cfg.roles.insert(
+            "critic".into(),
+            HarnessPolicyOverride {
+                execution_mode: Some(HarnessExecutionMode::Strict),
+                allow_commands: Some(vec!["git status".into()]),
+                ..Default::default()
+            },
+        );
+        assert!(cfg.validate().is_err());
     }
 }

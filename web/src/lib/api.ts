@@ -128,6 +128,17 @@ export async function getThreadDetail(threadId: string): Promise<ThreadDetailRes
   return apiFetch<ThreadDetailResponse>(`/api/v1/threads/${encodeURIComponent(threadId)}`);
 }
 
+export async function renameThread(threadId: string, title: string): Promise<ThreadSummary> {
+  const data = await apiFetch<{ thread: ThreadSummary }>(
+    `/api/v1/threads/${encodeURIComponent(threadId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ title }),
+    },
+  );
+  return data.thread;
+}
+
 export async function archiveThread(threadId: string): Promise<void> {
   await apiFetch<{ ok: boolean }>(`/api/v1/threads/${encodeURIComponent(threadId)}`, {
     method: 'DELETE',
