@@ -1104,6 +1104,7 @@ mod tests {
             system_prompt: "sys".into(),
             compiled_prompt: "compiled".into(),
             user_message: "hello".into(),
+            attachments: Vec::new(),
             external_conversation_id: None,
             model_override: None,
             timeout_secs: 30,

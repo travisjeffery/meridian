@@ -1097,7 +1097,7 @@ impl Kernel {
                 harness_override,
                 context,
             } => {
-                if text.trim().is_empty() {
+                if text.trim().is_empty() && attachment_hashes.is_empty() {
                     return Err(KernelError::InvalidInput(
                         "user message text cannot be empty".to_string(),
                     ));

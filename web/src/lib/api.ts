@@ -13,6 +13,7 @@ import type {
   McpHealthResponse,
   McpServerStatus,
   McpToolInfo,
+  MediaAttachment,
   MemoryClaim,
   MemoryGraphSnapshot,
   MemoryProposal,
@@ -130,17 +131,141 @@ export async function sendMessage(
   threadId: string,
   text: string,
   harnessOverride?: HarnessKind,
+  mediaIds?: string[],
 ): Promise<{ turn_id: string }> {
+  const payload: Record<string, unknown> = {
+    text,
+    harness_override: harnessOverride,
+  };
+  if (mediaIds && mediaIds.length > 0) {
+    payload.media_ids = mediaIds;
+  }
   return apiFetch<{ turn_id: string }>(
     `/api/v1/threads/${encodeURIComponent(threadId)}/messages`,
     {
       method: 'POST',
-      body: JSON.stringify({
-        text,
-        harness_override: harnessOverride,
-      }),
+      body: JSON.stringify(payload),
     },
   );
+}
+
+// =============================================================================
+// Media Attachments, Voice Memos (STT) & Speech Synthesis (TTS)
+// =============================================================================
+
+export async function uploadMedia(
+  file: File | Blob,
+  opts?: { threadId?: string | null; filename?: string },
+): Promise<MediaAttachment> {
+  const form = new FormData();
+  const filename =
+    opts?.filename ?? (file instanceof File && file.name ? file.name : 'upload.bin');
+  form.append('file', file, filename);
+  if (opts?.threadId) {
+    form.append('thread_id', opts.threadId);
+  }
+  const headers = new Headers();
+  if (csrfToken) {
+    headers.set('X-Meridian-CSRF', csrfToken);
+  }
+  const res = await fetch('/api/v1/media/upload', {
+    method: 'POST',
+    headers,
+    body: form,
+    credentials: 'same-origin',
+  });
+  let body: Record<string, unknown> | null = null;
+  try {
+    body = (await res.json()) as Record<string, unknown>;
+  } catch {
+    body = null;
+  }
+  if (!res.ok) {
+    const msg =
+      (typeof body?.detail === 'string' && body.detail) ||
+      (typeof body?.error === 'string' && body.error) ||
+      `Upload failed (HTTP ${res.status})`;
+    throw new ApiError(msg, res.status, body);
+  }
+  return body as unknown as MediaAttachment;
+}
+
+export async function uploadVoiceMemo(
+  blob: Blob,
+  opts?: { threadId?: string | null; durationMs?: number; filename?: string },
+): Promise<MediaAttachment> {
+  const form = new FormData();
+  const ext = blob.type.includes('mp4')
+    ? 'm4a'
+    : blob.type.includes('ogg')
+      ? 'ogg'
+      : blob.type.includes('wav')
+        ? 'wav'
+        : 'webm';
+  const filename = opts?.filename ?? `voice-memo.${ext}`;
+  form.append('file', blob, filename);
+  if (opts?.threadId) {
+    form.append('thread_id', opts.threadId);
+  }
+  if (typeof opts?.durationMs === 'number' && Number.isFinite(opts.durationMs)) {
+    form.append('duration_ms', String(Math.max(0, Math.round(opts.durationMs))));
+  }
+  const headers = new Headers();
+  if (csrfToken) {
+    headers.set('X-Meridian-CSRF', csrfToken);
+  }
+  const res = await fetch('/api/v1/media/voice', {
+    method: 'POST',
+    headers,
+    body: form,
+    credentials: 'same-origin',
+  });
+  let body: Record<string, unknown> | null = null;
+  try {
+    body = (await res.json()) as Record<string, unknown>;
+  } catch {
+    body = null;
+  }
+  // If STT returned 503 while still persisting and returning media_id + url, treat as degraded success
+  if (!res.ok && !(res.status === 503 && body && typeof body.media_id === 'string')) {
+    const msg =
+      (typeof body?.detail === 'string' && body.detail) ||
+      (typeof body?.error === 'string' && body.error) ||
+      `Voice upload failed (HTTP ${res.status})`;
+    throw new ApiError(msg, res.status, body);
+  }
+  return body as unknown as MediaAttachment;
+}
+
+export async function synthesizeTts(payload: {
+  message_id?: string;
+  text?: string;
+  voice?: string;
+}): Promise<MediaAttachment> {
+  const headers = new Headers({ 'Content-Type': 'application/json' });
+  if (csrfToken) {
+    headers.set('X-Meridian-CSRF', csrfToken);
+  }
+  const res = await fetch('/api/v1/media/tts', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+    credentials: 'same-origin',
+  });
+  let body: Record<string, unknown> | null = null;
+  try {
+    body = (await res.json()) as Record<string, unknown>;
+  } catch {
+    body = null;
+  }
+  if (!res.ok) {
+    const msg =
+      (typeof body?.detail === 'string' && body.detail) ||
+      (typeof body?.error === 'string' && body.error) ||
+      `TTS failed (HTTP ${res.status})`;
+    throw new ApiError(msg, res.status, body);
+  }
+  return body as unknown as MediaAttachment;
 }
 
 export async function stopTurn(threadId: string): Promise<void> {

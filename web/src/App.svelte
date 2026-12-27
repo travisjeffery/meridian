@@ -22,6 +22,9 @@
     steerTurn,
     stopTurn,
     subscribeEventStream,
+    synthesizeTts,
+    uploadMedia,
+    uploadVoiceMemo,
   } from './lib/api';
   import { renderMarkdown } from './lib/markdown';
   import { isQmSlashCommand, parseQmSlashCommand } from './lib/qm';
@@ -35,6 +38,7 @@
     HarnessKind,
     HealthResponse,
     KvCacheTelemetry,
+    MediaAttachment,
     NotificationRecord,
     OutboxIntentRecord,
     ProvenanceSlice,
@@ -51,6 +55,7 @@
   import ArtifactFrame from './components/ArtifactFrame.svelte';
   import AtlasView from './components/AtlasView.svelte';
   import FeedbackBar from './components/FeedbackBar.svelte';
+  import ImageLightbox from './components/ImageLightbox.svelte';
   import InboxView from './components/InboxView.svelte';
   import InspectorDrawer from './components/InspectorDrawer.svelte';
   import McpDrawer from './components/McpDrawer.svelte';
@@ -120,6 +125,55 @@
 
   let scrollEl: HTMLElement | undefined = $state();
   let textareaEl: HTMLTextAreaElement | undefined = $state();
+  let photoInputEl: HTMLInputElement | undefined = $state();
+
+  // Photo attachments + inbound voice recording + outbound TTS state
+  interface PendingAttachment {
+    localId: string;
+    kind: 'image' | 'audio_in';
+    name: string;
+    previewUrl: string;
+    status: 'uploading' | 'ready' | 'error';
+    error?: string;
+    media?: MediaAttachment;
+  }
+
+  const VOICE_REPLY_STORAGE_KEY = 'meridian.voiceReply';
+  let pendingAttachments = $state<PendingAttachment[]>([]);
+  let dragOverActive = $state(false);
+  let dragDepth = 0;
+  let lightboxSrc = $state<string | null>(null);
+  let lightboxAlt = $state('Attached photo preview');
+
+  let isRecording = $state(false);
+  let voiceUploading = $state(false);
+  let recordingSeconds = $state(0);
+  let recordingTimerId: ReturnType<typeof setInterval> | null = null;
+  let recordingStartedAtMs = 0;
+  let mediaRecorder: MediaRecorder | null = null;
+  let mediaStream: MediaStream | null = null;
+  let recordedChunks: Blob[] = [];
+  let recordingCancelled = false;
+
+  let voiceReplyEnabled = $state(false);
+  let voiceReplyTurns = new Set<string>();
+  let autoSpokenMessages = new Set<string>();
+  let ttsLoadingByMsg = $state<Record<string, boolean>>({});
+  let ttsErrorByMsg = $state<Record<string, string>>({});
+  let ttsAudioByMsg = $state<Record<string, MediaAttachment>>({});
+
+  const readyPendingAttachments = $derived(
+    pendingAttachments.filter((a) => a.status === 'ready' && Boolean(a.media)),
+  );
+  const hasUploadingAttachments = $derived(
+    pendingAttachments.some((a) => a.status === 'uploading') || voiceUploading,
+  );
+  const canSendComposer = $derived(
+    !sending &&
+      !hasUploadingAttachments &&
+      !isRecording &&
+      (composerText.trim().length > 0 || readyPendingAttachments.length > 0),
+  );
 
   const activeThread = $derived(threads.find((t) => t.thread_id === activeThreadId) ?? null);
   const isTurnRunning = $derived(
@@ -433,15 +487,429 @@
     }
   }
 
+  function formatDuration(secsOrMs: number, isMs = false): string {
+    const totalSecs = Math.max(0, Math.floor(isMs ? secsOrMs / 1000 : secsOrMs));
+    const mins = Math.floor(totalSecs / 60);
+    const secs = totalSecs % 60;
+    return `${mins}:${String(secs).padStart(2, '0')}`;
+  }
+
+  function toggleVoiceReply() {
+    voiceReplyEnabled = !voiceReplyEnabled;
+    try {
+      window.localStorage.setItem(VOICE_REPLY_STORAGE_KEY, voiceReplyEnabled ? '1' : '0');
+    } catch {
+      // ignore storage quota/privacy failures
+    }
+  }
+
+  const imagesByMsg = $derived.by(() => {
+    const map = new Map<string, MediaAttachment[]>();
+    for (const msg of messages) {
+      const imgs = (msg.attachments ?? []).filter((a) => a.kind === 'image');
+      if (imgs.length > 0) map.set(msg.message_id, imgs);
+    }
+    return map;
+  });
+
+  const audiosByMsg = $derived.by(() => {
+    const map = new Map<string, MediaAttachment[]>();
+    for (const msg of messages) {
+      const list: MediaAttachment[] = [];
+      const seen = new Set<string>();
+      for (const att of msg.attachments ?? []) {
+        if (att.kind === 'audio_in' || att.kind === 'audio_out') {
+          seen.add(att.media_id);
+          list.push(att);
+        }
+      }
+      const localTts = ttsAudioByMsg[msg.message_id];
+      if (localTts && !seen.has(localTts.media_id)) {
+        list.push(localTts);
+      }
+      if (list.length > 0) map.set(msg.message_id, list);
+    }
+    return map;
+  });
+
+  function openLightbox(src: string, alt = 'Attachment preview') {
+    lightboxSrc = src;
+    lightboxAlt = alt;
+  }
+
+  function closeLightbox() {
+    lightboxSrc = null;
+  }
+
+  function clearPendingAttachments() {
+    for (const item of pendingAttachments) {
+      if (item.previewUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(item.previewUrl);
+      }
+    }
+    pendingAttachments = [];
+  }
+
+  function removePendingAttachment(localId: string) {
+    const found = pendingAttachments.find((a) => a.localId === localId);
+    if (found?.previewUrl.startsWith('blob:')) {
+      URL.revokeObjectURL(found.previewUrl);
+    }
+    pendingAttachments = pendingAttachments.filter((a) => a.localId !== localId);
+  }
+
+  async function uploadImageFiles(fileList: File[] | FileList) {
+    const files = Array.from(fileList);
+    const imageFiles = files.filter((f) => f.type.startsWith('image/'));
+    if (imageFiles.length === 0) {
+      if (files.length > 0) {
+        bannerError = 'Only image files (PNG, JPEG, WebP, GIF) can be attached as photos.';
+      }
+      return;
+    }
+    bannerError = null;
+    for (const file of imageFiles) {
+      const localId = `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const previewUrl = URL.createObjectURL(file);
+      pendingAttachments = [
+        ...pendingAttachments,
+        {
+          localId,
+          kind: 'image',
+          name: file.name || 'photo',
+          previewUrl,
+          status: 'uploading',
+        },
+      ];
+      try {
+        const uploaded = await uploadMedia(file, { threadId: activeThreadId });
+        pendingAttachments = pendingAttachments.map((item) =>
+          item.localId === localId
+            ? { ...item, status: 'ready', media: uploaded }
+            : item,
+        );
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        pendingAttachments = pendingAttachments.map((item) =>
+          item.localId === localId
+            ? { ...item, status: 'error', error: msg }
+            : item,
+        );
+      }
+    }
+  }
+
+  function handlePhotoInputChange(ev: Event) {
+    const input = ev.currentTarget as HTMLInputElement;
+    if (input.files && input.files.length > 0) {
+      void uploadImageFiles(input.files);
+    }
+    input.value = '';
+  }
+
+  function handleComposerPaste(ev: ClipboardEvent) {
+    const dt = ev.clipboardData;
+    if (!dt) return;
+    const files: File[] = [];
+    if (dt.items) {
+      for (const item of Array.from(dt.items)) {
+        if (item.kind === 'file' && item.type.startsWith('image/')) {
+          const f = item.getAsFile();
+          if (f) files.push(f);
+        }
+      }
+    }
+    if (files.length === 0 && dt.files) {
+      for (const f of Array.from(dt.files)) {
+        if (f.type.startsWith('image/')) files.push(f);
+      }
+    }
+    if (files.length > 0) {
+      ev.preventDefault();
+      void uploadImageFiles(files);
+    }
+  }
+
+  function handleDragEnter(ev: DragEvent) {
+    if (activeTab !== 'chat') return;
+    if (ev.dataTransfer?.types?.includes('Files')) {
+      ev.preventDefault();
+      dragDepth += 1;
+      dragOverActive = true;
+    }
+  }
+
+  function handleDragOver(ev: DragEvent) {
+    if (activeTab !== 'chat') return;
+    if (ev.dataTransfer?.types?.includes('Files')) {
+      ev.preventDefault();
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy';
+      dragOverActive = true;
+    }
+  }
+
+  function handleDragLeave(ev: DragEvent) {
+    if (activeTab !== 'chat') return;
+    if (ev.dataTransfer?.types?.includes('Files')) {
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) dragOverActive = false;
+    }
+  }
+
+  function handleDrop(ev: DragEvent) {
+    if (activeTab !== 'chat') return;
+    ev.preventDefault();
+    dragDepth = 0;
+    dragOverActive = false;
+    const files = ev.dataTransfer?.files;
+    if (files && files.length > 0) {
+      void uploadImageFiles(files);
+    }
+  }
+
+  function negotiateRecorderMimeType(): string | undefined {
+    if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
+      return undefined;
+    }
+    const preferred = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'];
+    for (const candidate of preferred) {
+      try {
+        if (MediaRecorder.isTypeSupported(candidate)) {
+          return candidate;
+        }
+      } catch {
+        // continue
+      }
+    }
+    return undefined;
+  }
+
+  function releaseMicrophoneTracks() {
+    if (recordingTimerId !== null) {
+      clearInterval(recordingTimerId);
+      recordingTimerId = null;
+    }
+    if (mediaStream) {
+      for (const track of mediaStream.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // ignore
+        }
+      }
+      mediaStream = null;
+    }
+  }
+
+  async function startVoiceRecording() {
+    if (isRecording || voiceUploading) return;
+    bannerError = null;
+    if (!window.isSecureContext) {
+      bannerError =
+        'Microphone recording requires HTTPS (or localhost). Open Meridian over your HTTPS tailnet URL to record voice memos.';
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      bannerError = 'Voice recording (MediaRecorder / getUserMedia) is not supported in this browser.';
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStream = stream;
+      const negotiatedMime = negotiateRecorderMimeType();
+      const recorder = negotiatedMime
+        ? new MediaRecorder(stream, { mimeType: negotiatedMime })
+        : new MediaRecorder(stream);
+
+      mediaRecorder = recorder;
+      recordedChunks = [];
+      recordingCancelled = false;
+      recordingSeconds = 0;
+      recordingStartedAtMs = Date.now();
+      isRecording = true;
+
+      recorder.ondataavailable = (ev: BlobEvent) => {
+        if (ev.data && ev.data.size > 0) {
+          recordedChunks.push(ev.data);
+        }
+      };
+
+      recorder.onerror = () => {
+        isRecording = false;
+        releaseMicrophoneTracks();
+        bannerError = 'Audio recorder encountered an error.';
+      };
+
+      recorder.onstop = () => {
+        const cancelled = recordingCancelled;
+        const chunks = recordedChunks;
+        const mimeType = recorder.mimeType || negotiatedMime || 'audio/webm';
+        const elapsedMs = Math.max(100, Date.now() - recordingStartedAtMs);
+        mediaRecorder = null;
+        recordedChunks = [];
+        isRecording = false;
+        releaseMicrophoneTracks();
+
+        if (cancelled) return;
+        const blob = new Blob(chunks, { type: mimeType });
+        if (blob.size === 0) {
+          bannerError = 'Recorded voice memo was empty.';
+          return;
+        }
+        void handleVoiceMemoUploaded(blob, elapsedMs);
+      };
+
+      recordingTimerId = setInterval(() => {
+        recordingSeconds += 1;
+      }, 1000);
+
+      recorder.start();
+    } catch (e) {
+      releaseMicrophoneTracks();
+      isRecording = false;
+      const errMsg = e instanceof Error ? e.message : String(e);
+      bannerError = `Microphone access denied or unavailable: ${errMsg}`;
+    }
+  }
+
+  function cancelVoiceRecording() {
+    recordingCancelled = true;
+    if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+      try {
+        mediaRecorder.stop();
+      } catch {
+        releaseMicrophoneTracks();
+        isRecording = false;
+      }
+    } else {
+      releaseMicrophoneTracks();
+      isRecording = false;
+    }
+    recordingSeconds = 0;
+  }
+
+  function stopVoiceRecording() {
+    recordingCancelled = false;
+    if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+      mediaRecorder.stop();
+    } else {
+      releaseMicrophoneTracks();
+      isRecording = false;
+    }
+  }
+
+  async function handleVoiceMemoUploaded(blob: Blob, durationMs: number) {
+    voiceUploading = true;
+    bannerError = null;
+    try {
+      const uploaded = await uploadVoiceMemo(blob, {
+        threadId: activeThreadId,
+        durationMs,
+      });
+
+      const transcript = uploaded.transcript?.trim() ?? '';
+      if (uploaded.transcript_status === 'ok' && transcript.length > 0 && !isTurnRunning) {
+        let tid = activeThreadId;
+        if (!tid) {
+          const created = await createThread('New conversation', selectedHarness);
+          threads = [created, ...threads];
+          tid = created.thread_id;
+          activeThreadId = tid;
+        }
+        const mediaIds = [
+          ...readyPendingAttachments.map((a) => a.media!.media_id),
+          uploaded.media_id,
+        ];
+        clearPendingAttachments();
+        streamingText = '';
+        streamingThinking = '';
+        const res = await sendMessage(tid, transcript, selectedHarness, mediaIds);
+        if (voiceReplyEnabled) {
+          voiceReplyTurns.add(res.turn_id);
+        }
+        streamingTurnId = res.turn_id;
+        await selectThread(tid);
+        streamingTurnId = res.turn_id;
+        scrollToBottom(true);
+      } else {
+        // Transcription unavailable/failed: keep stored playable clip attached so user can
+        // review/play it, type accompanying text, or send immediately as "[voice memo]".
+        const reason =
+          uploaded.detail ??
+          uploaded.transcript_error ??
+          'Transcript unavailable; you can type text or send the voice memo as-is.';
+        const localId = `voice-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        pendingAttachments = [
+          ...pendingAttachments,
+          {
+            localId,
+            kind: 'audio_in',
+            name: 'Voice memo',
+            previewUrl: uploaded.url,
+            status: 'ready',
+            error: reason,
+            media: uploaded,
+          },
+        ];
+      }
+    } catch (e) {
+      bannerError = e instanceof Error ? e.message : String(e);
+    } finally {
+      voiceUploading = false;
+    }
+  }
+
+  async function requestTtsForMessage(msg: ChatMessage) {
+    if (ttsLoadingByMsg[msg.message_id]) return;
+    ttsLoadingByMsg = { ...ttsLoadingByMsg, [msg.message_id]: true };
+    const nextErrs = { ...ttsErrorByMsg };
+    delete nextErrs[msg.message_id];
+    ttsErrorByMsg = nextErrs;
+    try {
+      const clip = await synthesizeTts({ message_id: msg.message_id });
+      ttsAudioByMsg = { ...ttsAudioByMsg, [msg.message_id]: clip };
+      messages = messages.map((m) => {
+        if (m.message_id !== msg.message_id) return m;
+        const existing = m.attachments ?? [];
+        if (existing.some((a) => a.media_id === clip.media_id)) return m;
+        return { ...m, attachments: [...existing, clip] };
+      });
+    } catch (e) {
+      const errMsg = e instanceof Error ? e.message : String(e);
+      ttsErrorByMsg = { ...ttsErrorByMsg, [msg.message_id]: errMsg };
+    } finally {
+      ttsLoadingByMsg = { ...ttsLoadingByMsg, [msg.message_id]: false };
+    }
+  }
+
   async function handleSubmit() {
-    const text = composerText.trim();
-    if (!text || sending) return;
+    const rawText = composerText.trim();
+    const ready = readyPendingAttachments;
+    if ((!rawText && ready.length === 0) || sending || hasUploadingAttachments) return;
 
     bannerError = null;
 
     // If a turn is running, Enter / submit performs a live Soft Steer
     if (isTurnRunning && activeThreadId) {
       await handleLiveSteer(false);
+      return;
+    }
+
+    // Optional `/voice <prompt>` prefix forces an outbound TTS voice reply for this turn
+    let wantVoiceForTurn = voiceReplyEnabled;
+    let text = rawText;
+    if (text === '/voice' || text.startsWith('/voice ')) {
+      wantVoiceForTurn = true;
+      text = text.slice(6).trim();
+    }
+
+    // If user sends a voice memo clip without typed text or transcript, supply "[voice memo]"
+    const hasImage = ready.some((a) => a.kind === 'image');
+    const hasAudio = ready.some((a) => a.kind === 'audio_in');
+    if (!text && hasAudio && !hasImage) {
+      text = '[voice memo]';
+    }
+    if (!text && !hasImage && !hasAudio) {
       return;
     }
 
@@ -456,7 +924,7 @@
       }
 
       // Built-in `/mcp <server> <tool> [json]` shortcut (R2 executes, W2 stages Inbox draft)
-      if (text.startsWith('/mcp ')) {
+      if (ready.length === 0 && text.startsWith('/mcp ')) {
         const parts = text.slice(5).trim().split(/\s+/);
         const server = parts[0] ?? '';
         const tool = parts[1] ?? '';
@@ -483,7 +951,7 @@
       }
 
       // Built-in `/qm <catchup|tasks|task|dispatch> [options]` controlled Quartermaster bridge shortcut
-      if (isQmSlashCommand(text)) {
+      if (ready.length === 0 && isQmSlashCommand(text)) {
         const parsed = parseQmSlashCommand(text);
         if (!parsed.ok) {
           bannerError = parsed.error;
@@ -525,12 +993,17 @@
         return;
       }
 
+      const mediaIds = ready.map((a) => a.media!.media_id);
       composerText = '';
+      clearPendingAttachments();
       autoResizeTextarea();
       streamingText = '';
       streamingThinking = '';
 
-      const res = await sendMessage(tid, text, selectedHarness);
+      const res = await sendMessage(tid, text, selectedHarness, mediaIds);
+      if (wantVoiceForTurn) {
+        voiceReplyTurns.add(res.turn_id);
+      }
       streamingTurnId = res.turn_id;
       await selectThread(tid);
       streamingTurnId = res.turn_id;
@@ -608,6 +1081,14 @@
           if (msg.role === 'assistant') {
             streamingText = '';
             streamingThinking = '';
+            const shouldAutoSpeak =
+              (voiceReplyEnabled || voiceReplyTurns.has(msg.turn_id)) &&
+              !autoSpokenMessages.has(msg.message_id);
+            if (shouldAutoSpeak) {
+              autoSpokenMessages.add(msg.message_id);
+              voiceReplyTurns.delete(msg.turn_id);
+              void requestTtsForMessage(msg);
+            }
           }
           scrollToBottom();
         }
@@ -760,6 +1241,12 @@
     const cleanupViewport = mountIosViewportEngine();
     let streamHandle: { close: () => void } | null = null;
 
+    try {
+      voiceReplyEnabled = window.localStorage.getItem(VOICE_REPLY_STORAGE_KEY) === '1';
+    } catch {
+      voiceReplyEnabled = false;
+    }
+
     // Initial deep-link routing (/inbox, /inbox/approval/<id>, /work)
     navigateToRoute(window.location.pathname, false);
 
@@ -828,6 +1315,8 @@
 
     return () => {
       cleanupViewport();
+      releaseMicrophoneTracks();
+      clearPendingAttachments();
       streamHandle?.close();
       window.removeEventListener('popstate', onPopState);
       window.removeEventListener('keydown', onEscape);
@@ -984,7 +1473,24 @@
   </aside>
 
   <!-- Main Workspace Column -->
-  <div class="chat-column">
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div
+    class="chat-column relative {dragOverActive ? 'ring-2 ring-inset ring-teal-400/70' : ''}"
+    ondragenter={handleDragEnter}
+    ondragover={handleDragOver}
+    ondragleave={handleDragLeave}
+    ondrop={handleDrop}
+  >
+    {#if dragOverActive && activeTab === 'chat'}
+      <div
+        data-testid="drop-zone-overlay"
+        class="pointer-events-none absolute inset-2 z-30 flex items-center justify-center rounded-2xl border-2 border-dashed border-teal-400/80 bg-teal-950/70 backdrop-blur-xs"
+      >
+        <div class="rounded-xl border border-teal-400/40 bg-[#0d1118]/90 px-4 py-2 text-sm font-semibold text-teal-200">
+          Drop photo(s) to attach
+        </div>
+      </div>
+    {/if}
     <header class="app-header" data-testid="app-header">
       <button
         type="button"
@@ -1250,9 +1756,59 @@
             {#if msg.role === 'user'}
               <div class="flex justify-end">
                 <div
-                  class="max-w-[88%] rounded-2xl rounded-br-md border border-teal-500/25 bg-teal-500/12 px-3.5 py-2.5 text-[15px] leading-relaxed text-slate-100 break-words whitespace-pre-wrap"
+                  class="max-w-[88%] space-y-2 rounded-2xl rounded-br-md border border-teal-500/25 bg-teal-500/12 px-3.5 py-2.5 text-[15px] leading-relaxed text-slate-100 break-words"
                 >
-                  {msg.content_text}
+                  {#if (imagesByMsg.get(msg.message_id) ?? []).length > 0}
+                    <div class="flex flex-wrap gap-2" data-testid="message-image-grid">
+                      {#each imagesByMsg.get(msg.message_id) ?? [] as img (img.media_id)}
+                        <button
+                          type="button"
+                          data-testid="message-image-btn"
+                          class="overflow-hidden rounded-xl border border-teal-400/30 bg-black/30 transition hover:border-teal-300/80"
+                          aria-label="Expand attached image"
+                          onclick={() => openLightbox(img.url, 'User attachment')}
+                        >
+                          <img
+                            src={img.url}
+                            alt="User attachment"
+                            loading="lazy"
+                            class="max-h-48 max-w-[220px] object-cover"
+                          />
+                        </button>
+                      {/each}
+                    </div>
+                  {/if}
+                  {#if (audiosByMsg.get(msg.message_id) ?? []).length > 0}
+                    <div class="space-y-1.5" data-testid="user-audio-list">
+                      {#each audiosByMsg.get(msg.message_id) ?? [] as aud (aud.media_id)}
+                        <div class="rounded-xl border border-teal-500/30 bg-black/25 p-2 space-y-1">
+                          <audio
+                            controls
+                            preload="metadata"
+                            src={aud.url}
+                            data-testid="message-audio-player"
+                            class="h-9 w-full max-w-[260px]"
+                          ></audio>
+                          <div class="flex flex-wrap items-center gap-2 text-[11px] text-slate-300">
+                            <span>Voice memo</span>
+                            {#if typeof aud.duration_ms === 'number' && aud.duration_ms > 0}
+                              <span class="font-mono text-slate-400">
+                                {formatDuration(aud.duration_ms, true)}
+                              </span>
+                            {/if}
+                            {#if aud.transcript_status === 'unavailable' || aud.transcript_status === 'failed'}
+                              <span class="text-amber-300" data-testid="transcript-unavailable-note">
+                                Transcript unavailable{#if aud.transcript_error || aud.detail}: {aud.transcript_error || aud.detail}{/if}
+                              </span>
+                            {/if}
+                          </div>
+                        </div>
+                      {/each}
+                    </div>
+                  {/if}
+                  {#if msg.content_text}
+                    <div class="whitespace-pre-wrap">{msg.content_text}</div>
+                  {/if}
                 </div>
               </div>
             {:else}
@@ -1264,16 +1820,82 @@
                     {/each}
                   </div>
                 {/if}
+                {#if (imagesByMsg.get(msg.message_id) ?? []).length > 0}
+                  <div class="flex flex-wrap gap-2" data-testid="assistant-image-grid">
+                    {#each imagesByMsg.get(msg.message_id) ?? [] as img (img.media_id)}
+                      <button
+                        type="button"
+                        data-testid="message-image-btn"
+                        class="overflow-hidden rounded-xl border border-slate-700/80 bg-black/30 transition hover:border-teal-400/70"
+                        aria-label="Expand attached image"
+                        onclick={() => openLightbox(img.url, 'Assistant attachment')}
+                      >
+                        <img
+                          src={img.url}
+                          alt="Assistant attachment"
+                          loading="lazy"
+                          class="max-h-56 max-w-[260px] object-cover"
+                        />
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
                 <div class="prose">
                   {@html renderMarkdown(msg.content_text)}
                 </div>
-                <div class="flex items-center gap-2 text-[11px] text-slate-500">
+                {#if (audiosByMsg.get(msg.message_id) ?? []).length > 0}
+                  <div class="space-y-1.5 pt-1" data-testid="assistant-audio-list">
+                    {#each audiosByMsg.get(msg.message_id) ?? [] as aud (aud.media_id)}
+                      <div class="inline-flex max-w-full flex-col gap-1 rounded-xl border border-teal-500/30 bg-[#10151f] px-3 py-2">
+                        <div class="flex items-center gap-2 text-[11px] font-medium text-teal-200">
+                          <span>Voice reply</span>
+                          {#if typeof aud.duration_ms === 'number' && aud.duration_ms > 0}
+                            <span class="font-mono text-slate-400">
+                              {formatDuration(aud.duration_ms, true)}
+                            </span>
+                          {/if}
+                        </div>
+                        <audio
+                          controls
+                          preload="metadata"
+                          src={aud.url}
+                          data-testid="assistant-audio-player"
+                          class="h-9 w-64 max-w-full"
+                        ></audio>
+                      </div>
+                    {/each}
+                  </div>
+                {/if}
+                {#if ttsErrorByMsg[msg.message_id]}
+                  <div
+                    data-testid="tts-inline-error"
+                    role="alert"
+                    class="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-200 break-words"
+                  >
+                    Voice reply unavailable: {ttsErrorByMsg[msg.message_id]}
+                  </div>
+                {/if}
+                <div class="flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
                   {#if msg.model}
                     <span class="font-mono">{msg.model}</span>
                   {/if}
                   {#if msg.harness_kind}
                     <span>· {harnessLabel(msg.harness_kind)}</span>
                   {/if}
+                  <button
+                    type="button"
+                    data-testid="speak-message-btn"
+                    disabled={Boolean(ttsLoadingByMsg[msg.message_id])}
+                    class="touch-target rounded-xl border border-slate-700/80 bg-slate-900/70 px-2.5 text-xs font-medium text-teal-200 transition hover:border-teal-400/60 disabled:opacity-50"
+                    aria-label="Play or speak this response"
+                    onclick={() => void requestTtsForMessage(msg)}
+                  >
+                    {#if ttsLoadingByMsg[msg.message_id]}
+                      Speaking…
+                    {:else}
+                      Play / Speak
+                    {/if}
+                  </button>
                 </div>
                 <FeedbackBar
                   targetId={msg.message_id}
@@ -1408,67 +2030,217 @@
     <div class="bottom-dock">
       {#if activeTab === 'chat'}
         <footer class="composer-bar" data-testid="composer-bar">
-          <form
-            class="mx-auto flex w-full max-w-3xl items-end gap-2"
-            onsubmit={(ev) => {
-              ev.preventDefault();
-              void handleSubmit();
-            }}
-          >
-            <textarea
-              bind:this={textareaEl}
-              bind:value={composerText}
-              oninput={autoResizeTextarea}
-              onkeydown={handleKeydown}
-              rows="1"
-              placeholder={isTurnRunning
-                ? 'Live steer or preempt running turn...'
-                : 'Message Meridian...'}
-              aria-label="Message Meridian"
-              data-testid="composer-input"
-              class="composer-input min-w-0 flex-1 resize-none rounded-2xl border border-slate-700/80 bg-[#121721] px-3.5 py-2.5 text-slate-100 placeholder-slate-400 focus:border-teal-400/70 focus:outline-none"
-            ></textarea>
+          <!-- File input intentionally omits `capture` so iPhone Safari offers Photo Library, Take Photo, and Choose File -->
+          <input
+            bind:this={photoInputEl}
+            type="file"
+            accept="image/*"
+            multiple
+            class="hidden"
+            data-testid="photo-file-input"
+            onchange={handlePhotoInputChange}
+          />
 
-            {#if isTurnRunning}
-              {#if composerText.trim()}
+          <div class="mx-auto flex w-full max-w-3xl flex-col gap-1.5">
+            {#if pendingAttachments.length > 0}
+              <div
+                data-testid="pending-attachments"
+                class="flex flex-wrap items-center gap-2 pb-0.5"
+              >
+                {#each pendingAttachments as att (att.localId)}
+                  <div
+                    data-testid="attachment-chip"
+                    class="flex max-w-full items-center gap-2 rounded-xl border px-2 py-1 text-xs {att.status === 'error'
+                      ? 'border-rose-500/50 bg-rose-500/10 text-rose-200'
+                      : 'border-slate-700/80 bg-[#121721] text-slate-200'}"
+                  >
+                    {#if att.kind === 'image'}
+                      <img
+                        src={att.previewUrl}
+                        alt={att.name}
+                        class="h-10 w-10 shrink-0 rounded-lg object-cover"
+                      />
+                      <div class="min-w-0 max-w-[140px]">
+                        <div class="truncate font-medium">{att.name}</div>
+                        {#if att.status === 'uploading'}
+                          <div class="text-[10px] text-teal-300" data-testid="attachment-uploading">
+                            Uploading…
+                          </div>
+                        {:else if att.status === 'error'}
+                          <div class="truncate text-[10px] text-rose-300" data-testid="attachment-error">
+                            {att.error ?? 'Upload failed'}
+                          </div>
+                        {:else}
+                          <div class="text-[10px] text-slate-400">Ready</div>
+                        {/if}
+                      </div>
+                    {:else}
+                      <div class="min-w-0 max-w-[230px] space-y-1">
+                        <audio
+                          controls
+                          preload="metadata"
+                          src={att.previewUrl}
+                          data-testid="pending-voice-player"
+                          class="h-8 w-full max-w-[220px]"
+                        ></audio>
+                        {#if att.error}
+                          <div
+                            class="text-[10px] text-amber-300 break-words"
+                            data-testid="pending-transcript-unavailable"
+                          >
+                            Transcript unavailable: {att.error}
+                          </div>
+                        {/if}
+                      </div>
+                    {/if}
+                    <button
+                      type="button"
+                      data-testid="attachment-chip-remove"
+                      class="touch-target shrink-0 rounded-lg px-2 text-xs text-slate-400 hover:text-rose-300"
+                      aria-label="Remove attachment"
+                      onclick={() => removePendingAttachment(att.localId)}
+                    >
+                      ✕
+                    </button>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+
+            {#if isRecording}
+              <div
+                data-testid="voice-recording-bar"
+                class="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-rose-500/50 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-100"
+              >
+                <div class="flex items-center gap-2">
+                  <span class="h-2.5 w-2.5 rounded-full bg-rose-500 animate-pulse"></span>
+                  <span class="font-semibold">Recording</span>
+                  <span class="font-mono text-rose-200" data-testid="voice-record-timer">
+                    {formatDuration(recordingSeconds)}
+                  </span>
+                </div>
+                <div class="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="voice-cancel-btn"
+                    class="touch-target rounded-xl border border-slate-700/80 bg-slate-900/70 px-3 text-xs font-medium text-slate-200 hover:border-slate-500"
+                    onclick={cancelVoiceRecording}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="voice-stop-btn"
+                    class="touch-target rounded-xl bg-rose-500 px-3 text-xs font-semibold text-white hover:bg-rose-400"
+                    onclick={stopVoiceRecording}
+                  >
+                    Stop &amp; Send
+                  </button>
+                </div>
+              </div>
+            {/if}
+
+            <form
+              class="flex w-full items-end gap-2"
+              onsubmit={(ev) => {
+                ev.preventDefault();
+                void handleSubmit();
+              }}
+            >
+              <textarea
+                bind:this={textareaEl}
+                bind:value={composerText}
+                oninput={autoResizeTextarea}
+                onkeydown={handleKeydown}
+                onpaste={handleComposerPaste}
+                rows="1"
+                placeholder={isTurnRunning
+                  ? 'Live steer or preempt running turn...'
+                  : 'Message Meridian...'}
+                aria-label="Message Meridian"
+                data-testid="composer-input"
+                class="composer-input min-w-0 flex-1 resize-none rounded-2xl border border-slate-700/80 bg-[#121721] px-3.5 py-2.5 text-slate-100 placeholder-slate-400 focus:border-teal-400/70 focus:outline-none"
+              ></textarea>
+
+              {#if isTurnRunning}
+                {#if composerText.trim()}
+                  <button
+                    type="button"
+                    data-testid="steer-button"
+                    disabled={sending}
+                    class="touch-target shrink-0 rounded-2xl border border-teal-400/60 bg-teal-500/20 px-3 text-xs font-semibold text-teal-200 hover:bg-teal-500/30"
+                    onclick={() => void handleLiveSteer(false)}
+                  >
+                    Steer
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="preempt-button"
+                    disabled={sending}
+                    class="touch-target shrink-0 rounded-2xl border border-amber-500/60 bg-amber-500/20 px-3 text-xs font-semibold text-amber-200 hover:bg-amber-500/30"
+                    onclick={() => void handleLiveSteer(true)}
+                  >
+                    Preempt
+                  </button>
+                {/if}
                 <button
                   type="button"
-                  data-testid="steer-button"
-                  disabled={sending}
-                  class="touch-target shrink-0 rounded-2xl border border-teal-400/60 bg-teal-500/20 px-3 text-xs font-semibold text-teal-200 hover:bg-teal-500/30"
-                  onclick={() => void handleLiveSteer(false)}
+                  data-testid="stop-button"
+                  class="touch-target shrink-0 rounded-2xl border border-rose-500/60 bg-rose-500/20 px-4 text-sm font-semibold text-rose-200 hover:bg-rose-500/30"
+                  onclick={handleStop}
                 >
-                  Steer
+                  Stop
                 </button>
+              {:else}
                 <button
-                  type="button"
-                  data-testid="preempt-button"
-                  disabled={sending}
-                  class="touch-target shrink-0 rounded-2xl border border-amber-500/60 bg-amber-500/20 px-3 text-xs font-semibold text-amber-200 hover:bg-amber-500/30"
-                  onclick={() => void handleLiveSteer(true)}
+                  type="submit"
+                  data-testid="send-button"
+                  disabled={!canSendComposer}
+                  class="touch-target shrink-0 rounded-2xl bg-teal-400 px-4 text-sm font-semibold text-slate-950 transition hover:bg-teal-300 disabled:opacity-40"
                 >
-                  Preempt
+                  Send
                 </button>
               {/if}
+            </form>
+
+            <div class="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
-                data-testid="stop-button"
-                class="touch-target shrink-0 rounded-2xl border border-rose-500/60 bg-rose-500/20 px-4 text-sm font-semibold text-rose-200 hover:bg-rose-500/30"
-                onclick={handleStop}
+                data-testid="attach-photo-btn"
+                disabled={sending || isRecording}
+                class="touch-target inline-flex items-center gap-1.5 rounded-xl border border-slate-700/80 bg-[#121721] px-2.5 text-xs font-medium text-slate-200 hover:border-teal-400/60 disabled:opacity-40"
+                aria-label="Attach photo"
+                onclick={() => photoInputEl?.click()}
               >
-                Stop
+                <span>Photo</span>
               </button>
-            {:else}
+
               <button
-                type="submit"
-                data-testid="send-button"
-                disabled={sending || !composerText.trim()}
-                class="touch-target shrink-0 rounded-2xl bg-teal-400 px-4 text-sm font-semibold text-slate-950 transition hover:bg-teal-300 disabled:opacity-40"
+                type="button"
+                data-testid="voice-record-btn"
+                disabled={sending || voiceUploading}
+                class="touch-target inline-flex items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition disabled:opacity-40 {isRecording
+                  ? 'border-rose-500/70 bg-rose-500/20 text-rose-100'
+                  : 'border-slate-700/80 bg-[#121721] text-slate-200 hover:border-teal-400/60'}"
+                aria-label={isRecording ? 'Stop recording voice memo' : 'Record voice memo'}
+                onclick={() => (isRecording ? stopVoiceRecording() : void startVoiceRecording())}
               >
-                Send
+                <span>{#if voiceUploading}Uploading…{:else if isRecording}Stop{:else}Voice{/if}</span>
               </button>
-            {/if}
-          </form>
+
+              <button
+                type="button"
+                data-testid="voice-reply-toggle"
+                aria-pressed={voiceReplyEnabled}
+                class="touch-target inline-flex items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition {voiceReplyEnabled
+                  ? 'border-teal-400/70 bg-teal-500/15 text-teal-100'
+                  : 'border-slate-700/80 bg-[#121721] text-slate-300 hover:border-teal-400/60'}"
+                onclick={toggleVoiceReply}
+              >
+                <span>Voice reply: {voiceReplyEnabled ? 'On' : 'Off'}</span>
+              </button>
+            </div>
+          </div>
         </footer>
       {/if}
 
@@ -1649,3 +2421,5 @@
     navigateToRoute(`/inbox/approval/${intentId}`);
   }}
 />
+
+<ImageLightbox src={lightboxSrc} alt={lightboxAlt} onClose={closeLightbox} />

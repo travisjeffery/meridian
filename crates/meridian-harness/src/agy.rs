@@ -2,11 +2,13 @@ pub use crate::policy::AGY_READ_ONLY_SETTINGS_JSON;
 use crate::policy::HarnessPolicy;
 use crate::process::{apply_isolated_env_with_extra, kill_process_group_and_reap};
 use crate::{
-    AgentHarness, HarnessCapabilities, HarnessError, HarnessEvent, StepRequest, StepUsage,
+    AgentHarness, HarnessAttachment, HarnessCapabilities, HarnessError, HarnessEvent, StepRequest,
+    StepUsage,
 };
 use async_trait::async_trait;
 use meridian_types::{HarnessKind, SecretScrubber};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -109,12 +111,18 @@ impl AgyStreamJsonHarness {
             args.push(conv.clone());
         }
 
+        for dir in unique_image_attachment_dirs(&req.attachments) {
+            args.push("--add-dir".to_string());
+            args.push(dir);
+        }
+
         // Prompt is passed attached to --print (verified with agy 1.6.1: --print takes the prompt).
-        let prompt = if req.external_conversation_id.is_some() {
-            req.user_message.clone()
+        let base_prompt = if req.external_conversation_id.is_some() {
+            req.user_message.as_str()
         } else {
-            req.compiled_prompt.clone()
+            req.compiled_prompt.as_str()
         };
+        let prompt = append_agy_image_block(base_prompt, &req.attachments);
         args.push("--print".to_string());
         args.push(prompt);
 
@@ -389,6 +397,53 @@ impl AgyAcpHarness {
         );
         args
     }
+
+    pub fn build_args_for_request(&self, req: &StepRequest) -> Vec<String> {
+        let mut args = self.build_args();
+        for dir in unique_image_attachment_dirs(&req.attachments) {
+            args.push("--add-dir".to_string());
+            args.push(dir);
+        }
+        args
+    }
+}
+
+fn unique_image_attachment_dirs(attachments: &[HarnessAttachment]) -> Vec<String> {
+    let mut dirs = BTreeSet::new();
+    for att in attachments {
+        if !att.is_image() {
+            continue;
+        }
+        if let Some(parent) = att.path.parent() {
+            let resolved = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+            let s = resolved.to_string_lossy().into_owned();
+            if !s.is_empty() {
+                dirs.insert(s);
+            }
+        }
+    }
+    dirs.into_iter().collect()
+}
+
+/// Formats verified on-disk image attachment paths into an explicit prompt block for `agy`
+/// (which has no image CLI flag and reads workspace files via its file/image reading tool).
+pub fn append_agy_image_block(base_prompt: &str, attachments: &[HarnessAttachment]) -> String {
+    let images: Vec<&HarnessAttachment> = attachments.iter().filter(|a| a.is_image()).collect();
+    if images.is_empty() {
+        return base_prompt.to_string();
+    }
+    let mut block = format!(
+        "[Attached Images]\nThe user attached {} image(s). Inspect each with your file/image reading tool before answering:",
+        images.len()
+    );
+    for img in images {
+        block.push_str(&format!("\n- {} ({})", img.path.display(), img.mime_type));
+    }
+    if base_prompt.trim().is_empty() {
+        block
+    } else {
+        format!("{base_prompt}\n\n{block}")
+    }
 }
 
 #[async_trait]
@@ -412,7 +467,7 @@ impl AgentHarness for AgyAcpHarness {
         tx: mpsc::Sender<HarnessEvent>,
         cancel: CancellationToken,
     ) -> Result<StepUsage, HarnessError> {
-        let args = self.build_args();
+        let args = self.build_args_for_request(&req);
         if args
             .iter()
             .any(|a| a.contains("dangerously-skip-permissions"))
@@ -522,13 +577,15 @@ impl AgentHarness for AgyAcpHarness {
                             .and_then(|s| s.as_str())
                         {
                             session_id = Some(sid.to_string());
+                            let prompt_text =
+                                append_agy_image_block(&req.compiled_prompt, &req.attachments);
                             let prompt_req = json!({
                                 "jsonrpc": "2.0",
                                 "id": 3,
                                 "method": "session/prompt",
                                 "params": {
                                     "sessionId": sid,
-                                    "prompt": [{ "type": "text", "text": req.compiled_prompt }]
+                                    "prompt": [{ "type": "text", "text": prompt_text }]
                                 }
                             });
                             stdin.write_all(format!("{prompt_req}\n").as_bytes()).await?;
@@ -606,6 +663,7 @@ mod tests {
             system_prompt: "sys".into(),
             compiled_prompt: "compiled".into(),
             user_message: "hello".into(),
+            attachments: Vec::new(),
             external_conversation_id: None,
             model_override: None,
             timeout_secs: 30,
@@ -665,5 +723,65 @@ mod tests {
             events.push(ev);
         }
         assert_eq!(events.len(), 3);
+    }
+
+    #[test]
+    fn agy_stream_json_and_acp_attach_add_dir_and_image_prompt_block() {
+        let scrubber = Arc::new(SecretScrubber::new());
+        let h = AgyStreamJsonHarness::new("agy".into(), None, None, scrubber.clone());
+        let img_path = PathBuf::from("/var/lib/meridian/media/01TESTIMAGE000000000000001.png");
+        let audio_path = PathBuf::from("/var/lib/meridian/media/01TESTAUDIO000000000000002.webm");
+        let req = StepRequest {
+            thread_id: ThreadId::from_parts(1, 1),
+            turn_id: TurnId::from_parts(1, 2),
+            tier: ModelTier::T1Balanced,
+            system_prompt: "sys".into(),
+            compiled_prompt: "Describe this screenshot".into(),
+            user_message: "Describe this screenshot".into(),
+            attachments: vec![
+                HarnessAttachment {
+                    media_id: "01TESTIMAGE000000000000001".into(),
+                    mime_type: "image/png".into(),
+                    path: img_path.clone(),
+                },
+                HarnessAttachment {
+                    media_id: "01TESTAUDIO000000000000002".into(),
+                    mime_type: "audio/webm".into(),
+                    path: audio_path,
+                },
+            ],
+            external_conversation_id: None,
+            model_override: None,
+            timeout_secs: 30,
+            scratch_cwd: PathBuf::from("/tmp"),
+            capability_mask: meridian_types::CapabilityMask::READ_ONLY,
+        };
+        let args = h.build_args(&req);
+        let add_dir_pos = args
+            .iter()
+            .position(|a| a == "--add-dir")
+            .expect("--add-dir");
+        assert_eq!(args[add_dir_pos + 1], "/var/lib/meridian/media");
+        let print_pos = args.iter().position(|a| a == "--print").expect("--print");
+        assert!(add_dir_pos < print_pos);
+        let prompt = &args[print_pos + 1];
+        assert!(prompt.contains("Describe this screenshot"));
+        assert!(prompt.contains("[Attached Images]"));
+        assert!(prompt.contains("The user attached 1 image(s)"));
+        assert!(prompt.contains("/var/lib/meridian/media/01TESTIMAGE000000000000001.png"));
+        assert!(!prompt.contains("01TESTAUDIO"));
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.contains("dangerously-skip-permissions"))
+        );
+
+        let acp = AgyAcpHarness::new("agy".into(), scrubber);
+        let acp_args = acp.build_args_for_request(&req);
+        let acp_add_dir = acp_args
+            .iter()
+            .position(|a| a == "--add-dir")
+            .expect("acp --add-dir");
+        assert_eq!(acp_args[acp_add_dir + 1], "/var/lib/meridian/media");
     }
 }

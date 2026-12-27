@@ -1,8 +1,9 @@
+use crate::media::MediaService;
 use crate::quartermaster::{QuartermasterBridge, QuartermasterError};
 use crate::sprint3::{AtlasServices, WheelJob};
 use crate::watch::{RegisterWatchRequest, WatchService};
 use crate::web_tools::WebToolsService;
-use meridian_harness::{HarnessEvent, HarnessRouter, LlmPriority, StepRequest};
+use meridian_harness::{HarnessAttachment, HarnessEvent, HarnessRouter, LlmPriority, StepRequest};
 use meridian_kernel::{
     CompactionPolicy, ContextBudgetConfig, ContextBuildRequest, CriticVerdictRecord,
     DEFAULT_OUTBOX_LEASE_TTL_MS, Effect, HistoryEntry, Kernel, KernelError, KernelInput,
@@ -20,14 +21,16 @@ use meridian_storage::Storage;
 use meridian_types::{
     ApprovalState, BudgetEnvelope, BudgetUsage, CallId, CapabilityClass, CapabilityMask, CasHash,
     CriticVerdict, DeadLetterResolution, EventEnvelope, EventPayload, HarnessKind, HarnessRole,
-    LeaseId, MeridianConfig, ModelFamily, ModelTier, NodeId, NodeKind, OutboxIntentId, OutboxState,
-    ReconcileOutcome, SecretScrubber, SecurityLayer, ThreadId, TimestampMs, TurnId, TurnState,
-    WatchId, WatchKind, WatchSource, WatchStatus, supports_remote_idempotency_key,
+    LeaseId, MediaAttachmentDto, MediaId, MediaKind, MeridianConfig, ModelFamily, ModelTier,
+    NodeId, NodeKind, OutboxIntentId, OutboxState, ReconcileOutcome, SecretScrubber, SecurityLayer,
+    ThreadId, TimestampMs, TurnId, TurnState, WatchId, WatchKind, WatchSource, WatchStatus,
+    supports_remote_idempotency_key,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -112,6 +115,8 @@ pub enum RuntimeError {
     Notify(#[from] meridian_notify::WebPushError),
     #[error("memory error: {0}")]
     Memory(#[from] meridian_memory::MemoryError),
+    #[error("invalid media attachment: {0}")]
+    InvalidMedia(String),
     #[error("runtime reactor closed")]
     Closed,
 }
@@ -158,6 +163,11 @@ enum DataCommand {
         input: KernelInput,
         tool_error_kind: Option<StandaloneToolErrorKind>,
         reply: Option<oneshot::Sender<Result<Vec<EventEnvelope>, RuntimeError>>>,
+    },
+    StepWithMedia {
+        input: KernelInput,
+        media: Vec<(MediaId, HarnessAttachment)>,
+        reply: oneshot::Sender<Result<Vec<EventEnvelope>, RuntimeError>>,
     },
     RunStandaloneTool {
         thread_id: ThreadId,
@@ -250,6 +260,7 @@ pub struct RuntimeHandle {
     quartermaster: QuartermasterBridge,
     web_tools: WebToolsService,
     watches: WatchService,
+    media: MediaService,
     harness_router: HarnessRouter,
     notifier: NotificationRouter,
     atlas: AtlasServices,
@@ -316,6 +327,12 @@ impl RuntimeHandle {
             quartermaster.clone(),
             scrubber.clone(),
         );
+        let media = MediaService::new(
+            config_arc.data_dir.clone(),
+            config_arc.media.clone(),
+            storage.clone(),
+            scrubber.clone(),
+        );
 
         let boot_epoch = Ulid::new().to_string();
 
@@ -328,6 +345,7 @@ impl RuntimeHandle {
             quartermaster: quartermaster.clone(),
             web_tools: web_tools.clone(),
             watches: watches.clone(),
+            media,
             harness_router: harness_router.clone(),
             notifier: notifier.clone(),
             atlas: atlas.clone(),
@@ -354,6 +372,7 @@ impl RuntimeHandle {
             stream_tx,
             root_cancel: CancellationToken::new(),
             scopes: HashMap::new(),
+            turn_attachments: HashMap::new(),
             pending_standalone_tools: HashMap::new(),
             boot_effects: rec.effects,
         };
@@ -384,6 +403,10 @@ impl RuntimeHandle {
 
     pub fn watches(&self) -> &WatchService {
         &self.watches
+    }
+
+    pub fn media(&self) -> &MediaService {
+        &self.media
     }
 
     pub fn harness_router(&self) -> &HarnessRouter {
@@ -458,20 +481,92 @@ impl RuntimeHandle {
         harness_override: Option<HarnessKind>,
         device_id: String,
     ) -> Result<TurnId, RuntimeError> {
+        self.submit_user_message_with_media(
+            thread_id,
+            text,
+            Vec::new(),
+            harness_override,
+            device_id,
+        )
+        .await
+    }
+
+    pub async fn submit_user_message_with_media(
+        &self,
+        thread_id: ThreadId,
+        text: String,
+        media_ids: Vec<String>,
+        harness_override: Option<HarnessKind>,
+        device_id: String,
+    ) -> Result<TurnId, RuntimeError> {
         // Handle explicit `/qm ...` slash commands server-side so API and CLI (`mrd chat`) users
         // get the exact same controlled Quartermaster bridge without invoking the LLM harness.
-        if is_qm_slash_command(&text) {
+        if media_ids.is_empty() && is_qm_slash_command(&text) {
             return self
                 .submit_qm_slash_command(thread_id, text, device_id)
                 .await;
         }
-        if is_watch_slash_command(&text) {
+        if media_ids.is_empty() && is_watch_slash_command(&text) {
             return self
                 .submit_watch_slash_command(thread_id, text, device_id)
                 .await;
         }
 
-        let can_prepare = !text.trim().is_empty()
+        // Validate every supplied media_id before mutating thread state:
+        // must exist, be image or audio_in, belong to no other thread/message, and resolve safely on disk.
+        let mut validated_media: Vec<(MediaId, HarnessAttachment)> = Vec::new();
+        let mut attachment_hashes: Vec<CasHash> = Vec::new();
+        let mut seen_ids = HashSet::new();
+        for raw_id in media_ids {
+            let trimmed = raw_id.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mid = MediaId::from_str(trimmed)
+                .map_err(|_| RuntimeError::InvalidMedia(format!("invalid media_id '{trimmed}'")))?;
+            if !seen_ids.insert(mid) {
+                continue;
+            }
+            let rec = self
+                .storage
+                .get_media_attachment(mid)?
+                .ok_or_else(|| RuntimeError::InvalidMedia(format!("media '{mid}' not found")))?;
+            if !matches!(rec.kind, MediaKind::Image | MediaKind::AudioIn) {
+                return Err(RuntimeError::InvalidMedia(format!(
+                    "media '{mid}' has kind '{}' and cannot be attached to a user message",
+                    rec.kind
+                )));
+            }
+            if let Some(existing_tid) = rec.thread_id
+                && existing_tid != thread_id
+            {
+                return Err(RuntimeError::InvalidMedia(format!(
+                    "media '{mid}' is already attached to another thread"
+                )));
+            }
+            if rec.message_id.is_some() {
+                return Err(RuntimeError::InvalidMedia(format!(
+                    "media '{mid}' is already attached to an existing message"
+                )));
+            }
+            let abs_path = self
+                .media
+                .resolve_verified_path(&rec)
+                .map_err(|e| RuntimeError::InvalidMedia(e.to_string()))?;
+            let hash = CasHash::from_hex(&rec.sha256)
+                .unwrap_or_else(|_| CasHash::from_bytes(rec.media_id.to_string().as_bytes()));
+            attachment_hashes.push(hash);
+            validated_media.push((
+                mid,
+                HarnessAttachment {
+                    media_id: mid.to_string(),
+                    mime_type: rec.mime_type,
+                    path: abs_path,
+                },
+            ));
+        }
+
+        let can_prepare = (!text.trim().is_empty() || !validated_media.is_empty())
             && self
                 .storage
                 .list_threads(true)
@@ -527,17 +622,29 @@ impl RuntimeHandle {
             TurnContextBundle::default()
         };
 
-        let events = self
-            .send_data(KernelInput::SubmitUserMessage {
-                thread_id,
-                text,
-                attachment_hashes: Vec::new(),
-                budget: BudgetEnvelope::default(),
-                device_id,
-                harness_override,
-                context,
-            })
-            .await?;
+        let input = KernelInput::SubmitUserMessage {
+            thread_id,
+            text,
+            attachment_hashes,
+            budget: BudgetEnvelope::default(),
+            device_id,
+            harness_override,
+            context,
+        };
+        let events = if validated_media.is_empty() {
+            self.send_data(input).await?
+        } else {
+            let (tx, rx) = oneshot::channel();
+            self.data_tx
+                .send(DataCommand::StepWithMedia {
+                    input,
+                    media: validated_media,
+                    reply: tx,
+                })
+                .await
+                .map_err(|_| RuntimeError::Closed)?;
+            rx.await.map_err(|_| RuntimeError::Closed)??
+        };
         for ev in events {
             if let EventPayload::UserMessageReceived { turn_id, .. } = ev.payload {
                 return Ok(turn_id);
@@ -1564,6 +1671,7 @@ struct RuntimeActor {
     stream_tx: broadcast::Sender<StreamFrame>,
     root_cancel: CancellationToken,
     scopes: HashMap<TurnId, TurnScope>,
+    turn_attachments: HashMap<TurnId, Vec<HarnessAttachment>>,
     pending_standalone_tools:
         HashMap<CallId, oneshot::Sender<Result<StandaloneToolOutcome, RuntimeError>>>,
     boot_effects: Vec<Effect>,
@@ -1660,6 +1768,10 @@ impl RuntimeActor {
                             } else if let Err(err) = res {
                                 warn!(%err, "background kernel step error");
                             }
+                        }
+                        DataCommand::StepWithMedia { input, media, reply } => {
+                            let res = self.apply_step_with_media(input, None, media).await;
+                            let _ = reply.send(res);
                         }
                         DataCommand::RunStandaloneTool { thread_id, server, tool, args_json, reply } => {
                             self.handle_standalone_tool(thread_id, server, tool, args_json, reply).await;
@@ -2018,7 +2130,48 @@ impl RuntimeActor {
         input: KernelInput,
         tool_error_kind: Option<StandaloneToolErrorKind>,
     ) -> Result<Vec<EventEnvelope>, RuntimeError> {
-        let outcome = step_and_commit(&mut self.kernel_state, &self.storage, input, now_ms())?;
+        self.apply_step_with_media(input, tool_error_kind, Vec::new())
+            .await
+    }
+
+    async fn apply_step_with_media(
+        &mut self,
+        input: KernelInput,
+        tool_error_kind: Option<StandaloneToolErrorKind>,
+        pending_media: Vec<(MediaId, HarnessAttachment)>,
+    ) -> Result<Vec<EventEnvelope>, RuntimeError> {
+        let now = now_ms();
+        let outcome = step_and_commit(&mut self.kernel_state, &self.storage, input, now)?;
+
+        // Link validated media attachments to the newly created user message BEFORE broadcasting
+        // SSE frames or dispatching `Effect::RunHarnessStep`, preventing any race condition.
+        if !pending_media.is_empty() {
+            for ev in &outcome.events {
+                if let EventPayload::UserMessageReceived {
+                    turn_id,
+                    message_id,
+                    ..
+                } = &ev.payload
+                {
+                    if let Some(thread_id) = ev.thread_id {
+                        let ids: Vec<MediaId> = pending_media.iter().map(|(id, _)| *id).collect();
+                        let _ =
+                            self.storage
+                                .attach_media_to_message(thread_id, *message_id, &ids, now);
+                        let harness_atts: Vec<HarnessAttachment> = pending_media
+                            .iter()
+                            .filter(|(_, att)| att.is_image())
+                            .map(|(_, att)| att.clone())
+                            .collect();
+                        if !harness_atts.is_empty() {
+                            self.turn_attachments.insert(*turn_id, harness_atts);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
         self.broadcast_events(&outcome.events);
 
         for ev in &outcome.events {
@@ -2544,6 +2697,7 @@ impl RuntimeActor {
                                         .to_string(),
                                 compiled_prompt: prompt.clone(),
                                 user_message: objective,
+                                attachments: Vec::new(),
                                 external_conversation_id: None,
                                 model_override: None,
                                 timeout_secs,
@@ -2663,6 +2817,7 @@ impl RuntimeActor {
                                 system_prompt: "Meridian DAG step".to_string(),
                                 compiled_prompt: prompt.clone(),
                                 user_message: prompt,
+                                attachments: Vec::new(),
                                 external_conversation_id: None,
                                 model_override: None,
                                 timeout_secs,
@@ -2833,6 +2988,7 @@ impl RuntimeActor {
                                 system_prompt: "Independent adversarial verifier".to_string(),
                                 compiled_prompt: critic_prompt.clone(),
                                 user_message: critic_prompt,
+                                attachments: Vec::new(),
                                 external_conversation_id: None,
                                 model_override: None,
                                 timeout_secs: 45,
@@ -2980,6 +3136,7 @@ impl RuntimeActor {
                 let scrubber = self.scrubber.clone();
                 let timeout_secs = self.config.harness.turn_timeout_secs;
                 let scratch_cwd = self.scratch_dir.clone();
+                let step_attachments = self.turn_attachments.remove(&turn_id).unwrap_or_default();
 
                 scope.tasks.spawn(async move {
                     let Ok(_llm_permit) = router
@@ -3074,6 +3231,7 @@ impl RuntimeActor {
                             .to_string(),
                         compiled_prompt,
                         user_message,
+                        attachments: step_attachments,
                         external_conversation_id: external_conversation_id.clone(),
                         model_override: None,
                         timeout_secs,
@@ -3610,6 +3768,7 @@ impl RuntimeActor {
                             .to_string(),
                         compiled_prompt: cont_compiled.full_prompt,
                         user_message: cont_user_msg,
+                        attachments: Vec::new(),
                         external_conversation_id: usage
                             .external_conversation_id
                             .clone()
@@ -3972,10 +4131,32 @@ impl RuntimeActor {
 
     fn broadcast_events(&self, events: &[EventEnvelope]) {
         for ev in events {
-            if let Some(frame) = event_to_stream_frame(&self.kernel_state, ev) {
+            if let Some(mut frame) = event_to_stream_frame(&self.kernel_state, ev) {
+                hydrate_message_frame_attachments(&self.storage, ev, &mut frame);
                 let _ = self.stream_tx.send(frame);
             }
         }
+    }
+}
+
+pub fn hydrate_message_frame_attachments(
+    storage: &Storage,
+    ev: &EventEnvelope,
+    frame: &mut StreamFrame,
+) {
+    let msg_id = match &ev.payload {
+        EventPayload::UserMessageReceived { message_id, .. }
+        | EventPayload::AssistantMessageCompleted { message_id, .. } => *message_id,
+        _ => return,
+    };
+    let attachments: Vec<MediaAttachmentDto> = storage
+        .list_media_for_message(msg_id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|rec| rec.to_api_dto())
+        .collect();
+    if let Some(Value::Object(ref mut obj)) = frame.message {
+        obj.insert("attachments".into(), serde_json::json!(attachments));
     }
 }
 

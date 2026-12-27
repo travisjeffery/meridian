@@ -16,16 +16,18 @@ use meridian_types::{
     ApprovalState, ArtifactId, ArtifactRecord, BackupManifest, BudgetEnvelope, BudgetUsage,
     CadenceId, CadenceRecord, CadenceSpec, CallId, CasHash, CasPointerStub, CompactionId,
     CompactionNode, EdgeCondition, EventActor, EventEnvelope, EventId, EventPayload, FeedbackId,
-    FeedbackRecord, FeedbackSignalKind, HarnessKind, LeaseId, MessageId, ModelTier, NodeId,
-    NodeKind, NotificationId, NotificationUrgency, OutboxIntentId, OutboxState, ProactiveRunId,
-    ProactiveRunRecord, ReflectorProposalId, ReflectorProposalKind, ReflectorProposalRecord,
-    ReflectorProposalStatus, SecurityLayer, SentinelId, SentinelRecord, SentinelSnooze,
-    SentinelSpec, ThreadId, TimestampMs, ToolState, TraceId, TurnId, TurnState, WatchId, WatchKind,
-    WatchRecord, WatchSource, WatchStatus, WorkerState,
+    FeedbackRecord, FeedbackSignalKind, HarnessKind, LeaseId, MediaAttachmentRecord, MediaId,
+    MediaKind, MessageId, ModelTier, NodeId, NodeKind, NotificationId, NotificationUrgency,
+    OutboxIntentId, OutboxState, ProactiveRunId, ProactiveRunRecord, ReflectorProposalId,
+    ReflectorProposalKind, ReflectorProposalRecord, ReflectorProposalStatus, SecurityLayer,
+    SentinelId, SentinelRecord, SentinelSnooze, SentinelSpec, ThreadId, TimestampMs, ToolState,
+    TraceId, TurnId, TurnState, WatchId, WatchKind, WatchRecord, WatchSource, WatchStatus,
+    WorkerState,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -37,6 +39,8 @@ const SPRINT2_SCHEMA_SQL: &str = include_str!("../../../migrations/0002_sprint2.
 const SPRINT3_SCHEMA_SQL: &str = include_str!("../../../migrations/0003_sprint3.sql");
 const SPRINT4_SCHEMA_SQL: &str = include_str!("../../../migrations/0004_sprint4.sql");
 const WATCHES_SCHEMA_SQL: &str = include_str!("../../../migrations/0005_watches.sql");
+const MEDIA_ATTACHMENTS_SCHEMA_SQL: &str =
+    include_str!("../../../migrations/0007_media_attachments.sql");
 const READER_POOL_SIZE: usize = 8;
 
 #[derive(Debug, Clone)]
@@ -194,6 +198,8 @@ impl Storage {
         let conn = self.writer.lock().expect("writer mutex poisoned");
         conn.execute_batch(
             "PRAGMA foreign_keys = OFF;
+             DELETE FROM message_media_links;
+             DELETE FROM media_attachments;
              DELETE FROM reflector_proposals;
              DELETE FROM feedback_signals;
              DELETE FROM artifacts;
@@ -2083,6 +2089,394 @@ impl Storage {
         Ok(Some(canceled))
     }
 
+    pub fn get_message(
+        &self,
+        message_id: MessageId,
+    ) -> Result<Option<MessageRecord>, StorageError> {
+        self.with_reader(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT message_id, thread_id, turn_id, role, content_text, content_cas_hash,
+                            harness_kind, model, stream_seq, created_at_ms
+                     FROM messages WHERE message_id = ?1",
+                    params![message_id.to_string()],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, String>(4)?,
+                            row.get::<_, Option<String>>(5)?,
+                            row.get::<_, Option<String>>(6)?,
+                            row.get::<_, Option<String>>(7)?,
+                            row.get::<_, i64>(8)?,
+                            row.get::<_, i64>(9)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((
+                msg_s,
+                tid_s,
+                turn_s,
+                role,
+                content_text,
+                cas_s,
+                harness_s,
+                model,
+                stream_seq,
+                created_at_ms,
+            )) = row
+            else {
+                return Ok(None);
+            };
+            let harness_kind = match harness_s {
+                Some(h) => Some(serde_json::from_str::<HarnessKind>(&format!("\"{h}\""))?),
+                None => None,
+            };
+            Ok(Some(MessageRecord {
+                message_id: MessageId::from_str(&msg_s)
+                    .map_err(|e| StorageError::CorruptRow(format!("message_id: {e}")))?,
+                thread_id: ThreadId::from_str(&tid_s)
+                    .map_err(|e| StorageError::CorruptRow(format!("thread_id: {e}")))?,
+                turn_id: TurnId::from_str(&turn_s)
+                    .map_err(|e| StorageError::CorruptRow(format!("turn_id: {e}")))?,
+                role,
+                content_text,
+                content_cas_hash: parse_opt_hash(cas_s)?,
+                harness_kind,
+                model,
+                stream_seq: stream_seq as u64,
+                created_at_ms,
+            }))
+        })
+    }
+
+    // =========================================================================
+    // Media Attachments (Migration 0007)
+    // =========================================================================
+
+    pub fn insert_media_attachment(&self, rec: &MediaAttachmentRecord) -> Result<(), StorageError> {
+        let conn = self.writer.lock().expect("writer mutex poisoned");
+        conn.execute(
+            "INSERT INTO media_attachments
+             (media_id, thread_id, message_id, kind, mime_type, byte_size, sha256, rel_path,
+              transcript, transcript_status, transcript_error, cache_key, duration_ms, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                rec.media_id.to_string(),
+                rec.thread_id.map(|t| t.to_string()),
+                rec.message_id.map(|m| m.to_string()),
+                rec.kind.as_str(),
+                rec.mime_type,
+                rec.byte_size as i64,
+                rec.sha256,
+                rec.rel_path,
+                rec.transcript,
+                rec.transcript_status,
+                rec.transcript_error,
+                rec.cache_key,
+                rec.duration_ms,
+                rec.created_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_media_attachment(
+        &self,
+        media_id: MediaId,
+    ) -> Result<Option<MediaAttachmentRecord>, StorageError> {
+        self.with_reader(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT media_id, thread_id, message_id, kind, mime_type, byte_size, sha256,
+                            rel_path, transcript, transcript_status, transcript_error, cache_key,
+                            duration_ms, created_at_ms
+                     FROM media_attachments WHERE media_id = ?1",
+                    params![media_id.to_string()],
+                    map_media_row,
+                )
+                .optional()?;
+            row.map(parse_media_row).transpose()
+        })
+    }
+
+    pub fn update_media_transcript(
+        &self,
+        media_id: MediaId,
+        transcript: Option<&str>,
+        transcript_status: &str,
+        transcript_error: Option<&str>,
+        duration_ms: Option<i64>,
+    ) -> Result<Option<MediaAttachmentRecord>, StorageError> {
+        {
+            let conn = self.writer.lock().expect("writer mutex poisoned");
+            conn.execute(
+                "UPDATE media_attachments
+                 SET transcript = ?1,
+                     transcript_status = ?2,
+                     transcript_error = ?3,
+                     duration_ms = COALESCE(?4, duration_ms)
+                 WHERE media_id = ?5",
+                params![
+                    transcript,
+                    transcript_status,
+                    transcript_error,
+                    duration_ms,
+                    media_id.to_string(),
+                ],
+            )?;
+        }
+        self.get_media_attachment(media_id)
+    }
+
+    /// Attaches one or more user-uploaded media items to a message and thread atomically.
+    pub fn attach_media_to_message(
+        &self,
+        thread_id: ThreadId,
+        message_id: MessageId,
+        media_ids: &[MediaId],
+        now_ms: TimestampMs,
+    ) -> Result<Vec<MediaAttachmentRecord>, StorageError> {
+        if media_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.writer.lock().expect("writer mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut attached = Vec::with_capacity(media_ids.len());
+        for (idx, mid) in media_ids.iter().enumerate() {
+            tx.execute(
+                "UPDATE media_attachments
+                 SET thread_id = ?1, message_id = ?2
+                 WHERE media_id = ?3",
+                params![
+                    thread_id.to_string(),
+                    message_id.to_string(),
+                    mid.to_string()
+                ],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO message_media_links
+                 (message_id, media_id, thread_id, position, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    message_id.to_string(),
+                    mid.to_string(),
+                    thread_id.to_string(),
+                    idx as i64,
+                    now_ms,
+                ],
+            )?;
+            let row = tx
+                .query_row(
+                    "SELECT media_id, thread_id, message_id, kind, mime_type, byte_size, sha256,
+                            rel_path, transcript, transcript_status, transcript_error, cache_key,
+                            duration_ms, created_at_ms
+                     FROM media_attachments WHERE media_id = ?1",
+                    params![mid.to_string()],
+                    map_media_row,
+                )
+                .optional()?;
+            if let Some(raw) = row {
+                attached.push(parse_media_row(raw)?);
+            }
+        }
+        tx.commit()?;
+        Ok(attached)
+    }
+
+    /// Links an existing media item (such as a cached TTS `audio_out` clip) to a message without
+    /// overwriting ownership if it is already linked elsewhere.
+    pub fn link_media_to_message(
+        &self,
+        thread_id: ThreadId,
+        message_id: MessageId,
+        media_id: MediaId,
+        now_ms: TimestampMs,
+    ) -> Result<(), StorageError> {
+        let mut conn = self.writer.lock().expect("writer mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE media_attachments
+             SET thread_id = COALESCE(thread_id, ?1),
+                 message_id = COALESCE(message_id, ?2)
+             WHERE media_id = ?3",
+            params![
+                thread_id.to_string(),
+                message_id.to_string(),
+                media_id.to_string()
+            ],
+        )?;
+        let next_pos: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(position) + 1, 0) FROM message_media_links WHERE message_id = ?1",
+                params![message_id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        tx.execute(
+            "INSERT OR IGNORE INTO message_media_links
+             (message_id, media_id, thread_id, position, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                message_id.to_string(),
+                media_id.to_string(),
+                thread_id.to_string(),
+                next_pos,
+                now_ms,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn find_cached_tts(
+        &self,
+        cache_key: &str,
+    ) -> Result<Option<MediaAttachmentRecord>, StorageError> {
+        self.with_reader(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT media_id, thread_id, message_id, kind, mime_type, byte_size, sha256,
+                            rel_path, transcript, transcript_status, transcript_error, cache_key,
+                            duration_ms, created_at_ms
+                     FROM media_attachments
+                     WHERE kind = 'audio_out' AND cache_key = ?1
+                     ORDER BY created_at_ms ASC LIMIT 1",
+                    params![cache_key],
+                    map_media_row,
+                )
+                .optional()?;
+            row.map(parse_media_row).transpose()
+        })
+    }
+
+    pub fn list_media_for_message(
+        &self,
+        message_id: MessageId,
+    ) -> Result<Vec<MediaAttachmentRecord>, StorageError> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT m.media_id, m.thread_id, m.message_id, m.kind, m.mime_type, m.byte_size,
+                        m.sha256, m.rel_path, m.transcript, m.transcript_status, m.transcript_error,
+                        m.cache_key, m.duration_ms, m.created_at_ms
+                 FROM message_media_links l
+                 JOIN media_attachments m ON m.media_id = l.media_id
+                 WHERE l.message_id = ?1
+                 ORDER BY l.position ASC, l.created_at_ms ASC",
+            )?;
+            let mut out = stmt
+                .query_map(params![message_id.to_string()], map_media_row)?
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .map(parse_media_row)
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let mut direct_stmt = conn.prepare(
+                "SELECT media_id, thread_id, message_id, kind, mime_type, byte_size, sha256,
+                        rel_path, transcript, transcript_status, transcript_error, cache_key,
+                        duration_ms, created_at_ms
+                 FROM media_attachments
+                 WHERE message_id = ?1
+                 ORDER BY created_at_ms ASC",
+            )?;
+            let direct = direct_stmt
+                .query_map(params![message_id.to_string()], map_media_row)?
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .map(parse_media_row)
+                .collect::<Result<Vec<_>, _>>()?;
+            for rec in direct {
+                if !out.iter().any(|existing| existing.media_id == rec.media_id) {
+                    out.push(rec);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn list_media_for_thread(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<HashMap<MessageId, Vec<MediaAttachmentRecord>>, StorageError> {
+        self.with_reader(|conn| {
+            let mut by_msg: HashMap<MessageId, Vec<MediaAttachmentRecord>> = HashMap::new();
+            let mut stmt = conn.prepare(
+                "SELECT l.message_id, m.media_id, m.thread_id, m.message_id, m.kind, m.mime_type,
+                        m.byte_size, m.sha256, m.rel_path, m.transcript, m.transcript_status,
+                        m.transcript_error, m.cache_key, m.duration_ms, m.created_at_ms
+                 FROM message_media_links l
+                 JOIN media_attachments m ON m.media_id = l.media_id
+                 WHERE l.thread_id = ?1
+                 ORDER BY l.position ASC, l.created_at_ms ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![thread_id.to_string()], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        (
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                            row.get::<_, String>(4)?,
+                            row.get::<_, String>(5)?,
+                            row.get::<_, i64>(6)?,
+                            row.get::<_, String>(7)?,
+                            row.get::<_, String>(8)?,
+                            row.get::<_, Option<String>>(9)?,
+                            row.get::<_, Option<String>>(10)?,
+                            row.get::<_, Option<String>>(11)?,
+                            row.get::<_, Option<String>>(12)?,
+                            row.get::<_, Option<i64>>(13)?,
+                            row.get::<_, i64>(14)?,
+                        ),
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+
+            for (link_msg_s, raw) in rows {
+                let link_msg_id = MessageId::from_str(&link_msg_s)
+                    .map_err(|e| StorageError::CorruptRow(format!("link message_id: {e}")))?;
+                let rec = parse_media_row(raw)?;
+                let entry = by_msg.entry(link_msg_id).or_default();
+                if !entry
+                    .iter()
+                    .any(|existing| existing.media_id == rec.media_id)
+                {
+                    entry.push(rec);
+                }
+            }
+
+            let mut direct_stmt = conn.prepare(
+                "SELECT media_id, thread_id, message_id, kind, mime_type, byte_size, sha256,
+                        rel_path, transcript, transcript_status, transcript_error, cache_key,
+                        duration_ms, created_at_ms
+                 FROM media_attachments
+                 WHERE thread_id = ?1 AND message_id IS NOT NULL
+                 ORDER BY created_at_ms ASC",
+            )?;
+            let direct_rows = direct_stmt
+                .query_map(params![thread_id.to_string()], map_media_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            for raw in direct_rows {
+                let rec = parse_media_row(raw)?;
+                if let Some(mid) = rec.message_id {
+                    let entry = by_msg.entry(mid).or_default();
+                    if !entry
+                        .iter()
+                        .any(|existing| existing.media_id == rec.media_id)
+                    {
+                        entry.push(rec);
+                    }
+                }
+            }
+
+            Ok(by_msg)
+        })
+    }
+
     pub fn get_task_node(&self, node_id: NodeId) -> Result<Option<TaskNodeRecord>, StorageError> {
         let all = self.list_task_nodes(None)?;
         Ok(all.into_iter().find(|n| n.node_id == node_id))
@@ -2703,7 +3097,111 @@ fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
             [],
         )?;
     }
+    // Version 7 (media attachments) is applied independently without requiring version 6.
+    let has_v7: bool = conn
+        .query_row(
+            "SELECT 1 FROM schema_migrations WHERE version = 7",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if !has_v7 {
+        conn.execute_batch(MEDIA_ATTACHMENTS_SCHEMA_SQL)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (7, 0)",
+            [],
+        )?;
+    }
     Ok(())
+}
+
+type MediaRawRow = (
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+    String,
+    i64,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    i64,
+);
+
+fn map_media_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaRawRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+        row.get(11)?,
+        row.get(12)?,
+        row.get(13)?,
+    ))
+}
+
+fn parse_media_row(raw: MediaRawRow) -> Result<MediaAttachmentRecord, StorageError> {
+    let (
+        media_id_s,
+        thread_id_s,
+        message_id_s,
+        kind_s,
+        mime_type,
+        byte_size,
+        sha256,
+        rel_path,
+        transcript,
+        transcript_status,
+        transcript_error,
+        cache_key,
+        duration_ms,
+        created_at_ms,
+    ) = raw;
+    let media_id = MediaId::from_str(&media_id_s)
+        .map_err(|e| StorageError::CorruptRow(format!("media_id: {e}")))?;
+    let thread_id = match thread_id_s {
+        Some(s) => Some(
+            ThreadId::from_str(&s)
+                .map_err(|e| StorageError::CorruptRow(format!("media thread_id: {e}")))?,
+        ),
+        None => None,
+    };
+    let message_id = match message_id_s {
+        Some(s) => Some(
+            MessageId::from_str(&s)
+                .map_err(|e| StorageError::CorruptRow(format!("media message_id: {e}")))?,
+        ),
+        None => None,
+    };
+    let kind = MediaKind::from_str(&kind_s).map_err(StorageError::CorruptRow)?;
+    Ok(MediaAttachmentRecord {
+        media_id,
+        thread_id,
+        message_id,
+        kind,
+        mime_type,
+        byte_size: byte_size.max(0) as u64,
+        sha256,
+        rel_path,
+        transcript,
+        transcript_status,
+        transcript_error,
+        cache_key,
+        duration_ms,
+        created_at_ms,
+    })
 }
 
 type WatchRawRow = (
@@ -4434,5 +4932,113 @@ mod tests {
         raw[last] ^= 0x5A;
         std::fs::write(&cas_file, raw).unwrap();
         assert!(verify_and_restore_backup(bk_dir.path(), None).is_err());
+    }
+
+    #[test]
+    fn migration_0007_applies_on_fresh_db_and_v5_db_and_is_idempotent() {
+        // 1. Fresh DB applies 1..5 and 7 (never creating 6).
+        let dir_fresh = tempdir().unwrap();
+        let storage_fresh = Storage::open(dir_fresh.path()).unwrap();
+        {
+            let conn = storage_fresh.writer.lock().unwrap();
+            let versions: Vec<i64> = conn
+                .prepare("SELECT version FROM schema_migrations ORDER BY version ASC")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(versions, vec![1, 2, 3, 4, 5, 7]);
+        }
+
+        // 2. Existing DB stuck at version 5 upgrades cleanly to version 7 without version 6.
+        let dir_v5 = tempdir().unwrap();
+        let db_path = dir_v5.path().join("meridian.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            configure_writer_connection(&conn).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS schema_migrations (
+                     version       INTEGER PRIMARY KEY,
+                     applied_at_ms INTEGER NOT NULL
+                 ) STRICT;",
+            )
+            .unwrap();
+            conn.execute_batch(INITIAL_SCHEMA_SQL).unwrap();
+            conn.execute_batch(SPRINT2_SCHEMA_SQL).unwrap();
+            conn.execute_batch(SPRINT3_SCHEMA_SQL).unwrap();
+            conn.execute_batch(SPRINT4_SCHEMA_SQL).unwrap();
+            conn.execute_batch(WATCHES_SCHEMA_SQL).unwrap();
+            for v in 1..=5 {
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, 0)",
+                    params![v],
+                )
+                .unwrap();
+            }
+        }
+        let upgraded = Storage::open(dir_v5.path()).unwrap();
+        {
+            let conn = upgraded.writer.lock().unwrap();
+            let versions: Vec<i64> = conn
+                .prepare("SELECT version FROM schema_migrations ORDER BY version ASC")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(versions, vec![1, 2, 3, 4, 5, 7]);
+
+            // Idempotent re-run of run_migrations + SQL batch succeeds cleanly.
+            run_migrations(&conn).unwrap();
+            conn.execute_batch(MEDIA_ATTACHMENTS_SCHEMA_SQL).unwrap();
+        }
+
+        // 3. Reopening is idempotent and media CRUD + message linking + projection rebuild work.
+        let reopened = Storage::open(dir_v5.path()).unwrap();
+        let mut state = KernelState::with_defaults(55);
+        let o1 = Kernel::step(
+            &mut state,
+            KernelInput::CreateThread {
+                title: "Media Test".into(),
+                default_tier: ModelTier::T1Balanced,
+                harness_kind: HarnessKind::Mock,
+            },
+            1000,
+        )
+        .unwrap();
+        reopened.commit_events(&o1.events).unwrap();
+        let thread_id = o1.events[0].thread_id.unwrap();
+        let msg_id = MessageId::new_random();
+        let media_id = MediaId::new_random();
+        let rec = MediaAttachmentRecord {
+            media_id,
+            thread_id: None,
+            message_id: None,
+            kind: MediaKind::Image,
+            mime_type: "image/png".into(),
+            byte_size: 128,
+            sha256: "a".repeat(64),
+            rel_path: format!("media/{media_id}.png"),
+            transcript: None,
+            transcript_status: None,
+            transcript_error: None,
+            cache_key: None,
+            duration_ms: None,
+            created_at_ms: 1500,
+        };
+        reopened.insert_media_attachment(&rec).unwrap();
+        let attached = reopened
+            .attach_media_to_message(thread_id, msg_id, &[media_id], 1600)
+            .unwrap();
+        assert_eq!(attached.len(), 1);
+        assert_eq!(attached[0].thread_id, Some(thread_id));
+        assert_eq!(attached[0].message_id, Some(msg_id));
+
+        let by_thread = reopened.list_media_for_thread(thread_id).unwrap();
+        assert_eq!(by_thread.get(&msg_id).map(|v| v.len()), Some(1));
+
+        // Projection rebuild must succeed cleanly with attached media present!
+        reopened.rebuild_projections().unwrap();
     }
 }

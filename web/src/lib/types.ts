@@ -142,6 +142,26 @@ export interface TurnSummary {
   updated_at_ms: number;
 }
 
+export type MediaKind = 'image' | 'audio_in' | 'audio_out';
+
+export interface MediaAttachment {
+  media_id: string;
+  thread_id?: string | null;
+  message_id?: string | null;
+  kind: MediaKind;
+  mime_type: string;
+  url: string;
+  byte_size: number;
+  transcript?: string | null;
+  transcript_status?: 'ok' | 'unavailable' | 'failed' | 'pending' | string | null;
+  transcript_error?: string | null;
+  duration_ms?: number | null;
+  created_at_ms?: number;
+  cached?: boolean;
+  error?: string | null;
+  detail?: string | null;
+}
+
 export interface ChatMessage {
   message_id: string;
   thread_id: string;
@@ -152,6 +172,7 @@ export interface ChatMessage {
   model: string | null;
   stream_seq: number;
   created_at_ms: number;
+  attachments?: MediaAttachment[];
 }
 
 export interface ToolCallTrace {

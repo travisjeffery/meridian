@@ -1,3 +1,4 @@
+pub mod media;
 pub mod quartermaster;
 pub mod runtime;
 pub mod sprint3;
@@ -6,6 +7,7 @@ pub mod watch;
 pub mod web_tools;
 pub mod webauthn;
 
+pub use media::{MediaError, MediaFormat, MediaService, MediaStatusResponse};
 pub use quartermaster::{QuartermasterBridge, QuartermasterError, QuartermasterExecResult};
 pub use runtime::{
     RuntimeError, RuntimeHandle, StandaloneToolErrorKind, StandaloneToolOutcome, StreamFrame,
@@ -55,7 +57,7 @@ use ulid::Ulid;
 #[folder = "$OUT_DIR/web-dist"]
 struct EmbeddedPwa;
 
-const CSP_HEADER_VALUE: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self' data:; frame-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+const CSP_HEADER_VALUE: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; font-src 'self' data:; frame-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 
 #[derive(Clone)]
 pub struct AppState {
@@ -186,6 +188,7 @@ pub fn build_router(state: AppState) -> Router {
     let api = quartermaster::attach_quartermaster_routes(api);
     let api = web_tools::attach_web_routes(api);
     let api = watch::attach_watch_routes(api);
+    let api = media::attach_media_routes(api, &state.runtime.config().media);
     let api = sprint3::attach_sprint3_routes(api);
     let api = sprint4::attach_sprint4_routes(api);
 
@@ -615,6 +618,21 @@ async fn get_thread(State(state): State<AppState>, Path(id): Path<String>) -> Re
     };
     let turns = storage.list_turns(thread_id).unwrap_or_default();
     let messages = storage.list_messages(thread_id).unwrap_or_default();
+    let media_by_msg = storage.list_media_for_thread(thread_id).unwrap_or_default();
+    let messages_json: Vec<Value> = messages
+        .into_iter()
+        .map(|m| {
+            let attachments: Vec<meridian_types::MediaAttachmentDto> = media_by_msg
+                .get(&m.message_id)
+                .map(|list| list.iter().map(|rec| rec.to_api_dto()).collect())
+                .unwrap_or_default();
+            let mut val = serde_json::to_value(&m).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("attachments".into(), json!(attachments));
+            }
+            val
+        })
+        .collect();
     let tool_calls = storage
         .list_tool_calls_for_thread(thread_id)
         .unwrap_or_default();
@@ -624,7 +642,7 @@ async fn get_thread(State(state): State<AppState>, Path(id): Path<String>) -> Re
         Json(json!({
             "thread": thread,
             "turns": turns,
-            "messages": messages,
+            "messages": messages_json,
             "tool_calls": tool_calls,
         })),
     )
@@ -643,7 +661,10 @@ async fn delete_thread(State(state): State<AppState>, Path(id): Path<String>) ->
 
 #[derive(Deserialize)]
 struct PostMessageReq {
+    #[serde(default)]
     text: String,
+    #[serde(default)]
+    media_ids: Vec<String>,
     #[serde(default)]
     harness_override: Option<HarnessKind>,
     #[serde(default = "default_device")]
@@ -664,7 +685,13 @@ async fn post_message(
     };
     match state
         .runtime
-        .submit_user_message(thread_id, req.text, req.harness_override, req.device_id)
+        .submit_user_message_with_media(
+            thread_id,
+            req.text,
+            req.media_ids,
+            req.harness_override,
+            req.device_id,
+        )
         .await
     {
         Ok(turn_id) => (
@@ -1433,8 +1460,11 @@ async fn get_stream(
     let max_replayed_seq = backlog.last().map(|e| e.global_seq).unwrap_or(after_seq);
     let replay_frames: Vec<Result<SseEvent, Infallible>> = backlog
         .iter()
-        .filter_map(runtime::event_to_replay_frame)
-        .filter_map(|frame| frame_to_sse_event(&frame).map(Ok))
+        .filter_map(|ev| {
+            let mut frame = runtime::event_to_replay_frame(ev)?;
+            runtime::hydrate_message_frame_attachments(state.runtime.storage(), ev, &mut frame);
+            frame_to_sse_event(&frame).map(Ok)
+        })
         .collect();
 
     let live_stream = stream::unfold(
