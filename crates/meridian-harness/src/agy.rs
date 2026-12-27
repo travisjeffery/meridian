@@ -135,13 +135,33 @@ impl AgyStreamJsonHarness {
         args.push(prompt);
 
         debug_assert!(
-            !args
-                .iter()
-                .any(|a| a.contains("dangerously-skip-permissions")),
+            !has_forbidden_cli_flag(&args),
             "SECURITY INVARIANT: --dangerously-skip-permissions is forbidden"
         );
         args
     }
+}
+
+/// Checks CLI flags/options for the forbidden `--dangerously-skip-permissions` flag,
+/// skipping only the prompt payload argument immediately following `--print` / `-p`
+/// so that memory claims, skills, or user messages mentioning the flag name as prose
+/// are never falsely rejected.
+fn has_forbidden_cli_flag(args: &[String]) -> bool {
+    let mut skip_next = false;
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg == "--print" || arg == "-p" {
+            skip_next = true;
+            continue;
+        }
+        if arg.contains("dangerously-skip-permissions") {
+            return true;
+        }
+    }
+    false
 }
 
 #[async_trait]
@@ -166,10 +186,7 @@ impl AgentHarness for AgyStreamJsonHarness {
         cancel: CancellationToken,
     ) -> Result<StepUsage, HarnessError> {
         let args = self.build_args(&req);
-        if args
-            .iter()
-            .any(|a| a.contains("dangerously-skip-permissions"))
-        {
+        if has_forbidden_cli_flag(&args) {
             return Err(HarnessError::Protocol(
                 "forbidden flag --dangerously-skip-permissions blocked".to_string(),
             ));
@@ -793,5 +810,84 @@ mod tests {
             .position(|a| a == "--add-dir")
             .expect("acp --add-dir");
         assert_eq!(acp_args[acp_add_dir + 1], "/var/lib/meridian/media");
+    }
+
+    #[test]
+    fn has_forbidden_cli_flag_skips_only_print_prompt_payload() {
+        assert!(!has_forbidden_cli_flag(&[
+            "--output-format".into(),
+            "stream-json".into(),
+            "--print".into(),
+            "Never use --dangerously-skip-permissions with agy.".into(),
+        ]));
+        assert!(has_forbidden_cli_flag(&[
+            "--dangerously-skip-permissions".into(),
+            "--print".into(),
+            "hello".into(),
+        ]));
+        assert!(has_forbidden_cli_flag(&[
+            "--print=--dangerously-skip-permissions".into(),
+        ]));
+        assert!(has_forbidden_cli_flag(&[
+            "--settings".into(),
+            r#"{"extra":"--dangerously-skip-permissions"}"#.into(),
+            "--print".into(),
+            "hello".into(),
+        ]));
+    }
+
+    #[tokio::test]
+    async fn agy_stream_json_allows_prompt_and_memory_mentioning_forbidden_flag() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake_agy = dir.path().join("fake-agy.sh");
+        std::fs::write(
+            &fake_agy,
+            r##"#!/bin/sh
+printf '%s
+' '{"event":"init","conversation_id":"conv-test"}'
+printf '%s
+' '{"event":"step_update","step_update":{"conversation_id":"conv-test","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"PONG","usage":{"input_tokens":10,"output_tokens":2}}}'
+printf '%s
+' '{"event":"result","result":{"conversation_id":"conv-test","status":"SUCCESS","response":"PONG","usage":{"input_tokens":10,"output_tokens":2}}}'
+"##,
+        )
+        .expect("write fake agy");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&fake_agy).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_agy, perms).unwrap();
+        }
+
+        let scrubber = Arc::new(SecretScrubber::new());
+        let h =
+            AgyStreamJsonHarness::new(fake_agy.to_string_lossy().to_string(), None, None, scrubber);
+        let req = StepRequest {
+            thread_id: ThreadId::from_parts(2, 1),
+            turn_id: TurnId::from_parts(2, 2),
+            tier: ModelTier::T1Balanced,
+            system_prompt: "sys".into(),
+            compiled_prompt: "Memory: Never use --dangerously-skip-permissions with agy.
+User: What is status?"
+                .into(),
+            user_message: "Explain why we never use --dangerously-skip-permissions".into(),
+            attachments: vec![],
+            external_conversation_id: None,
+            model_override: None,
+            effort_override: None,
+            timeout_secs: 30,
+            scratch_cwd: dir.path().to_path_buf(),
+            capability_mask: meridian_types::CapabilityMask::READ_ONLY,
+        };
+        let args = h.build_args(&req);
+        assert!(!has_forbidden_cli_flag(&args));
+
+        let (tx, _rx) = mpsc::channel(16);
+        let usage = h
+            .execute_step(req, tx, CancellationToken::new())
+            .await
+            .expect("prompt mentioning forbidden flag must execute cleanly");
+        assert_eq!(usage.full_text, "PONG");
     }
 }

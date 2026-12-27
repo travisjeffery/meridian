@@ -208,6 +208,23 @@
     return toolCalls.filter((tc) => !msgTurnIds.has(tc.turn_id));
   });
 
+  const assistantTurnIds = $derived(
+    new Set(messages.filter((m) => m.role === 'assistant').map((m) => m.turn_id)),
+  );
+
+  const failedTurnById = $derived.by(() => {
+    const map = new Map<string, TurnSummary>();
+    for (const t of turns) {
+      if (
+        (t.state === 'failed' || t.state === 'budget_exhausted') &&
+        !assistantTurnIds.has(t.turn_id)
+      ) {
+        map.set(t.turn_id, t);
+      }
+    }
+    return map;
+  });
+
   const threadArtifacts = $derived.by(() => {
     if (!activeThreadId) return artifacts;
     return artifacts.filter((a) => !a.thread_id || a.thread_id === activeThreadId);
@@ -432,11 +449,13 @@
     }
   }
 
-  async function selectThread(threadId: string) {
+  async function selectThread(threadId: string, opts?: { preserveBanner?: boolean }) {
     activeThreadId = threadId;
     sidebarOpen = false;
     headerMenuOpen = false;
-    bannerError = null;
+    if (!opts?.preserveBanner) {
+      bannerError = null;
+    }
     try {
       const detail = await getThreadDetail(threadId);
       messages = detail.messages;
@@ -1126,10 +1145,14 @@
               streamingTurnId = null;
               streamingText = '';
               streamingThinking = '';
-              if (frame.state === 'failed' && frame.reason) {
-                bannerError = `Turn failed: ${frame.reason}`;
+              const preserveBanner =
+                frame.state === 'failed' || frame.state === 'budget_exhausted';
+              if (frame.state === 'failed') {
+                bannerError = `Turn failed: ${frame.reason || 'Unexpected harness error'}`;
+              } else if (frame.state === 'budget_exhausted') {
+                bannerError = `Turn stopped: ${frame.reason || 'Budget exhausted'}`;
               }
-              void selectThread(frame.thread_id);
+              void selectThread(frame.thread_id, { preserveBanner });
             } else if (frame.turn_id) {
               streamingTurnId = frame.turn_id;
             }
@@ -1811,6 +1834,23 @@
                   {/if}
                 </div>
               </div>
+              {#if failedTurnById.has(msg.turn_id)}
+                <div
+                  role="alert"
+                  data-testid="turn-error-card"
+                  class="w-full max-w-full rounded-2xl border border-rose-500/40 bg-rose-950/35 px-3.5 py-2.5 text-xs text-rose-200 space-y-1"
+                >
+                  <div class="font-semibold text-rose-100">
+                    {failedTurnById.get(msg.turn_id)?.state === 'budget_exhausted'
+                      ? 'Turn stopped (budget exhausted)'
+                      : 'Turn failed'}
+                  </div>
+                  <div class="break-words text-rose-200/90">
+                    {failedTurnById.get(msg.turn_id)?.reason ||
+                      'The assistant could not complete this turn.'}
+                  </div>
+                </div>
+              {/if}
             {:else}
               <article class="w-full max-w-full space-y-1.5">
                 {#if (tracesByTurn.get(msg.turn_id) ?? []).length > 0}
