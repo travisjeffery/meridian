@@ -4,6 +4,7 @@ pub mod canonical;
 pub mod config;
 pub mod context;
 pub mod dag;
+pub mod decision;
 pub mod events;
 pub mod fsm;
 pub mod ids;
@@ -31,13 +32,14 @@ pub use canonical::{
 pub use config::{
     AuthConfig, CompactionConfig, ConfigError, DEFAULT_ALLOWED_SERVERS,
     DEFAULT_AUTO_TITLE_TIMEOUT_SECS, DEFAULT_COMPACTION_LLM_TIMEOUT_SECS,
-    DEFAULT_COMPACTION_MAX_INPUT_CHARS, DEFAULT_SYSTEM_PROMPT_MAX_BYTES, FORBIDDEN_SERVERS,
-    HarnessConfig, HarnessExecutionMode, HarnessPolicyOverride, HarnessRole,
-    MAX_SYSTEM_PROMPT_MAX_BYTES, McpConfig, MediaConfig, MediaEngineMode, MemoryConfig,
-    MeridianConfig, ProactiveConfig, QuartermasterConfig, QuartermasterWatchOverride,
-    ResolvedAgyModelConfig, ResolvedHarnessPolicyConfig, ServerConfig, SkillsConfig, SttConfig,
-    TtsConfig, VALID_AGY_EFFORTS, WatchesConfig, WebConfig, WebSearchBackend, is_forbidden_server,
-    is_forbidden_subprocess_env_var, is_harness_mcp_tool_pattern, normalize_server_name,
+    DEFAULT_COMPACTION_MAX_INPUT_CHARS, DEFAULT_DECISION_OPTIONS_TIMEOUT_SECS,
+    DEFAULT_SYSTEM_PROMPT_MAX_BYTES, FORBIDDEN_SERVERS, HarnessConfig, HarnessExecutionMode,
+    HarnessPolicyOverride, HarnessRole, MAX_SYSTEM_PROMPT_MAX_BYTES, McpConfig, MediaConfig,
+    MediaEngineMode, MemoryConfig, MeridianConfig, ProactiveConfig, QuartermasterConfig,
+    QuartermasterWatchOverride, ResolvedAgyModelConfig, ResolvedHarnessPolicyConfig, ServerConfig,
+    SkillsConfig, SttConfig, TtsConfig, VALID_AGY_EFFORTS, WatchesConfig, WebConfig,
+    WebSearchBackend, is_forbidden_server, is_forbidden_subprocess_env_var,
+    is_harness_mcp_tool_pattern, normalize_server_name,
 };
 pub use context::{
     CasPointerStub, CompactionNode, KvCacheTelemetry, RecallCasMode, RecallCasRequest,
@@ -47,6 +49,11 @@ pub use dag::{
     CapabilityMask, CriticIssue, CriticVerdict, DeadLetterResolution, EdgeCondition,
     MAX_CRITIC_REVISIONS, MAX_WORKER_DEPTH, MergeReducer, ModelFamily, NodeKind, ReconcileOutcome,
     ToolInvocationSpec,
+};
+pub use decision::{
+    DecisionCardPayload, DecisionChoice, DecisionDeliveryMode, DecisionDeliveryRecord,
+    DecisionDeliveryStatus, DecisionOptionSource, DecisionReference, DerivedDecisionOptions,
+    RecommendationSource,
 };
 pub use events::{EventActor, EventEnvelope, EventPayload, SecurityLayer, ThreadTitleSource};
 pub use fsm::{ApprovalState, OutboxState, ToolState, TurnState, WorkerState};

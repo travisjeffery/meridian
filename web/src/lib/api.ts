@@ -1,4 +1,5 @@
 import type {
+  AnswerNotificationResponse,
   ApprovalsListResponse,
   ArtifactRecord,
   CadenceRecord,
@@ -1282,5 +1283,19 @@ export async function unwatchNotification(
   return apiFetch(`/api/v1/notifications/${encodeURIComponent(notificationId)}/unwatch`, {
     method: 'POST',
     body: JSON.stringify({}),
+  });
+}
+
+export async function answerNotification(
+  notificationId: string,
+  payload: {
+    option_id?: string;
+    free_text?: string;
+    expected_content_hash?: string;
+  },
+): Promise<AnswerNotificationResponse> {
+  return apiFetch(`/api/v1/notifications/${encodeURIComponent(notificationId)}/answer`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
   });
 }

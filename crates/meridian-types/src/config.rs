@@ -19,6 +19,8 @@ pub const DEFAULT_COMPACTION_LLM_TIMEOUT_SECS: u64 = 25;
 pub const DEFAULT_COMPACTION_MAX_INPUT_CHARS: usize = 48_000;
 /// Default timeout (seconds) for async Helium thread auto-titling.
 pub const DEFAULT_AUTO_TITLE_TIMEOUT_SECS: u64 = 15;
+/// Default timeout (seconds) for async Helium decision-option derivation.
+pub const DEFAULT_DECISION_OPTIONS_TIMEOUT_SECS: u64 = 12;
 
 /// Resolved `agy` model and effort pair for either interactive chat or scheduled proactive runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1159,6 +1161,10 @@ fn default_auto_title_timeout_secs() -> u64 {
     DEFAULT_AUTO_TITLE_TIMEOUT_SECS
 }
 
+fn default_decision_options_timeout_secs() -> u64 {
+    DEFAULT_DECISION_OPTIONS_TIMEOUT_SECS
+}
+
 /// Proactive Cadences, Sentinels & Timing Wheel configuration (docs/DESIGN.md §11).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProactiveConfig {
@@ -1188,6 +1194,13 @@ pub struct ProactiveConfig {
     /// Hard timeout in seconds for async Helium thread auto-titling (1..=120, default 15).
     #[serde(default = "default_auto_title_timeout_secs")]
     pub auto_title_timeout_secs: u64,
+    /// Enable non-blocking async Helium option derivation for prose-only Inbox decision cards
+    /// (default: `true`). Never blocks Inbox load and falls back cleanly to free-text reply.
+    #[serde(default = "default_true")]
+    pub decision_options_enabled: bool,
+    /// Hard timeout in seconds for async Helium decision-option derivation (1..=60, default 12).
+    #[serde(default = "default_decision_options_timeout_secs")]
+    pub decision_options_timeout_secs: u64,
 }
 
 impl Default for ProactiveConfig {
@@ -1200,6 +1213,8 @@ impl Default for ProactiveConfig {
             agy_effort: None,
             auto_title_enabled: true,
             auto_title_timeout_secs: default_auto_title_timeout_secs(),
+            decision_options_enabled: true,
+            decision_options_timeout_secs: default_decision_options_timeout_secs(),
         }
     }
 }
@@ -1227,6 +1242,12 @@ impl ProactiveConfig {
             return Err(ConfigError::Invalid(format!(
                 "proactive.auto_title_timeout_secs '{}' must be in 1..=120",
                 self.auto_title_timeout_secs
+            )));
+        }
+        if self.decision_options_timeout_secs == 0 || self.decision_options_timeout_secs > 60 {
+            return Err(ConfigError::Invalid(format!(
+                "proactive.decision_options_timeout_secs '{}' must be in 1..=60",
+                self.decision_options_timeout_secs
             )));
         }
         Ok(())

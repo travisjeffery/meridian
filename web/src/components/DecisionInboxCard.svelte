@@ -1,0 +1,736 @@
+<script lang="ts">
+  import type {
+    DecisionCardPayload,
+    DecisionChoice,
+    NotificationMetadata,
+    NotificationRecord,
+    NotificationTriageState,
+  } from '../lib/types';
+
+  interface Props {
+    note: NotificationRecord;
+    meta: NotificationMetadata;
+    decision: DecisionCardPayload;
+    targetPill: string | null;
+    timestamp: { label: string; iso: string };
+    stateNow: NotificationTriageState;
+    activeCard: boolean;
+    occCount: number;
+    isBusy: boolean;
+    isFocused: boolean;
+    overflowOpen: boolean;
+    snoozeOpen: boolean;
+    cardError: string | null;
+    canRetry: boolean;
+    draftText: string;
+    formatSnoozedUntil: (iso?: string | null) => string;
+    onFocusCard: () => void;
+    onToggleOverflow: () => void;
+    onToggleSnooze: () => void;
+    onDraftChange: (value: string) => void;
+    onSelectOption: (choice: DecisionChoice) => void;
+    onSubmitReply: (text: string) => void;
+    onRetryDelivery: () => void;
+    onOpenInChat: () => void;
+    onDispatch: () => void;
+    onSnooze: (preset: '1h' | 'tomorrow') => void;
+    onDismiss: () => void;
+    onReopen: () => void;
+    onUnwatch: () => void;
+  }
+
+  let {
+    note,
+    meta,
+    decision,
+    targetPill,
+    timestamp,
+    stateNow,
+    activeCard,
+    occCount,
+    isBusy,
+    isFocused,
+    overflowOpen,
+    snoozeOpen,
+    cardError,
+    canRetry,
+    draftText,
+    formatSnoozedUntil,
+    onFocusCard,
+    onToggleOverflow,
+    onToggleSnooze,
+    onDraftChange,
+    onSelectOption,
+    onSubmitReply,
+    onRetryDelivery,
+    onOpenInChat,
+    onDispatch,
+    onSnooze,
+    onDismiss,
+    onReopen,
+    onUnwatch,
+  }: Props = $props();
+
+  let detailsExpanded = $state(false);
+
+  const isFallback = $derived(decision.delivery_mode === 'chat_fallback');
+  const hasOptions = $derived(decision.options.length > 0);
+  const anyExternalWrite = $derived(decision.options.some((o) => o.implies_external_write));
+  const recBadgeText = $derived(
+    decision.recommendation_source === 'source_explicit' ? 'Recommended' : 'Suggested',
+  );
+  const effectiveError = $derived(
+    cardError ??
+      (decision.last_delivery?.status === 'failed' ? decision.last_delivery.error ?? null : null),
+  );
+  const hasDetailsContent = $derived(
+    Boolean(decision.details?.trim()) ||
+      Boolean(decision.recommendation_reason?.trim()) ||
+      decision.references.some((r) => Boolean(r.head_sha)),
+  );
+  const safeReferences = $derived(
+    decision.references.map((ref) => ({
+      ...ref,
+      href: safeExternalUrl(ref.url),
+    })),
+  );
+  const showBlockerLine = $derived(
+    Boolean(meta.blocker?.trim()) &&
+      !hasOptions &&
+      decision.references.length === 0 &&
+      meta.blocker!.trim().toLowerCase() !== decision.question.trim().toLowerCase(),
+  );
+
+  function urgencyBadgeTone(urgency: string): string {
+    switch (urgency) {
+      case 'p0_critical':
+        return 'border-rose-500/50 bg-rose-500/15 text-rose-200';
+      case 'p1_action':
+        return 'border-amber-500/50 bg-amber-500/15 text-amber-200';
+      case 'p2_digest':
+        return 'border-sky-500/40 bg-sky-500/15 text-sky-200';
+      default:
+        return 'border-slate-700 bg-slate-800/80 text-slate-300';
+    }
+  }
+
+  function formatUrgencyLabel(urgency: string): string {
+    switch (urgency) {
+      case 'p0_critical':
+        return 'P0 Critical';
+      case 'p1_action':
+        return 'P1 Action';
+      case 'p2_digest':
+        return 'P2 Digest';
+      case 'p3_silent':
+        return 'P3 Silent';
+      default:
+        return urgency;
+    }
+  }
+
+  function shortSha(sha: string): string {
+    return sha.length > 7 ? sha.slice(0, 7) : sha;
+  }
+
+  function safeExternalUrl(url?: string | null): string | null {
+    if (!url) return null;
+    const trimmed = url.trim();
+    if (trimmed.startsWith('https://') || trimmed.startsWith('http://')) {
+      return trimmed;
+    }
+    return null;
+  }
+
+  function handleReplySubmit(ev: SubmitEvent) {
+    ev.preventDefault();
+    const trimmed = draftText.trim();
+    if (!trimmed || isBusy) return;
+    onSubmitReply(trimmed);
+  }
+</script>
+
+<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+<article
+  tabindex={activeCard ? 0 : -1}
+  data-testid="inbox-alert-card"
+  data-notification-id={note.notification_id}
+  data-triage-state={stateNow}
+  data-delivery-mode={decision.delivery_mode}
+  data-focused={isFocused && activeCard ? 'true' : 'false'}
+  aria-label={decision.question}
+  onpointerdown={onFocusCard}
+  onfocusin={onFocusCard}
+  class="w-full max-w-full rounded-xl border p-3.5 transition outline-none {activeCard
+    ? isFocused
+      ? 'border-teal-400/70 bg-selected ring-1 ring-teal-400/35'
+      : note.urgency === 'p0_critical'
+        ? 'border-rose-500/45 bg-danger-surface'
+        : note.urgency === 'p1_action'
+          ? 'border-amber-500/35 bg-raised'
+          : 'border-slate-800 bg-base'
+    : 'border-slate-800/80 bg-base/85'}"
+>
+  <div data-testid="inbox-notification-card" class="space-y-2.5">
+    <!-- Top meta bar: severity, target, occurrences, fallback pill, timestamp & overflow trigger -->
+    <div class="flex items-start justify-between gap-2">
+      <div class="min-w-0 flex-1 flex flex-wrap items-center gap-1.5 pt-0.5">
+        <span
+          data-testid="alert-severity-badge"
+          class="rounded-md border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide {urgencyBadgeTone(note.urgency)}"
+        >
+          {formatUrgencyLabel(note.urgency)}
+        </span>
+        {#if targetPill}
+          <span
+            data-testid="alert-target-pill"
+            class="max-w-full break-all rounded-md border border-slate-700/80 bg-slate-900 px-2 py-0.5 font-mono text-[10.5px] text-teal-200"
+          >
+            {targetPill}
+          </span>
+        {/if}
+        {#if occCount > 1}
+          <span
+            data-testid="alert-occurrence-pill"
+            class="rounded-md border border-indigo-400/40 bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-indigo-200"
+          >
+            x{occCount}
+          </span>
+        {/if}
+        {#if activeCard && isFallback}
+          <span
+            data-testid="decision-fallback-badge"
+            class="rounded-md border border-sky-500/40 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-200"
+          >
+            Replies in Chat
+          </span>
+        {/if}
+        {#if stateNow !== 'open'}
+          <span
+            data-testid="alert-state-badge"
+            class="rounded-md border border-slate-700 bg-slate-800/90 px-1.5 py-0.5 text-[10px] uppercase text-slate-300"
+          >
+            {stateNow}
+          </span>
+        {/if}
+      </div>
+
+      <div class="flex shrink-0 items-center gap-1">
+        <time
+          datetime={timestamp.iso}
+          title={timestamp.iso}
+          class="font-mono text-[11px] text-slate-400 pr-0.5"
+        >
+          {timestamp.label}
+        </time>
+        {#if activeCard}
+          <button
+            type="button"
+            data-testid="alert-overflow-trigger"
+            aria-label="More actions"
+            aria-expanded={overflowOpen}
+            aria-haspopup="menu"
+            disabled={isBusy}
+            class="touch-target inline-flex items-center justify-center gap-1 rounded-xl border px-2.5 text-xs font-semibold transition disabled:opacity-40 {overflowOpen
+              ? 'border-teal-400/60 bg-teal-500/15 text-teal-100'
+              : 'border-slate-700/80 bg-slate-900/70 text-slate-300 hover:border-slate-500 hover:text-slate-100'}"
+            onclick={(ev) => {
+              ev.stopPropagation();
+              onFocusCard();
+              onToggleOverflow();
+            }}
+          >
+            <span aria-hidden="true">⋯</span>
+            {#if isFocused}
+              <kbd
+                class="hidden sm:inline-flex items-center rounded border border-slate-600/80 bg-slate-800/90 px-1 font-mono text-[10px] text-slate-300"
+              >
+                E
+              </kbd>
+            {/if}
+          </button>
+        {/if}
+      </div>
+    </div>
+
+    <!-- Overflow menu (secondary housekeeping: Open in Chat, Dispatch, Snooze, Dismiss, Unwatch) -->
+    {#if activeCard && overflowOpen}
+      <div
+        role="menu"
+        data-testid="alert-overflow-menu"
+        class="rounded-xl border border-slate-700/90 bg-inset p-2 space-y-2"
+      >
+        <div class="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            role="menuitem"
+            data-testid="alert-open-in-chat"
+            disabled={isBusy}
+            class="touch-target rounded-xl border border-teal-500/40 bg-teal-500/10 px-3 text-xs font-semibold text-teal-100 hover:bg-teal-500/20 disabled:opacity-40"
+            onclick={() => onOpenInChat()}
+          >
+            Open in Chat
+          </button>
+
+          {#if note.target_kind === 'quartermaster' && note.target_id}
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="alert-dispatch"
+              disabled={isBusy}
+              class="touch-target rounded-xl border border-amber-400/50 bg-amber-500/15 px-3 text-xs font-semibold text-amber-100 hover:bg-amber-500/25 disabled:opacity-40"
+              onclick={() => onDispatch()}
+            >
+              Dispatch
+            </button>
+          {/if}
+
+          <button
+            type="button"
+            role="menuitem"
+            data-testid="alert-snooze"
+            disabled={isBusy}
+            aria-expanded={snoozeOpen}
+            class="touch-target rounded-xl border border-slate-700 bg-slate-900/90 px-3 text-xs font-medium text-slate-200 hover:border-amber-400/60 disabled:opacity-40"
+            onclick={() => onToggleSnooze()}
+          >
+            Snooze
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            data-testid="alert-dismiss"
+            disabled={isBusy}
+            class="touch-target rounded-xl border border-slate-700 bg-slate-900/90 px-3 text-xs font-medium text-slate-300 hover:border-rose-400/60 hover:text-rose-200 disabled:opacity-40"
+            onclick={() => onDismiss()}
+          >
+            Dismiss
+          </button>
+
+          {#if note.watch_active}
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="alert-unwatch"
+              disabled={isBusy}
+              class="touch-target rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 text-xs font-medium text-rose-200 hover:bg-rose-500/20 disabled:opacity-40"
+              onclick={() => onUnwatch()}
+            >
+              Unwatch
+            </button>
+          {/if}
+        </div>
+
+        {#if snoozeOpen}
+          <div
+            data-testid="alert-snooze-options"
+            class="flex flex-wrap items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/5 p-2"
+          >
+            <span class="px-1 text-[11px] font-medium text-amber-200">Snooze:</span>
+            <button
+              type="button"
+              data-testid="alert-snooze-1h"
+              disabled={isBusy}
+              class="touch-target rounded-xl border border-amber-400/50 bg-amber-500/15 px-3 text-xs font-semibold text-amber-100 hover:bg-amber-500/25 disabled:opacity-40"
+              onclick={() => onSnooze('1h')}
+            >
+              1h
+            </button>
+            <button
+              type="button"
+              data-testid="alert-snooze-tomorrow"
+              disabled={isBusy}
+              class="touch-target rounded-xl border border-amber-400/50 bg-amber-500/15 px-3 text-xs font-semibold text-amber-100 hover:bg-amber-500/25 disabled:opacity-40"
+              onclick={() => onSnooze('tomorrow')}
+            >
+              Tomorrow
+            </button>
+            <button
+              type="button"
+              class="touch-target rounded-xl border border-slate-700 px-3 text-xs text-slate-300"
+              onclick={() => onToggleSnooze()}
+            >
+              Cancel
+            </button>
+          </div>
+        {/if}
+      </div>
+    {/if}
+
+    <!-- Question-first headline & optional task title subtitle -->
+    <div class="space-y-1">
+      <h3
+        data-testid="decision-question"
+        class="text-[14px] font-semibold leading-snug text-slate-100 break-words"
+      >
+        {decision.question}
+      </h3>
+      {#if decision.context_title}
+        <div class="text-[11.5px] leading-snug text-slate-400 break-words">
+          {decision.context_title}
+        </div>
+      {/if}
+    </div>
+
+    <!-- STOP / safety constraint callout -->
+    {#if decision.warning}
+      <div
+        data-testid="decision-warning"
+        class="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-xs font-medium leading-snug text-amber-100 break-words"
+      >
+        {decision.warning}
+      </div>
+    {/if}
+
+    <!-- Inline context summary (only when no references already convey it) -->
+    {#if decision.summary && decision.references.length === 0}
+      <p class="text-xs leading-relaxed text-slate-300 break-words">
+        {decision.summary}
+      </p>
+    {/if}
+
+    <!-- Inline PR / head SHA / reason references so the user can decide without opening Chat -->
+    {#if decision.references.length > 0}
+      <ul
+        data-testid="decision-references"
+        class="space-y-1.5 rounded-lg border border-slate-800/90 bg-inset p-2.5"
+      >
+        {#each safeReferences as ref, idx (`${ref.label}-${idx}`)}
+          <li class="space-y-0.5 text-xs">
+            <div class="flex flex-wrap items-center gap-1.5">
+              {#if ref.href}
+                <a
+                  href={ref.href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="font-mono text-[11.5px] font-semibold text-teal-300 underline decoration-teal-500/50 underline-offset-2 hover:text-teal-200 break-all"
+                  onclick={(ev) => ev.stopPropagation()}
+                >
+                  {ref.label}
+                </a>
+              {:else}
+                <span class="font-mono text-[11.5px] font-semibold text-teal-200 break-all">
+                  {ref.label}
+                </span>
+              {/if}
+              {#if ref.head_sha}
+                <span
+                  data-testid="decision-ref-sha"
+                  title={ref.head_sha}
+                  class="rounded bg-slate-900 border border-slate-700/80 px-1.5 py-0.5 font-mono text-[10.5px] text-slate-300"
+                >
+                  @{shortSha(ref.head_sha)}
+                </span>
+              {/if}
+            </div>
+            {#if ref.summary}
+              <p class="text-[11.5px] leading-snug text-slate-300 break-words">
+                {ref.summary}
+              </p>
+            {/if}
+          </li>
+        {/each}
+      </ul>
+    {/if}
+
+    {#if showBlockerLine && meta.blocker}
+      <div
+        data-testid="alert-blocker"
+        class="rounded-lg border border-amber-500/25 bg-amber-500/5 px-2.5 py-1.5 text-xs text-amber-100/95 break-words"
+      >
+        <span class="font-semibold text-amber-300">Blocker:</span>
+        {meta.blocker}
+      </div>
+    {/if}
+
+    {#if activeCard && decision.already_answered_note}
+      <div
+        data-testid="decision-already-answered"
+        class="rounded-lg border border-sky-500/35 bg-sky-500/10 px-2.5 py-1.5 text-[11.5px] text-sky-100 break-words"
+      >
+        <span class="font-semibold text-sky-300">Note already on task:</span>
+        {decision.already_answered_note}
+      </div>
+    {/if}
+
+    <!-- Delivered / fallback outcome summary (visible on resolved or handoff cards) -->
+    {#if decision.last_delivery && decision.last_delivery.status === 'delivered'}
+      <div
+        data-testid="decision-outcome-banner"
+        class="rounded-lg border border-teal-500/35 bg-teal-500/10 px-2.5 py-1.5 text-xs text-teal-100 break-words"
+      >
+        <span class="font-semibold text-teal-300">Delivered</span>
+        {#if decision.last_delivery.target_ref}
+          <span class="font-mono text-[11px] text-teal-200/90">
+            ({decision.last_delivery.target_ref})
+          </span>
+        {/if}
+        {#if decision.last_delivery.answer_text}
+          — {decision.last_delivery.answer_text}
+        {/if}
+      </div>
+    {:else if decision.last_delivery && decision.last_delivery.status === 'fallback'}
+      <div
+        data-testid="decision-outcome-banner"
+        class="rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1.5 text-xs text-sky-100 break-words"
+      >
+        <span class="font-semibold text-sky-300">Opened in Chat</span>
+        {#if decision.last_delivery.answer_text}
+          — {decision.last_delivery.answer_text}
+        {/if}
+      </div>
+    {/if}
+
+    {#if stateNow === 'snoozed' && note.snoozed_until}
+      <div
+        data-testid="alert-snoozed-until"
+        class="text-[11px] font-mono text-amber-300/90"
+      >
+        Snoozed until {formatSnoozedUntil(note.snoozed_until)}
+      </div>
+    {/if}
+
+    <!-- Delivery or triage error banner with Retry action -->
+    {#if effectiveError}
+      <div
+        role="alert"
+        data-testid="alert-error"
+        class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/45 bg-rose-500/10 px-2.5 py-2 text-xs text-rose-200"
+      >
+        <span class="min-w-0 flex-1 break-words">{effectiveError}</span>
+        {#if activeCard && canRetry}
+          <button
+            type="button"
+            data-testid="decision-retry-button"
+            disabled={isBusy}
+            class="touch-target shrink-0 rounded-lg border border-rose-400/60 bg-rose-500/20 px-3 text-xs font-semibold text-rose-100 hover:bg-rose-500/30 disabled:opacity-40"
+            onclick={() => onRetryDelivery()}
+          >
+            Retry
+          </button>
+        {/if}
+      </div>
+    {/if}
+
+    <!-- Active decision choices + inline free-text reply -->
+    {#if activeCard}
+      {#if hasOptions}
+        <div data-testid="decision-options" class="space-y-1.5 pt-0.5">
+          {#each decision.options as opt (opt.id)}
+            <button
+              type="button"
+              data-testid={`decision-option-${opt.id}`}
+              data-recommended={opt.recommended ? 'true' : 'false'}
+              data-external-write={opt.implies_external_write ? 'true' : 'false'}
+              disabled={isBusy}
+              class="touch-target group flex w-full items-start gap-2.5 rounded-xl border px-3 py-2.5 text-left transition disabled:opacity-40 {opt.recommended
+                ? 'border-teal-400/90 bg-teal-400/15 text-slate-100 ring-1 ring-teal-400/35 hover:bg-teal-400/22'
+                : 'border-slate-700/90 bg-inset text-slate-100 hover:border-teal-400/50 hover:bg-elevated'}"
+              onclick={(ev) => {
+                ev.stopPropagation();
+                onFocusCard();
+                onSelectOption(opt);
+              }}
+            >
+              <span
+                class="mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md border font-mono text-[11px] font-bold {opt.recommended
+                  ? 'border-teal-300/80 bg-teal-400 text-slate-950'
+                  : 'border-slate-600/80 bg-slate-800/90 text-slate-300'}"
+              >
+                {opt.number}
+              </span>
+              <span class="min-w-0 flex-1 space-y-0.5">
+                <span class="flex flex-wrap items-center gap-1.5">
+                  <span class="text-[12.5px] font-semibold leading-snug break-words">
+                    {opt.label}
+                  </span>
+                  {#if opt.recommended}
+                    <span
+                      data-testid="decision-recommended-badge"
+                      class="rounded-md bg-teal-400 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-slate-950"
+                    >
+                      {recBadgeText}
+                    </span>
+                    {#if isFocused}
+                      <kbd
+                        class="hidden sm:inline-flex items-center rounded border border-teal-300/60 bg-teal-500/20 px-1 font-mono text-[10px] text-teal-100"
+                      >
+                        ↵
+                      </kbd>
+                    {/if}
+                  {/if}
+                  {#if isFallback}
+                    <span class="rounded border border-sky-500/40 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-200">
+                      → Chat
+                    </span>
+                  {/if}
+                </span>
+                {#if opt.detail}
+                  <span class="block text-[11px] leading-snug text-slate-300/90 break-words">
+                    {opt.detail}
+                  </span>
+                {/if}
+              </span>
+            </button>
+          {/each}
+        </div>
+      {:else if decision.deriving_options}
+        <div
+          data-testid="decision-deriving-hint"
+          class="text-[11px] text-slate-400 italic"
+        >
+          Drafting suggested options in background…
+        </div>
+      {/if}
+
+      <!-- Clear delivery effect notice (especially when an option implies an external write) -->
+      <div
+        data-testid="decision-delivery-effect"
+        class="text-[11px] leading-snug break-words {isFallback
+          ? 'text-sky-300/90'
+          : anyExternalWrite
+            ? 'text-amber-200/85'
+            : 'text-slate-400'}"
+      >
+        {decision.delivery_effect}
+      </div>
+
+      <!-- Inline free-text reply (always available; primary when no options) -->
+      <form
+        data-testid="decision-reply-form"
+        class="flex items-stretch gap-1.5 pt-0.5"
+        onsubmit={handleReplySubmit}
+      >
+        <div class="relative min-w-0 flex-1">
+          <input
+            type="text"
+            data-testid="decision-reply-input"
+            value={draftText}
+            disabled={isBusy}
+            placeholder={hasOptions
+              ? isFallback
+                ? 'Something else… (prefills in Chat)'
+                : 'Something else…'
+              : isFallback
+                ? 'Reply in Chat…'
+                : 'Write your reply…'}
+            aria-label={`Reply to ${decision.question}`}
+            class="mobile-safe-input min-h-[44px] w-full rounded-xl border border-slate-700/90 bg-elevated px-3 py-2 text-slate-100 placeholder-slate-400 focus:border-teal-400 focus:outline-none disabled:opacity-50"
+            onfocus={() => onFocusCard()}
+            oninput={(ev) => onDraftChange((ev.currentTarget as HTMLInputElement).value)}
+          />
+          {#if isFocused && !draftText}
+            <kbd
+              aria-hidden="true"
+              class="pointer-events-none hidden sm:inline-flex absolute right-2.5 top-1/2 -translate-y-1/2 items-center rounded border border-slate-700 bg-slate-800/90 px-1.5 py-0.5 font-mono text-[10px] text-slate-400"
+            >
+              R
+            </kbd>
+          {/if}
+        </div>
+        <button
+          type="submit"
+          data-testid="decision-reply-submit"
+          disabled={isBusy || !draftText.trim()}
+          class="touch-target shrink-0 rounded-xl px-3.5 text-xs font-semibold transition disabled:opacity-40 {isFallback
+            ? 'border border-sky-400/60 bg-sky-500/20 text-sky-100 hover:bg-sky-500/30'
+            : hasOptions
+              ? 'border border-slate-600 bg-slate-800 text-slate-100 hover:border-teal-400/70 hover:text-teal-100'
+              : 'bg-teal-400 text-slate-950 hover:bg-teal-300'}"
+        >
+          {isFallback ? 'Reply in Chat' : 'Send'}
+        </button>
+      </form>
+    {:else}
+      <!-- Snoozed / Resolved action bar -->
+      <div class="flex flex-wrap items-center gap-1.5 pt-0.5">
+        <button
+          type="button"
+          data-testid="alert-reopen"
+          disabled={isBusy}
+          class="touch-target rounded-xl border border-teal-400/60 bg-teal-500/15 px-3.5 text-xs font-semibold text-teal-100 hover:bg-teal-500/25 disabled:opacity-40"
+          onclick={() => onReopen()}
+        >
+          Reopen
+        </button>
+        <button
+          type="button"
+          data-testid="alert-open-in-chat"
+          disabled={isBusy}
+          class="touch-target rounded-xl border border-slate-700 bg-slate-900/80 px-3 text-xs font-medium text-slate-200 hover:border-teal-400/60 disabled:opacity-40"
+          onclick={() => onOpenInChat()}
+        >
+          Open in Chat
+        </button>
+        {#if note.watch_active}
+          <button
+            type="button"
+            data-testid="alert-unwatch"
+            disabled={isBusy}
+            class="touch-target rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 text-xs font-medium text-rose-200 hover:bg-rose-500/20 disabled:opacity-40"
+            onclick={() => onUnwatch()}
+          >
+            Unwatch
+          </button>
+        {/if}
+      </div>
+    {/if}
+
+    <!-- Expandable Details disclosure (keeps cards scannable while full evidence stays 1 tap away) -->
+    {#if hasDetailsContent}
+      <div class="pt-0.5">
+        <button
+          type="button"
+          data-testid="decision-details-toggle"
+          aria-expanded={detailsExpanded}
+          class="touch-target inline-flex items-center gap-1.5 rounded-lg px-2 text-[11.5px] font-medium text-slate-400 hover:text-slate-200"
+          onclick={(ev) => {
+            ev.stopPropagation();
+            detailsExpanded = !detailsExpanded;
+          }}
+        >
+          <span>{detailsExpanded ? '▾ Hide details' : '▸ Details'}</span>
+          {#if decision.option_source === 'helium_derived'}
+            <span class="rounded border border-slate-700/80 bg-slate-900 px-1.5 py-0.5 text-[10px] text-slate-400">
+              AI-suggested options
+            </span>
+          {/if}
+        </button>
+
+        {#if detailsExpanded}
+          <div
+            data-testid="decision-details-panel"
+            class="mt-1.5 space-y-2 rounded-xl border border-slate-800 bg-inset p-3 text-xs text-slate-300"
+          >
+            {#if decision.recommendation_reason}
+              <div class="text-[11px] text-teal-200/90 break-words">
+                <span class="font-semibold text-teal-300">Default choice:</span>
+                {decision.recommendation_reason}
+              </div>
+            {/if}
+            {#if decision.references.some((r) => Boolean(r.head_sha))}
+              <div class="space-y-1">
+                <div class="text-[10.5px] uppercase tracking-wide text-slate-400">
+                  Exact Head SHAs
+                </div>
+                {#each decision.references as ref, idx (`sha-${idx}`)}
+                  {#if ref.head_sha}
+                    <div class="font-mono text-[11px] text-slate-200 break-all">
+                      {ref.label}: {ref.head_sha}
+                    </div>
+                  {/if}
+                {/each}
+              </div>
+            {/if}
+            {#if decision.details}
+              <pre
+                class="max-h-60 max-w-full overflow-y-auto whitespace-pre-wrap break-words font-mono text-[11.5px] leading-relaxed text-slate-300"
+              >{decision.details}</pre>
+            {/if}
+          </div>
+        {/if}
+      </div>
+    {/if}
+  </div>
+</article>

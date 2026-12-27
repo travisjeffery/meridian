@@ -1,5 +1,7 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import {
+    answerNotification,
     approveIntent,
     dismissReflectorProposal,
     dispatchQuartermaster,
@@ -16,6 +18,8 @@
   } from '../lib/api';
   import type {
     CapabilityLeaseRecord,
+    DecisionCardPayload,
+    DecisionChoice,
     NotificationCounts,
     NotificationMetadata,
     NotificationRecord,
@@ -30,6 +34,7 @@
     performWebAuthnStepUp,
     registerPasskey,
   } from '../lib/webauthn';
+  import DecisionInboxCard from './DecisionInboxCard.svelte';
 
   interface Props {
     approvals: OutboxIntentRecord[];
@@ -75,9 +80,20 @@
   let rejectReason = $state('');
   let busyId = $state<string | null>(null);
   let alertBusyId = $state<string | null>(null);
+  let overflowMenuId = $state<string | null>(null);
   let snoozeMenuId = $state<string | null>(null);
+  let focusedNotificationId = $state<string | null>(null);
+  let optimisticHiddenIds = $state<Record<string, boolean>>({});
+  let draftReplies = $state<Record<string, string>>({});
+  let failedAttempts = $state<
+    Record<string, { option_id?: string; free_text?: string; expected_content_hash?: string }>
+  >({});
   let alertErrors = $state<Record<string, string>>({});
-  let feedback = $state<{ tone: 'ok' | 'err'; text: string } | null>(null);
+  let feedback = $state<{
+    tone: 'ok' | 'err';
+    text: string;
+    undo?: { notificationId: string; label: string };
+  } | null>(null);
   let stepUpModal = $state<{
     intent: OutboxIntentRecord;
     info: StepUpRequiredError;
@@ -85,11 +101,23 @@
 
   const activeLeases = $derived(leases.filter((l) => !l.revoked));
 
+  const optimisticHiddenCount = $derived(
+    alertFilter === 'active'
+      ? notifications.filter((n) => Boolean(optimisticHiddenIds[n.notification_id])).length
+      : 0,
+  );
+
   const resolvedCounts = $derived.by<NotificationCounts>(() => {
-    if (notificationCounts) return notificationCounts;
+    if (notificationCounts) {
+      return {
+        ...notificationCounts,
+        active: Math.max(0, notificationCounts.active - optimisticHiddenCount),
+      };
+    }
     const now = Date.now();
     const counts: NotificationCounts = { active: 0, snoozed: 0, resolved: 0, dismissed: 0 };
     for (const n of notifications) {
+      if (optimisticHiddenIds[n.notification_id]) continue;
       const st = effectiveAlertState(n, now);
       if (st === 'resolved' || st === 'dismissed') {
         counts.resolved += 1;
@@ -108,22 +136,89 @@
   );
 
   const alertCards = $derived(
-    notifications.map((note) => {
-      const meta = parseAlertMeta(note.metadata_json);
-      const stateNow = effectiveAlertState(note);
-      return {
-        note,
-        meta,
-        targetPill: formatTargetPill(note),
-        ts: formatAlertTimestamp(note),
-        stateNow,
-        activeCard: stateNow === 'open' || stateNow === 'acknowledged',
-        occCount: note.occurrence_count ?? 1,
-        isBusy: alertBusyId === note.notification_id,
-        cardError: alertErrors[note.notification_id] ?? null,
-      };
-    }),
+    notifications
+      .filter((note) => !(alertFilter === 'active' && optimisticHiddenIds[note.notification_id]))
+      .map((note) => {
+        const meta = parseAlertMeta(note.metadata_json);
+        const stateNow = effectiveAlertState(note);
+        const decision = resolveCardDecision(note, meta);
+        return {
+          note,
+          meta,
+          decision,
+          targetPill: formatTargetPill(note),
+          ts: formatAlertTimestamp(note),
+          stateNow,
+          activeCard: stateNow === 'open' || stateNow === 'acknowledged',
+          occCount: note.occurrence_count ?? 1,
+          isBusy: alertBusyId === note.notification_id,
+          cardError: alertErrors[note.notification_id] ?? null,
+          canRetry:
+            Boolean(failedAttempts[note.notification_id]) ||
+            decision.last_delivery?.status === 'failed',
+        };
+      }),
   );
+
+  const activeAlertCards = $derived(alertCards.filter((c) => c.activeCard));
+
+  $effect(() => {
+    if (alertFilter !== 'active' || activeAlertCards.length === 0) {
+      if (focusedNotificationId !== null) {
+        focusedNotificationId = null;
+      }
+      return;
+    }
+    if (
+      !focusedNotificationId ||
+      !activeAlertCards.some((c) => c.note.notification_id === focusedNotificationId)
+    ) {
+      focusedNotificationId = activeAlertCards[0].note.notification_id;
+    }
+  });
+
+  function resolveCardDecision(
+    note: NotificationRecord,
+    meta: NotificationMetadata,
+  ): DecisionCardPayload {
+    if (note.decision) {
+      return note.decision;
+    }
+    const blocker = meta.blocker?.trim();
+    const title = note.title.trim();
+    const body = note.body.trim();
+    const question =
+      blocker && blocker.length > 0 && blocker.toLowerCase() !== title.toLowerCase()
+        ? blocker
+        : title || body;
+    const contextTitle =
+      title && title.toLowerCase() !== question.toLowerCase() ? title : null;
+    const summary =
+      body &&
+      body.toLowerCase() !== question.toLowerCase() &&
+      body.toLowerCase() !== (contextTitle ?? '').toLowerCase()
+        ? body
+        : null;
+    const deliveryEffect = note.target_id
+      ? `No direct answer channel for ${note.target_id} — reply prefills in Chat.`
+      : 'No direct answer channel — reply prefills in Chat.';
+    return {
+      question,
+      context_title: contextTitle,
+      summary,
+      references: [],
+      options: [],
+      details: [body, blocker && blocker !== body ? `Blocker: ${blocker}` : null]
+        .filter(Boolean)
+        .join('\n\n') || null,
+      delivery_mode: 'chat_fallback',
+      delivery_effect: deliveryEffect,
+      delivery_target: note.target_id ?? null,
+      content_hash: note.notification_id,
+      deriving_options: false,
+      last_delivery: meta.last_delivery ?? null,
+    };
+  }
 
   function effectiveAlertState(note: NotificationRecord, nowMs = Date.now()): NotificationTriageState {
     if (note.effective_triage_state) return note.effective_triage_state;
@@ -134,11 +229,6 @@
       if (!until || until <= nowMs) return 'open';
     }
     return raw;
-  }
-
-  function isAlertActive(note: NotificationRecord): boolean {
-    const st = effectiveAlertState(note);
-    return st === 'open' || st === 'acknowledged';
   }
 
   function parseAlertMeta(raw?: string): NotificationMetadata {
@@ -164,34 +254,6 @@
               ? 'run'
               : note.target_kind ?? 'target';
     return `${shortKind} · ${note.target_id}`;
-  }
-
-  function urgencyBadgeTone(urgency: string): string {
-    switch (urgency) {
-      case 'p0_critical':
-        return 'border-rose-500/50 bg-rose-500/15 text-rose-200';
-      case 'p1_action':
-        return 'border-amber-500/50 bg-amber-500/15 text-amber-200';
-      case 'p2_digest':
-        return 'border-sky-500/40 bg-sky-500/15 text-sky-200';
-      default:
-        return 'border-slate-700 bg-slate-800/80 text-slate-300';
-    }
-  }
-
-  function formatUrgencyLabel(urgency: string): string {
-    switch (urgency) {
-      case 'p0_critical':
-        return 'P0 Critical';
-      case 'p1_action':
-        return 'P1 Action';
-      case 'p2_digest':
-        return 'P2 Digest';
-      case 'p3_silent':
-        return 'P3 Silent';
-      default:
-        return urgency;
-    }
   }
 
   function formatAlertTimestamp(note: NotificationRecord): { label: string; iso: string } {
@@ -233,15 +295,174 @@
     feedback = { tone: 'err', text: msg };
   }
 
+  function hideCardOptimistically(id: string) {
+    optimisticHiddenIds = { ...optimisticHiddenIds, [id]: true };
+  }
+
+  function restoreOptimisticCard(id: string) {
+    if (optimisticHiddenIds[id]) {
+      const next = { ...optimisticHiddenIds };
+      delete next[id];
+      optimisticHiddenIds = next;
+    }
+  }
+
+  function nextFocusTargetAfter(removedId: string): string | null {
+    const list = activeAlertCards;
+    const idx = list.findIndex((c) => c.note.notification_id === removedId);
+    if (idx === -1) return list[0]?.note.notification_id ?? null;
+    return list[idx + 1]?.note.notification_id ?? list[idx - 1]?.note.notification_id ?? null;
+  }
+
+  async function focusCardDom(notificationId: string | null) {
+    focusedNotificationId = notificationId;
+    if (!notificationId) return;
+    await tick();
+    const el = document.querySelector<HTMLElement>(
+      `[data-testid="inbox-alert-card"][data-notification-id="${CSS.escape(notificationId)}"]`,
+    );
+    if (el) {
+      el.focus({ preventScroll: true });
+      el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }
+
+  async function focusReplyInputFor(notificationId: string) {
+    focusedNotificationId = notificationId;
+    await tick();
+    const input = document.querySelector<HTMLInputElement>(
+      `[data-testid="inbox-alert-card"][data-notification-id="${CSS.escape(notificationId)}"] [data-testid="decision-reply-input"]`,
+    );
+    if (input) {
+      input.focus();
+      input.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }
+
+  function setDraftReply(id: string, val: string) {
+    draftReplies = { ...draftReplies, [id]: val };
+  }
+
   async function handleAlertFilter(next: 'active' | 'snoozed' | 'resolved') {
+    overflowMenuId = null;
     snoozeMenuId = null;
+    optimisticHiddenIds = {};
     if (onAlertFilterChange) {
       await onAlertFilterChange(next);
     }
   }
 
+  async function handleSubmitDecisionAnswer(
+    note: NotificationRecord,
+    decision: DecisionCardPayload,
+    payload: { option_id?: string; free_text?: string; optionLabel?: string },
+  ) {
+    const id = note.notification_id;
+    const isDirectDelivery = decision.delivery_mode !== 'chat_fallback';
+    const nextFocusId = isDirectDelivery ? nextFocusTargetAfter(id) : id;
+    const requestPayload = {
+      option_id: payload.option_id,
+      free_text: payload.free_text,
+      expected_content_hash: decision.content_hash,
+    };
+
+    alertBusyId = id;
+    overflowMenuId = null;
+    snoozeMenuId = null;
+    clearAlertError(id);
+    feedback = null;
+
+    if (isDirectDelivery && alertFilter === 'active') {
+      hideCardOptimistically(id);
+      void focusCardDom(nextFocusId);
+    }
+
+    try {
+      const res = await answerNotification(id, requestPayload);
+      const nextFailed = { ...failedAttempts };
+      delete nextFailed[id];
+      failedAttempts = nextFailed;
+
+      if (res.delivery_status === 'fallback' && res.chat_handoff) {
+        restoreOptimisticCard(id);
+        if (payload.free_text) {
+          setDraftReply(id, '');
+        }
+        if (onOpenAlertInChat) {
+          await onOpenAlertInChat({
+            thread_id: res.chat_handoff.thread_id,
+            initial_message: res.chat_handoff.initial_message,
+            notification: res.notification,
+            reused: res.chat_handoff.reused,
+            turn_id: null,
+          });
+        } else {
+          await onRefresh();
+        }
+        return;
+      }
+
+      if (payload.free_text) {
+        setDraftReply(id, '');
+      }
+
+      const targetLabel =
+        res.delivery?.target_ref ?? decision.delivery_target ?? note.target_id ?? note.title;
+      const choiceText = payload.optionLabel ?? payload.free_text ?? 'Answer recorded';
+      // Quartermaster delivery is durable and non-undoable: show clear confirmation without fake Undo.
+      feedback = {
+        tone: 'ok',
+        text: res.already_delivered
+          ? `Already recorded on ${targetLabel}.`
+          : `Recorded on ${targetLabel}: ${choiceText}`,
+      };
+      await onRefresh();
+      restoreOptimisticCard(id);
+      if (nextFocusId) {
+        await focusCardDom(nextFocusId);
+      }
+    } catch (e) {
+      // Restore card immediately on failure, keep draft intact, and enable one-tap Retry.
+      restoreOptimisticCard(id);
+      failedAttempts = { ...failedAttempts, [id]: requestPayload };
+      setAlertError(id, e instanceof Error ? e.message : String(e));
+      await focusCardDom(id);
+    } finally {
+      alertBusyId = null;
+    }
+  }
+
+  async function handleRetryDecisionDelivery(
+    note: NotificationRecord,
+    decision: DecisionCardPayload,
+  ) {
+    const id = note.notification_id;
+    const saved = failedAttempts[id];
+    if (saved) {
+      const opt = saved.option_id
+        ? decision.options.find((o) => o.id === saved.option_id)
+        : undefined;
+      await handleSubmitDecisionAnswer(note, decision, {
+        option_id: saved.option_id,
+        free_text: saved.free_text,
+        optionLabel: opt?.label,
+      });
+      return;
+    }
+    const prev = decision.last_delivery;
+    if (prev?.selected_option_id || prev?.answer_text) {
+      await handleSubmitDecisionAnswer(note, decision, {
+        option_id: prev.selected_option_id ?? undefined,
+        free_text: prev.selected_option_id ? undefined : prev.answer_text ?? undefined,
+        optionLabel: prev.selected_option_label ?? undefined,
+      });
+    }
+  }
+
   async function handleOpenAlertInChat(note: NotificationRecord) {
     alertBusyId = note.notification_id;
+    overflowMenuId = null;
+    snoozeMenuId = null;
     clearAlertError(note.notification_id);
     feedback = null;
     try {
@@ -261,6 +482,8 @@
   async function handleDispatchFromAlert(note: NotificationRecord) {
     if (note.target_kind !== 'quartermaster' || !note.target_id) return;
     alertBusyId = note.notification_id;
+    overflowMenuId = null;
+    snoozeMenuId = null;
     clearAlertError(note.notification_id);
     feedback = null;
     try {
@@ -280,27 +503,41 @@
   }
 
   async function handleSnoozeAlert(note: NotificationRecord, preset: '1h' | 'tomorrow') {
-    alertBusyId = note.notification_id;
-    clearAlertError(note.notification_id);
+    const id = note.notification_id;
+    const nextFocusId = nextFocusTargetAfter(id);
+    alertBusyId = id;
+    overflowMenuId = null;
+    snoozeMenuId = null;
+    clearAlertError(id);
     feedback = null;
+    if (alertFilter === 'active') {
+      hideCardOptimistically(id);
+      void focusCardDom(nextFocusId);
+    }
     try {
       const res = await triageNotification(
-        note.notification_id,
+        id,
         preset === '1h'
           ? { action: 'snooze', duration_minutes: 60 }
           : { action: 'snooze', preset: 'tomorrow' },
       );
-      snoozeMenuId = null;
       const untilLabel = formatSnoozedUntil(res.notification.snoozed_until);
       feedback = {
         tone: 'ok',
         text: untilLabel
           ? `Snoozed "${note.title}" until ${untilLabel}.`
           : `Snoozed "${note.title}".`,
+        undo: { notificationId: id, label: 'Undo' },
       };
       await onRefresh();
+      restoreOptimisticCard(id);
+      if (nextFocusId) {
+        await focusCardDom(nextFocusId);
+      }
     } catch (e) {
-      setAlertError(note.notification_id, e instanceof Error ? e.message : String(e));
+      restoreOptimisticCard(id);
+      setAlertError(id, e instanceof Error ? e.message : String(e));
+      await focusCardDom(id);
     } finally {
       alertBusyId = null;
     }
@@ -310,12 +547,21 @@
     note: NotificationRecord,
     action: 'dismiss' | 'reopen' | 'acknowledge' | 'resolve',
   ) {
-    alertBusyId = note.notification_id;
-    clearAlertError(note.notification_id);
+    const id = note.notification_id;
+    const willLeaveActive =
+      alertFilter === 'active' && (action === 'dismiss' || action === 'resolve');
+    const nextFocusId = willLeaveActive ? nextFocusTargetAfter(id) : null;
+    alertBusyId = id;
+    overflowMenuId = null;
     snoozeMenuId = null;
+    clearAlertError(id);
     feedback = null;
+    if (willLeaveActive) {
+      hideCardOptimistically(id);
+      void focusCardDom(nextFocusId);
+    }
     try {
-      await triageNotification(note.notification_id, { action });
+      await triageNotification(id, { action });
       const verb =
         action === 'dismiss'
           ? 'Dismissed'
@@ -324,31 +570,157 @@
             : action === 'resolve'
               ? 'Resolved'
               : 'Acknowledged';
-      feedback = { tone: 'ok', text: `${verb} "${note.title}".` };
+      feedback = {
+        tone: 'ok',
+        text: `${verb} "${note.title}".`,
+        undo: action === 'dismiss' ? { notificationId: id, label: 'Undo' } : undefined,
+      };
       await onRefresh();
+      restoreOptimisticCard(id);
+      if (nextFocusId) {
+        await focusCardDom(nextFocusId);
+      }
     } catch (e) {
-      setAlertError(note.notification_id, e instanceof Error ? e.message : String(e));
+      restoreOptimisticCard(id);
+      setAlertError(id, e instanceof Error ? e.message : String(e));
+      if (willLeaveActive) {
+        await focusCardDom(id);
+      }
+    } finally {
+      alertBusyId = null;
+    }
+  }
+
+  async function handleUndoLocalTriage(notificationId: string) {
+    alertBusyId = notificationId;
+    feedback = null;
+    try {
+      await triageNotification(notificationId, { action: 'reopen' });
+      restoreOptimisticCard(notificationId);
+      feedback = { tone: 'ok', text: 'Restored alert to Active.' };
+      await onRefresh();
+      if (alertFilter === 'active') {
+        await focusCardDom(notificationId);
+      }
+    } catch (e) {
+      feedback = { tone: 'err', text: e instanceof Error ? e.message : String(e) };
     } finally {
       alertBusyId = null;
     }
   }
 
   async function handleUnwatchAlert(note: NotificationRecord) {
-    alertBusyId = note.notification_id;
-    clearAlertError(note.notification_id);
+    const id = note.notification_id;
+    const nextFocusId = alertFilter === 'active' ? nextFocusTargetAfter(id) : null;
+    alertBusyId = id;
+    overflowMenuId = null;
     snoozeMenuId = null;
+    clearAlertError(id);
     feedback = null;
     try {
-      await unwatchNotification(note.notification_id);
+      await unwatchNotification(id);
       feedback = {
         tone: 'ok',
         text: `Stopped watching ${note.target_id ?? note.title} and resolved alert.`,
       };
       await onRefresh();
+      if (nextFocusId) {
+        await focusCardDom(nextFocusId);
+      }
     } catch (e) {
-      setAlertError(note.notification_id, e instanceof Error ? e.message : String(e));
+      setAlertError(id, e instanceof Error ? e.message : String(e));
     } finally {
       alertBusyId = null;
+    }
+  }
+
+  function isEditableElement(el: Element | null): boolean {
+    if (!el) return false;
+    const tag = el.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    return (el as HTMLElement).isContentEditable;
+  }
+
+  function handleWindowKeydown(ev: KeyboardEvent) {
+    if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+    if (stepUpModal || editingId || rejectingId) return;
+    if (alertFilter !== 'active' || activeAlertCards.length === 0) return;
+
+    const activeEl = document.activeElement;
+    if (ev.key === 'Escape') {
+      if (overflowMenuId || snoozeMenuId) {
+        ev.preventDefault();
+        overflowMenuId = null;
+        snoozeMenuId = null;
+      } else if (isEditableElement(activeEl) && focusedNotificationId) {
+        ev.preventDefault();
+        void focusCardDom(focusedNotificationId);
+      }
+      return;
+    }
+
+    if (isEditableElement(activeEl)) return;
+
+    const currentIdx = Math.max(
+      0,
+      activeAlertCards.findIndex((c) => c.note.notification_id === focusedNotificationId),
+    );
+    const current = activeAlertCards[currentIdx];
+    if (!current || current.isBusy) return;
+
+    const key = ev.key.toLowerCase();
+    if (key === 'j' || ev.key === 'ArrowDown') {
+      ev.preventDefault();
+      const nextIdx = Math.min(activeAlertCards.length - 1, currentIdx + 1);
+      void focusCardDom(activeAlertCards[nextIdx].note.notification_id);
+      return;
+    }
+    if (key === 'k' || ev.key === 'ArrowUp') {
+      ev.preventDefault();
+      const prevIdx = Math.max(0, currentIdx - 1);
+      void focusCardDom(activeAlertCards[prevIdx].note.notification_id);
+      return;
+    }
+    if (key === 'r') {
+      ev.preventDefault();
+      void focusReplyInputFor(current.note.notification_id);
+      return;
+    }
+    if (key === 'e') {
+      ev.preventDefault();
+      const id = current.note.notification_id;
+      overflowMenuId = overflowMenuId === id ? null : id;
+      if (overflowMenuId !== id) snoozeMenuId = null;
+      return;
+    }
+    if (ev.key === '1' || ev.key === '2' || ev.key === '3') {
+      const idx = Number.parseInt(ev.key, 10) - 1;
+      const opt = current.decision.options[idx];
+      if (opt) {
+        ev.preventDefault();
+        void handleSubmitDecisionAnswer(current.note, current.decision, {
+          option_id: opt.id,
+          optionLabel: opt.label,
+        });
+      }
+      return;
+    }
+    // Enter confirms the recommended option ONLY when focus is directly on the card itself
+    // (never when focus is inside a text field, link, or button).
+    if (
+      ev.key === 'Enter' &&
+      activeEl instanceof HTMLElement &&
+      activeEl.dataset.testid === 'inbox-alert-card' &&
+      activeEl.dataset.notificationId === current.note.notification_id
+    ) {
+      const rec = current.decision.options.find((o) => o.recommended);
+      if (rec) {
+        ev.preventDefault();
+        void handleSubmitDecisionAnswer(current.note, current.decision, {
+          option_id: rec.id,
+          optionLabel: rec.label,
+        });
+      }
     }
   }
 
@@ -651,6 +1023,8 @@
   }
 </script>
 
+<svelte:window onkeydown={handleWindowKeydown} />
+
 <div class="mx-auto flex w-full max-w-3xl flex-col gap-3 py-4" data-testid="inbox-view">
   <!-- Compact controls & WebAuthn / Web Push status -->
   <div class="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-800/80 bg-raised p-3">
@@ -726,6 +1100,16 @@
         : 'border-rose-500/40 bg-rose-500/10 text-rose-200'}"
     >
       <span class="min-w-0 flex-1 break-words">{feedback.text}</span>
+      {#if feedback.undo}
+        <button
+          type="button"
+          data-testid="inbox-undo-button"
+          class="touch-target shrink-0 rounded-lg border border-teal-400/60 bg-teal-500/20 px-3 text-xs font-semibold text-teal-100 hover:bg-teal-500/30"
+          onclick={() => feedback?.undo && void handleUndoLocalTriage(feedback.undo.notificationId)}
+        >
+          {feedback.undo.label}
+        </button>
+      {/if}
       <button type="button" class="touch-target shrink-0 px-2" onclick={() => (feedback = null)}>
         ✕
       </button>
@@ -974,7 +1358,7 @@
     {/each}
   {/if}
 
-  <!-- Actionable Recent Alerts & Watch Notices -->
+  <!-- Actionable Decision Inbox Cards & Watch Notices -->
   {#if totalAlertCount > 0 || notifications.length > 0 || alertFilter !== 'active'}
     <section
       data-testid="inbox-notifications-section"
@@ -983,11 +1367,27 @@
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="min-w-0">
           <div class="text-xs font-semibold text-slate-100">
-            Recent Alerts &amp; Watch Notices ({notifications.length})
+            Needs Attention &amp; Decisions ({alertCards.length})
           </div>
           <div class="text-[11px] text-slate-400">
-            Stateful triage · auto-reconciles when targets clear
+            One-tap decisions &amp; inline replies · auto-reconciles when targets clear
           </div>
+          {#if alertFilter === 'active' && activeAlertCards.length > 0}
+            <div
+              data-testid="decision-keyboard-hints"
+              class="hidden sm:flex flex-wrap items-center gap-x-2 gap-y-0.5 pt-1 text-[10.5px] font-mono text-slate-500"
+            >
+              <span>J/K navigate</span>
+              <span>·</span>
+              <span>1–3 choose</span>
+              <span>·</span>
+              <span>↵ confirm default</span>
+              <span>·</span>
+              <span>R reply</span>
+              <span>·</span>
+              <span>E more</span>
+            </div>
+          {/if}
         </div>
         <div class="flex flex-wrap items-center gap-1.5">
           <button
@@ -1023,13 +1423,13 @@
         </div>
       </div>
 
-      {#if notifications.length === 0}
+      {#if alertCards.length === 0}
         <div
           data-testid="inbox-alerts-empty"
           class="rounded-xl border border-slate-800/80 bg-base px-4 py-5 text-center text-xs text-slate-400"
         >
           {#if alertFilter === 'active'}
-            No active alerts — all caught up.
+            Inbox Zero — no active decisions or alerts.
           {:else if alertFilter === 'snoozed'}
             No snoozed alerts.
           {:else}
@@ -1039,244 +1439,55 @@
       {:else}
         <div class="space-y-2.5">
           {#each alertCards as card (card.note.notification_id)}
-            <article
-              data-testid="inbox-alert-card"
-              data-notification-id={card.note.notification_id}
-              data-triage-state={card.stateNow}
-              class="w-full max-w-full rounded-xl border p-3 transition {card.activeCard
-                ? card.note.urgency === 'p0_critical'
-                  ? 'border-rose-500/45 bg-danger-surface'
-                  : card.note.urgency === 'p1_action'
-                    ? 'border-amber-500/35 bg-raised'
-                    : 'border-slate-800 bg-base'
-                : 'border-slate-800/80 bg-base/80'}"
-            >
-              <div data-testid="inbox-notification-card" class="space-y-2.5">
-                <!-- Header: badges + title + timestamp -->
-                <div class="flex flex-wrap items-start justify-between gap-2">
-                  <div class="min-w-0 flex-1 space-y-1.5">
-                    <div class="flex flex-wrap items-center gap-1.5">
-                      <span
-                        data-testid="alert-severity-badge"
-                        class="rounded-md border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide {urgencyBadgeTone(card.note.urgency)}"
-                      >
-                        {formatUrgencyLabel(card.note.urgency)}
-                      </span>
-                      {#if card.targetPill}
-                        <span
-                          data-testid="alert-target-pill"
-                          class="max-w-full break-all rounded-md border border-slate-700/80 bg-slate-900 px-2 py-0.5 font-mono text-[10.5px] text-teal-200"
-                        >
-                          {card.targetPill}
-                        </span>
-                      {/if}
-                      {#if card.occCount > 1}
-                        <span
-                          data-testid="alert-occurrence-pill"
-                          class="rounded-md border border-indigo-400/40 bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-indigo-200"
-                        >
-                          x{card.occCount}
-                        </span>
-                      {/if}
-                      {#if card.stateNow !== 'open'}
-                        <span
-                          data-testid="alert-state-badge"
-                          class="rounded-md border border-slate-700 bg-slate-800/90 px-1.5 py-0.5 text-[10px] uppercase text-slate-300"
-                        >
-                          {card.stateNow}
-                        </span>
-                      {/if}
-                    </div>
-                    <div class="text-[13px] font-semibold leading-snug text-slate-100 break-words">
-                      {card.note.title}
-                    </div>
-                  </div>
-                  <time
-                    datetime={card.ts.iso}
-                    title={card.ts.iso}
-                    class="shrink-0 font-mono text-[11px] text-slate-400"
-                  >
-                    {card.ts.label}
-                  </time>
-                </div>
-
-                <!-- Body + Pre-triage summary (blocker & suggested next action) -->
-                <p class="text-xs leading-relaxed text-slate-200 break-words">
-                  {card.note.body}
-                </p>
-
-                {#if card.meta.blocker && card.meta.blocker.trim() !== card.note.body.trim()}
-                  <div
-                    data-testid="alert-blocker"
-                    class="rounded-lg border border-amber-500/25 bg-amber-500/5 px-2.5 py-1.5 text-xs text-amber-100/95 break-words"
-                  >
-                    <span class="font-semibold text-amber-300">Blocker:</span>
-                    {card.meta.blocker}
-                  </div>
-                {/if}
-
-                {#if card.meta.suggested_next_action}
-                  <div
-                    data-testid="alert-next-action"
-                    class="rounded-lg border border-teal-500/20 bg-teal-500/5 px-2.5 py-1.5 text-[11.5px] text-slate-200 break-words"
-                  >
-                    <span class="font-semibold text-teal-300">Next:</span>
-                    {card.meta.suggested_next_action}
-                  </div>
-                {/if}
-
-                {#if card.stateNow === 'snoozed' && card.note.snoozed_until}
-                  <div
-                    data-testid="alert-snoozed-until"
-                    class="text-[11px] font-mono text-amber-300/90"
-                  >
-                    Snoozed until {formatSnoozedUntil(card.note.snoozed_until)}
-                  </div>
-                {/if}
-
-                {#if card.cardError}
-                  <div
-                    role="alert"
-                    data-testid="alert-error"
-                    class="rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-200 break-words"
-                  >
-                    {card.cardError}
-                  </div>
-                {/if}
-
-                <!-- Action row (>=44px touch targets, wraps cleanly on 375px iPhone SE) -->
-                <div class="flex flex-wrap items-center gap-1.5 pt-0.5">
-                  {#if card.activeCard}
-                    <button
-                      type="button"
-                      data-testid="alert-open-in-chat"
-                      disabled={card.isBusy}
-                      class="touch-target rounded-xl bg-teal-400 px-3.5 text-xs font-semibold text-slate-950 hover:bg-teal-300 disabled:opacity-40"
-                      onclick={() => void handleOpenAlertInChat(card.note)}
-                    >
-                      Open in Chat
-                    </button>
-
-                    {#if card.note.target_kind === 'quartermaster' && card.note.target_id}
-                      <button
-                        type="button"
-                        data-testid="alert-dispatch"
-                        disabled={card.isBusy}
-                        class="touch-target rounded-xl border border-amber-400/50 bg-amber-500/15 px-3 text-xs font-semibold text-amber-100 hover:bg-amber-500/25 disabled:opacity-40"
-                        onclick={() => void handleDispatchFromAlert(card.note)}
-                      >
-                        Dispatch
-                      </button>
-                    {/if}
-
-                    <button
-                      type="button"
-                      data-testid="alert-snooze"
-                      disabled={card.isBusy}
-                      aria-expanded={snoozeMenuId === card.note.notification_id}
-                      class="touch-target rounded-xl border border-slate-700 bg-slate-900/80 px-3 text-xs font-medium text-slate-200 hover:border-amber-400/60 disabled:opacity-40"
-                      onclick={() => {
-                        snoozeMenuId =
-                          snoozeMenuId === card.note.notification_id
-                            ? null
-                            : card.note.notification_id;
-                      }}
-                    >
-                      Snooze
-                    </button>
-
-                    <button
-                      type="button"
-                      data-testid="alert-dismiss"
-                      disabled={card.isBusy}
-                      class="touch-target rounded-xl border border-slate-700 bg-slate-900/80 px-3 text-xs font-medium text-slate-300 hover:border-rose-400/60 hover:text-rose-200 disabled:opacity-40"
-                      onclick={() => void handleTriageAlert(card.note, 'dismiss')}
-                    >
-                      Dismiss
-                    </button>
-
-                    {#if card.note.watch_active}
-                      <button
-                        type="button"
-                        data-testid="alert-unwatch"
-                        disabled={card.isBusy}
-                        class="touch-target rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 text-xs font-medium text-rose-200 hover:bg-rose-500/20 disabled:opacity-40"
-                        onclick={() => void handleUnwatchAlert(card.note)}
-                      >
-                        Unwatch
-                      </button>
-                    {/if}
-                  {:else}
-                    <button
-                      type="button"
-                      data-testid="alert-reopen"
-                      disabled={card.isBusy}
-                      class="touch-target rounded-xl border border-teal-400/60 bg-teal-500/15 px-3.5 text-xs font-semibold text-teal-100 hover:bg-teal-500/25 disabled:opacity-40"
-                      onclick={() => void handleTriageAlert(card.note, 'reopen')}
-                    >
-                      Reopen
-                    </button>
-
-                    <button
-                      type="button"
-                      data-testid="alert-open-in-chat"
-                      disabled={card.isBusy}
-                      class="touch-target rounded-xl border border-slate-700 bg-slate-900/80 px-3 text-xs font-medium text-slate-200 hover:border-teal-400/60 disabled:opacity-40"
-                      onclick={() => void handleOpenAlertInChat(card.note)}
-                    >
-                      Open in Chat
-                    </button>
-
-                    {#if card.note.watch_active}
-                      <button
-                        type="button"
-                        data-testid="alert-unwatch"
-                        disabled={card.isBusy}
-                        class="touch-target rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 text-xs font-medium text-rose-200 hover:bg-rose-500/20 disabled:opacity-40"
-                        onclick={() => void handleUnwatchAlert(card.note)}
-                      >
-                        Unwatch
-                      </button>
-                    {/if}
-                  {/if}
-                </div>
-
-                <!-- Inline Snooze preset row -->
-                {#if snoozeMenuId === card.note.notification_id && card.activeCard}
-                  <div
-                    data-testid="alert-snooze-options"
-                    class="flex flex-wrap items-center gap-1.5 rounded-xl border border-amber-500/30 bg-amber-500/5 p-2"
-                  >
-                    <span class="px-1 text-[11px] font-medium text-amber-200">Snooze:</span>
-                    <button
-                      type="button"
-                      data-testid="alert-snooze-1h"
-                      disabled={card.isBusy}
-                      class="touch-target rounded-xl border border-amber-400/50 bg-amber-500/15 px-3 text-xs font-semibold text-amber-100 hover:bg-amber-500/25 disabled:opacity-40"
-                      onclick={() => void handleSnoozeAlert(card.note, '1h')}
-                    >
-                      1h
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="alert-snooze-tomorrow"
-                      disabled={card.isBusy}
-                      class="touch-target rounded-xl border border-amber-400/50 bg-amber-500/15 px-3 text-xs font-semibold text-amber-100 hover:bg-amber-500/25 disabled:opacity-40"
-                      onclick={() => void handleSnoozeAlert(card.note, 'tomorrow')}
-                    >
-                      Tomorrow
-                    </button>
-                    <button
-                      type="button"
-                      class="touch-target rounded-xl border border-slate-700 px-3 text-xs text-slate-300"
-                      onclick={() => (snoozeMenuId = null)}
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                {/if}
-              </div>
-            </article>
+            <DecisionInboxCard
+              note={card.note}
+              meta={card.meta}
+              decision={card.decision}
+              targetPill={card.targetPill}
+              timestamp={card.ts}
+              stateNow={card.stateNow}
+              activeCard={card.activeCard}
+              occCount={card.occCount}
+              isBusy={card.isBusy}
+              isFocused={focusedNotificationId === card.note.notification_id}
+              overflowOpen={overflowMenuId === card.note.notification_id}
+              snoozeOpen={snoozeMenuId === card.note.notification_id}
+              cardError={card.cardError}
+              canRetry={card.canRetry}
+              draftText={draftReplies[card.note.notification_id] ?? ''}
+              {formatSnoozedUntil}
+              onFocusCard={() => {
+                if (card.activeCard) {
+                  focusedNotificationId = card.note.notification_id;
+                }
+              }}
+              onToggleOverflow={() => {
+                const id = card.note.notification_id;
+                overflowMenuId = overflowMenuId === id ? null : id;
+                if (overflowMenuId !== id) snoozeMenuId = null;
+              }}
+              onToggleSnooze={() => {
+                const id = card.note.notification_id;
+                snoozeMenuId = snoozeMenuId === id ? null : id;
+              }}
+              onDraftChange={(val) => setDraftReply(card.note.notification_id, val)}
+              onSelectOption={(choice) =>
+                void handleSubmitDecisionAnswer(card.note, card.decision, {
+                  option_id: choice.id,
+                  optionLabel: choice.label,
+                })}
+              onSubmitReply={(text) =>
+                void handleSubmitDecisionAnswer(card.note, card.decision, {
+                  free_text: text,
+                })}
+              onRetryDelivery={() => void handleRetryDecisionDelivery(card.note, card.decision)}
+              onOpenInChat={() => void handleOpenAlertInChat(card.note)}
+              onDispatch={() => void handleDispatchFromAlert(card.note)}
+              onSnooze={(preset) => void handleSnoozeAlert(card.note, preset)}
+              onDismiss={() => void handleTriageAlert(card.note, 'dismiss')}
+              onReopen={() => void handleTriageAlert(card.note, 'reopen')}
+              onUnwatch={() => void handleUnwatchAlert(card.note)}
+            />
           {/each}
         </div>
       {/if}

@@ -1,3 +1,4 @@
+use crate::decision::DecisionDerivationTracker;
 use crate::media::MediaService;
 use crate::quartermaster::{QuartermasterBridge, QuartermasterError};
 use crate::sprint3::{AtlasServices, WheelJob};
@@ -25,12 +26,13 @@ use meridian_notify::{NotificationRequest, NotificationRouter, PushSubscriptionT
 use meridian_storage::Storage;
 use meridian_types::{
     ApprovalState, BudgetEnvelope, BudgetUsage, CallId, CapabilityClass, CapabilityMask, CasHash,
-    CompactionId, CriticVerdict, DeadLetterResolution, EventEnvelope, EventPayload, HarnessKind,
-    HarnessRole, LeaseId, MediaAttachmentDto, MediaId, MediaKind, MeridianConfig, ModelFamily,
-    ModelTier, NodeId, NodeKind, NotificationId, NotificationTriageAction, NotificationTriageState,
-    OutboxIntentId, OutboxState, ReconcileOutcome, ResolvedAgyModelConfig, SecretScrubber,
-    SecurityLayer, ThreadId, TimestampMs, TurnId, TurnState, WatchId, WatchKind, WatchSource,
-    WatchStatus, derive_notification_target, is_snooze_expired, supports_remote_idempotency_key,
+    CompactionId, CriticVerdict, DeadLetterResolution, DecisionDeliveryMode,
+    DecisionDeliveryStatus, EventEnvelope, EventPayload, HarnessKind, HarnessRole, LeaseId,
+    MediaAttachmentDto, MediaId, MediaKind, MeridianConfig, ModelFamily, ModelTier, NodeId,
+    NodeKind, NotificationId, NotificationTriageAction, NotificationTriageState, OutboxIntentId,
+    OutboxState, ReconcileOutcome, ResolvedAgyModelConfig, SecretScrubber, SecurityLayer, ThreadId,
+    TimestampMs, TurnId, TurnState, WatchId, WatchKind, WatchSource, WatchStatus,
+    derive_notification_target, is_snooze_expired, supports_remote_idempotency_key,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -281,6 +283,7 @@ pub struct RuntimeHandle {
     harness_router: HarnessRouter,
     notifier: NotificationRouter,
     atlas: AtlasServices,
+    decision_derivations: DecisionDerivationTracker,
     scrubber: Arc<SecretScrubber>,
     config: Arc<MeridianConfig>,
     root_cancel: CancellationToken,
@@ -380,6 +383,7 @@ impl RuntimeHandle {
             harness_router: harness_router.clone(),
             notifier: notifier.clone(),
             atlas: atlas.clone(),
+            decision_derivations: DecisionDerivationTracker::new(),
             scrubber: scrubber.clone(),
             config: config_arc.clone(),
             root_cancel: root_cancel.clone(),
@@ -421,6 +425,10 @@ impl RuntimeHandle {
 
     pub fn atlas(&self) -> &AtlasServices {
         &self.atlas
+    }
+
+    pub fn decision_derivations(&self) -> &DecisionDerivationTracker {
+        &self.decision_derivations
     }
 
     pub fn storage(&self) -> &Storage {
@@ -1266,6 +1274,29 @@ impl RuntimeHandle {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub async fn invoke_helium_prompt(
+        &self,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        system_prompt: &str,
+        compiled_prompt: String,
+        user_message: String,
+        timeout: Duration,
+        parent_cancel: CancellationToken,
+    ) -> Result<String, String> {
+        self.invoke_helium_step(
+            thread_id,
+            turn_id,
+            system_prompt,
+            compiled_prompt,
+            user_message,
+            timeout,
+            parent_cancel,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn invoke_helium_step(
         &self,
         thread_id: ThreadId,
@@ -1696,6 +1727,41 @@ impl RuntimeHandle {
             })
             .await?;
         Ok(!outcome.is_empty())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_notification_answer(
+        &self,
+        notification_id: NotificationId,
+        delivery_mode: DecisionDeliveryMode,
+        delivery_status: DecisionDeliveryStatus,
+        target_ref: Option<String>,
+        selected_option_id: Option<String>,
+        selected_option_label: Option<String>,
+        answer_text: Option<String>,
+        error: Option<String>,
+    ) -> Result<NotificationRecord, RuntimeError> {
+        self.send_data(KernelInput::RecordNotificationAnswer {
+            notification_id,
+            delivery_mode,
+            delivery_status,
+            target_ref,
+            selected_option_id,
+            selected_option_label,
+            answer_text,
+            error,
+        })
+        .await?;
+        let updated =
+            self.storage
+                .get_notification(notification_id)?
+                .ok_or(RuntimeError::Kernel(KernelError::NotificationNotFound(
+                    notification_id,
+                )))?;
+        if delivery_status == DecisionDeliveryStatus::Delivered {
+            self.notifier.acknowledge_escalation(&updated.dedup_key);
+        }
+        Ok(updated)
     }
 
     pub async fn append_thread_notice(
@@ -5179,6 +5245,9 @@ pub fn event_to_stream_frame(state: &KernelState, ev: &EventEnvelope) -> Option<
         }
         | EventPayload::NotificationThreadLinked {
             notification_id, ..
+        }
+        | EventPayload::NotificationAnswered {
+            notification_id, ..
         } => {
             let mut f = StreamFrame::empty("notification_updated");
             f.global_seq = Some(ev.global_seq);
@@ -5335,6 +5404,9 @@ pub fn event_to_replay_frame(ev: &EventEnvelope) -> Option<StreamFrame> {
             notification_id, ..
         }
         | EventPayload::NotificationThreadLinked {
+            notification_id, ..
+        }
+        | EventPayload::NotificationAnswered {
             notification_id, ..
         } => {
             let mut f = StreamFrame::empty("notification_updated");

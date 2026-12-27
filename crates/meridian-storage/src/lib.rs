@@ -10,21 +10,22 @@ pub use cas::{CasBlobMeta, CasError, CasStore};
 use meridian_kernel::{
     CapabilityLeaseRecord, Kernel, KernelError, KernelState, MessageRecord, NotificationRecord,
     OutboxIntentRecord, SecurityViolationRecord, TaskEdgeRecord, TaskNodeRecord, ThreadRecord,
-    ToolCallRecord, TurnRecord,
+    ToolCallRecord, TurnRecord, merge_notification_answer_metadata,
 };
 use meridian_types::{
     ApprovalState, ArtifactId, ArtifactRecord, BackupManifest, BudgetEnvelope, BudgetUsage,
     CadenceId, CadenceRecord, CadenceSpec, CallId, CasHash, CasPointerStub, CompactionId,
-    CompactionNode, EdgeCondition, EventActor, EventEnvelope, EventId, EventPayload, FeedbackId,
-    FeedbackRecord, FeedbackSignalKind, HarnessKind, LeaseId, MediaAttachmentRecord, MediaId,
-    MediaKind, MessageId, ModelTier, NodeId, NodeKind, NotificationCounts, NotificationFilterState,
-    NotificationId, NotificationTriageState, NotificationUrgency, OutboxIntentId, OutboxState,
-    ProactiveRunId, ProactiveRunRecord, ReflectorProposalId, ReflectorProposalKind,
-    ReflectorProposalRecord, ReflectorProposalStatus, SecurityLayer, SentinelId, SentinelRecord,
-    SentinelSnooze, SentinelSpec, ThreadId, ThreadTitleSource, TimestampMs, ToolState, TraceId,
-    TurnId, TurnState, WatchId, WatchKind, WatchRecord, WatchSource, WatchStatus, WorkerState,
-    derive_notification_target, format_rfc3339_utc_ms, is_notification_effectively_active,
-    is_snooze_expired, parse_target_key,
+    CompactionNode, DecisionCardPayload, DecisionDeliveryMode, DecisionDeliveryRecord,
+    DecisionDeliveryStatus, DerivedDecisionOptions, EdgeCondition, EventActor, EventEnvelope,
+    EventId, EventPayload, FeedbackId, FeedbackRecord, FeedbackSignalKind, HarnessKind, LeaseId,
+    MediaAttachmentRecord, MediaId, MediaKind, MessageId, ModelTier, NodeId, NodeKind,
+    NotificationCounts, NotificationFilterState, NotificationId, NotificationTriageState,
+    NotificationUrgency, OutboxIntentId, OutboxState, ProactiveRunId, ProactiveRunRecord,
+    ReflectorProposalId, ReflectorProposalKind, ReflectorProposalRecord, ReflectorProposalStatus,
+    SecurityLayer, SentinelId, SentinelRecord, SentinelSnooze, SentinelSpec, ThreadId,
+    ThreadTitleSource, TimestampMs, ToolState, TraceId, TurnId, TurnState, WatchId, WatchKind,
+    WatchRecord, WatchSource, WatchStatus, WorkerState, derive_notification_target,
+    format_rfc3339_utc_ms, is_notification_effectively_active, is_snooze_expired, parse_target_key,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -49,6 +50,7 @@ const NOTIFICATION_TRIAGE_SCHEMA_SQL: &str =
     include_str!("../../../migrations/0008_notification_triage.sql");
 const THREAD_TITLE_SOURCE_SCHEMA_SQL: &str =
     include_str!("../../../migrations/0009_thread_title_source.sql");
+const DECISION_INBOX_SCHEMA_SQL: &str = include_str!("../../../migrations/0010_decision_inbox.sql");
 const READER_POOL_SIZE: usize = 8;
 
 const NOTIFICATION_SELECT_SQL: &str =
@@ -1309,6 +1311,360 @@ impl Storage {
                 targets.insert((kind, target));
             }
             Ok((ids, targets))
+        })
+    }
+
+    // =========================================================================
+    // Decision Inbox Context Cache, Helium Options Cache & Delivery Audit
+    // =========================================================================
+
+    pub fn get_decision_context_cache(
+        &self,
+        target_key: &str,
+    ) -> Result<Option<CachedDecisionContext>, StorageError> {
+        self.with_reader(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT target_key, content_hash, decision_json, source_kind, option_source,
+                            fetched_at_ms, updated_at_ms
+                     FROM decision_context_cache
+                     WHERE target_key = ?1",
+                    params![target_key],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, i64>(5)?,
+                            r.get::<_, i64>(6)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((
+                target_key,
+                content_hash,
+                decision_json,
+                source_kind,
+                option_source,
+                fetched_at_ms,
+                updated_at_ms,
+            )) = row
+            else {
+                return Ok(None);
+            };
+            let payload: DecisionCardPayload = serde_json::from_str(&decision_json)
+                .map_err(|e| StorageError::CorruptRow(format!("decision_json: {e}")))?;
+            Ok(Some(CachedDecisionContext {
+                target_key,
+                content_hash,
+                payload,
+                source_kind,
+                option_source,
+                fetched_at_ms,
+                updated_at_ms,
+            }))
+        })
+    }
+
+    pub fn upsert_decision_context_cache(
+        &self,
+        target_key: &str,
+        source_kind: &str,
+        payload: &DecisionCardPayload,
+        fetched_at_ms: TimestampMs,
+        updated_at_ms: TimestampMs,
+    ) -> Result<(), StorageError> {
+        let decision_json = serde_json::to_string(payload)?;
+        let option_source = match payload.option_source {
+            Some(s) => s.as_str(),
+            None => "none",
+        };
+        let conn = self.writer.lock().expect("writer mutex poisoned");
+        conn.execute(
+            "INSERT INTO decision_context_cache
+             (target_key, content_hash, decision_json, source_kind, option_source, fetched_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(target_key) DO UPDATE SET
+                 content_hash = excluded.content_hash,
+                 decision_json = excluded.decision_json,
+                 source_kind = excluded.source_kind,
+                 option_source = excluded.option_source,
+                 fetched_at_ms = excluded.fetched_at_ms,
+                 updated_at_ms = excluded.updated_at_ms",
+            params![
+                target_key,
+                payload.content_hash,
+                decision_json,
+                source_kind,
+                option_source,
+                fetched_at_ms,
+                updated_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_derived_decision_options(
+        &self,
+        content_hash: &str,
+    ) -> Result<Option<DerivedDecisionOptions>, StorageError> {
+        self.with_reader(|conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT options_json FROM decision_options_cache WHERE content_hash = ?1",
+                    params![content_hash],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(json_str) = raw else {
+                return Ok(None);
+            };
+            let parsed: DerivedDecisionOptions = serde_json::from_str(&json_str)
+                .map_err(|e| StorageError::CorruptRow(format!("options_json: {e}")))?;
+            Ok(Some(parsed))
+        })
+    }
+
+    pub fn upsert_derived_decision_options(
+        &self,
+        content_hash: &str,
+        derived: &DerivedDecisionOptions,
+        model_name: Option<&str>,
+        now_ms: TimestampMs,
+    ) -> Result<(), StorageError> {
+        let options_json = serde_json::to_string(derived)?;
+        let conn = self.writer.lock().expect("writer mutex poisoned");
+        conn.execute(
+            "INSERT INTO decision_options_cache
+             (content_hash, options_json, model_name, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(content_hash) DO UPDATE SET
+                 options_json = excluded.options_json,
+                 model_name = excluded.model_name,
+                 created_at_ms = excluded.created_at_ms",
+            params![content_hash, options_json, model_name, now_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_notification_delivery(
+        &self,
+        notification_id: NotificationId,
+    ) -> Result<Option<DecisionDeliveryRecord>, StorageError> {
+        self.with_reader(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT delivery_status, delivery_mode, target_ref, selected_option_id,
+                            selected_option_label, answer_text, error_text, attempted_at, delivered_at
+                     FROM notification_decision_deliveries
+                     WHERE notification_id = ?1",
+                    params![notification_id.to_string()],
+                    read_delivery_row,
+                )
+                .optional()?;
+            match row {
+                Some(r) => Ok(Some(decode_delivery_row(r)?)),
+                None => Ok(None),
+            }
+        })
+    }
+
+    pub fn list_notification_deliveries(
+        &self,
+        ids: &[NotificationId],
+    ) -> Result<HashMap<NotificationId, DecisionDeliveryRecord>, StorageError> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT notification_id, delivery_status, delivery_mode, target_ref,
+                        selected_option_id, selected_option_label, answer_text,
+                        error_text, attempted_at, delivered_at
+                 FROM notification_decision_deliveries",
+            )?;
+            let wanted: HashSet<String> = ids.iter().map(ToString::to_string).collect();
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        (
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                            r.get::<_, Option<String>>(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                            r.get::<_, Option<String>>(6)?,
+                            r.get::<_, Option<String>>(7)?,
+                            r.get::<_, String>(8)?,
+                            r.get::<_, Option<String>>(9)?,
+                        ),
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut out = HashMap::new();
+            for (id_s, raw) in rows {
+                if wanted.contains(&id_s)
+                    && let Ok(nid) = NotificationId::from_str(&id_s)
+                {
+                    out.insert(nid, decode_delivery_row(raw)?);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Atomically claims an in-flight decision delivery slot for `notification_id`.
+    /// Prevents concurrent double-submits from invoking Quartermaster write CLIs twice.
+    pub fn begin_notification_delivery(
+        &self,
+        input: &BeginNotificationDeliveryInput,
+    ) -> Result<DeliveryClaimResult, StorageError> {
+        let mut conn = self.writer.lock().expect("writer mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        let existing = tx
+            .query_row(
+                "SELECT delivery_status, delivery_mode, target_ref, selected_option_id,
+                        selected_option_label, answer_text, error_text, attempted_at, delivered_at,
+                        content_hash, updated_at_ms
+                 FROM notification_decision_deliveries
+                 WHERE notification_id = ?1",
+                params![input.notification_id.to_string()],
+                |r| {
+                    Ok((
+                        (
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                            r.get::<_, Option<String>>(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                            r.get::<_, Option<String>>(6)?,
+                            r.get::<_, String>(7)?,
+                            r.get::<_, Option<String>>(8)?,
+                        ),
+                        r.get::<_, Option<String>>(9)?,
+                        r.get::<_, i64>(10)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        if let Some((raw_rec, existing_hash, updated_at_ms)) = existing {
+            let decoded = decode_delivery_row(raw_rec)?;
+            if decoded.status == DecisionDeliveryStatus::Delivered
+                && (input.notification_is_resolved
+                    || existing_hash.as_deref() == Some(input.content_hash.as_str()))
+            {
+                tx.commit()?;
+                return Ok(DeliveryClaimResult::AlreadyDelivered(decoded));
+            }
+            if decoded.status == DecisionDeliveryStatus::Pending
+                && input.now_ms.saturating_sub(updated_at_ms) < 60_000
+            {
+                tx.commit()?;
+                return Ok(DeliveryClaimResult::InProgress);
+            }
+        }
+
+        let attempted_at = format_rfc3339_utc_ms(input.now_ms);
+        tx.execute(
+            "INSERT INTO notification_decision_deliveries
+             (notification_id, delivery_status, delivery_mode, target_ref, selected_option_id,
+              selected_option_label, answer_text, formatted_payload, content_hash, error_text,
+              attempted_at, delivered_at, updated_at_ms)
+             VALUES (?1, 'pending', ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, NULL, ?10)
+             ON CONFLICT(notification_id) DO UPDATE SET
+                 delivery_status = 'pending',
+                 delivery_mode = excluded.delivery_mode,
+                 target_ref = excluded.target_ref,
+                 selected_option_id = excluded.selected_option_id,
+                 selected_option_label = excluded.selected_option_label,
+                 answer_text = excluded.answer_text,
+                 formatted_payload = excluded.formatted_payload,
+                 content_hash = excluded.content_hash,
+                 error_text = NULL,
+                 attempted_at = excluded.attempted_at,
+                 delivered_at = NULL,
+                 updated_at_ms = excluded.updated_at_ms",
+            params![
+                input.notification_id.to_string(),
+                input.delivery_mode.as_str(),
+                input.target_ref,
+                input.selected_option_id,
+                input.selected_option_label,
+                input.answer_text,
+                input.formatted_payload,
+                input.content_hash,
+                attempted_at,
+                input.now_ms,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(DeliveryClaimResult::Claimed)
+    }
+
+    /// Finalizes a claimed delivery slot (`delivered`, `failed`, or `fallback`).
+    pub fn finish_notification_delivery(
+        &self,
+        input: &FinishNotificationDeliveryInput,
+    ) -> Result<DecisionDeliveryRecord, StorageError> {
+        let attempted_at = format_rfc3339_utc_ms(input.now_ms);
+        let delivered_at = if input.status == DecisionDeliveryStatus::Delivered {
+            Some(attempted_at.clone())
+        } else {
+            None
+        };
+        let conn = self.writer.lock().expect("writer mutex poisoned");
+        conn.execute(
+            "INSERT INTO notification_decision_deliveries
+             (notification_id, delivery_status, delivery_mode, target_ref, selected_option_id,
+              selected_option_label, answer_text, formatted_payload, content_hash, error_text,
+              attempted_at, delivered_at, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(notification_id) DO UPDATE SET
+                 delivery_status = excluded.delivery_status,
+                 delivery_mode = excluded.delivery_mode,
+                 target_ref = excluded.target_ref,
+                 selected_option_id = excluded.selected_option_id,
+                 selected_option_label = excluded.selected_option_label,
+                 answer_text = excluded.answer_text,
+                 formatted_payload = excluded.formatted_payload,
+                 content_hash = excluded.content_hash,
+                 error_text = excluded.error_text,
+                 attempted_at = excluded.attempted_at,
+                 delivered_at = excluded.delivered_at,
+                 updated_at_ms = excluded.updated_at_ms",
+            params![
+                input.notification_id.to_string(),
+                input.status.as_str(),
+                input.delivery_mode.as_str(),
+                input.target_ref,
+                input.selected_option_id,
+                input.selected_option_label,
+                input.answer_text,
+                input.formatted_payload,
+                input.content_hash,
+                input.error_text,
+                attempted_at,
+                delivered_at,
+                input.now_ms,
+            ],
+        )?;
+        Ok(DecisionDeliveryRecord {
+            status: input.status,
+            mode: input.delivery_mode,
+            target_ref: input.target_ref.clone(),
+            selected_option_id: input.selected_option_id.clone(),
+            selected_option_label: input.selected_option_label.clone(),
+            answer_text: input.answer_text.clone(),
+            error: input.error_text.clone(),
+            attempted_at: Some(attempted_at),
+            delivered_at,
         })
     }
 
@@ -3543,6 +3899,21 @@ fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
             [],
         )?;
     }
+    let has_v10: bool = conn
+        .query_row(
+            "SELECT 1 FROM schema_migrations WHERE version = 10",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if !has_v10 {
+        conn.execute_batch(DECISION_INBOX_SCHEMA_SQL)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (10, 0)",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -3689,6 +4060,109 @@ fn backfill_notification_triage_rows(conn: &Connection) -> Result<(), StorageErr
 }
 
 pub type ActiveWatchLookup = (HashSet<String>, HashSet<(String, String)>);
+
+#[derive(Debug, Clone)]
+pub struct CachedDecisionContext {
+    pub target_key: String,
+    pub content_hash: String,
+    pub payload: DecisionCardPayload,
+    pub source_kind: String,
+    pub option_source: String,
+    pub fetched_at_ms: TimestampMs,
+    pub updated_at_ms: TimestampMs,
+}
+
+#[derive(Debug, Clone)]
+pub struct BeginNotificationDeliveryInput {
+    pub notification_id: NotificationId,
+    pub delivery_mode: DecisionDeliveryMode,
+    pub target_ref: Option<String>,
+    pub selected_option_id: Option<String>,
+    pub selected_option_label: Option<String>,
+    pub answer_text: Option<String>,
+    pub formatted_payload: Option<String>,
+    pub content_hash: String,
+    pub notification_is_resolved: bool,
+    pub now_ms: TimestampMs,
+}
+
+#[derive(Debug, Clone)]
+pub struct FinishNotificationDeliveryInput {
+    pub notification_id: NotificationId,
+    pub status: DecisionDeliveryStatus,
+    pub delivery_mode: DecisionDeliveryMode,
+    pub target_ref: Option<String>,
+    pub selected_option_id: Option<String>,
+    pub selected_option_label: Option<String>,
+    pub answer_text: Option<String>,
+    pub formatted_payload: Option<String>,
+    pub content_hash: String,
+    pub error_text: Option<String>,
+    pub now_ms: TimestampMs,
+}
+
+#[derive(Debug, Clone)]
+pub enum DeliveryClaimResult {
+    Claimed,
+    AlreadyDelivered(DecisionDeliveryRecord),
+    InProgress,
+}
+
+#[allow(clippy::type_complexity)]
+type DeliveryRawRow = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    Option<String>,
+);
+
+fn read_delivery_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeliveryRawRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+    ))
+}
+
+fn decode_delivery_row(raw: DeliveryRawRow) -> Result<DecisionDeliveryRecord, StorageError> {
+    let (
+        status_s,
+        mode_s,
+        target_ref,
+        selected_option_id,
+        selected_option_label,
+        answer_text,
+        error,
+        attempted_at,
+        delivered_at,
+    ) = raw;
+    let status = DecisionDeliveryStatus::from_str(&status_s)
+        .map_err(|e| StorageError::CorruptRow(format!("delivery_status: {e}")))?;
+    let mode = DecisionDeliveryMode::from_str(&mode_s)
+        .map_err(|e| StorageError::CorruptRow(format!("delivery_mode: {e}")))?;
+    Ok(DecisionDeliveryRecord {
+        status,
+        mode,
+        target_ref,
+        selected_option_id,
+        selected_option_label,
+        answer_text,
+        error,
+        attempted_at: Some(attempted_at),
+        delivered_at,
+    })
+}
 
 #[allow(clippy::type_complexity)]
 type NotificationRawRow = (
@@ -5266,6 +5740,59 @@ fn apply_projection_tx(tx: &Transaction<'_>, ev: &EventEnvelope) -> Result<(), S
             )?;
         }
 
+        EventPayload::NotificationAnswered {
+            notification_id,
+            delivery_mode,
+            delivery_status,
+            target_ref,
+            selected_option_id,
+            selected_option_label,
+            answer_text,
+            error,
+            attempted_at,
+            resolved_at,
+        } => {
+            let existing_meta: Option<String> = tx
+                .query_row(
+                    "SELECT metadata_json FROM notifications_log WHERE notification_id = ?1",
+                    params![notification_id.to_string()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(meta_str) = existing_meta {
+                let delivery = DecisionDeliveryRecord {
+                    status: *delivery_status,
+                    mode: *delivery_mode,
+                    target_ref: target_ref.clone(),
+                    selected_option_id: selected_option_id.clone(),
+                    selected_option_label: selected_option_label.clone(),
+                    answer_text: answer_text.clone(),
+                    error: error.clone(),
+                    attempted_at: Some(attempted_at.clone()),
+                    delivered_at: resolved_at.clone(),
+                };
+                let next_meta = merge_notification_answer_metadata(&meta_str, &delivery);
+                if *delivery_status == DecisionDeliveryStatus::Delivered {
+                    tx.execute(
+                        "UPDATE notifications_log
+                         SET triage_state = 'resolved',
+                             snoozed_until = NULL,
+                             resolved_at = ?1,
+                             metadata_json = ?2
+                         WHERE notification_id = ?3",
+                        params![resolved_at, next_meta, notification_id.to_string()],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE notifications_log
+                         SET metadata_json = ?1
+                         WHERE notification_id = ?2",
+                        params![next_meta, notification_id.to_string()],
+                    )?;
+                }
+            }
+        }
+
         EventPayload::SecurityPolicyViolation {
             attempted_server,
             attempted_tool,
@@ -5876,7 +6403,7 @@ mod tests {
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
-            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
         }
 
         // 2. Existing DB stuck at version 5 upgrades cleanly through versions 6 and 7.
@@ -5915,7 +6442,7 @@ mod tests {
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
-            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
 
             // Idempotent re-run of run_migrations + SQL batch succeeds cleanly.
             run_migrations(&conn).unwrap();
@@ -6105,7 +6632,7 @@ mod tests {
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
-            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
         }
 
         // 2. Existing v7 DB with legacy notifications upgrades cleanly and backfills targets & last_seen_at.

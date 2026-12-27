@@ -642,6 +642,21 @@ fn build_provenance_node(ev: &EventEnvelope, hop_distance: u32) -> ProvenanceEve
                     .unwrap_or("target")
             ),
         ),
+        EventPayload::NotificationAnswered {
+            notification_id,
+            delivery_mode,
+            delivery_status,
+            target_ref,
+            ..
+        } => (
+            "event",
+            format!(
+                "Notification {notification_id} answer {} via {} ({})",
+                delivery_status.as_str(),
+                delivery_mode.as_str(),
+                target_ref.as_deref().unwrap_or("inbox")
+            ),
+        ),
         _ => ("event", format!("Event {}", ev.payload.kind_name())),
     };
 

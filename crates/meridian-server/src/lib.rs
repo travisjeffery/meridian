@@ -1,3 +1,4 @@
+pub mod decision;
 pub mod media;
 pub mod quartermaster;
 pub mod runtime;
@@ -39,9 +40,9 @@ use meridian_storage::PushSubscriptionRecord;
 use meridian_types::{
     ApprovalState, CasHash, DeadLetterResolution, HarnessExecutionMode, HarnessKind, LeaseId,
     ModelTier, NodeId, NotificationFilterState, NotificationId, NotificationPolicyConfig,
-    NotificationTriageAction, NotificationTriageState, OutboxIntentId, SecretScrubber, ThreadId,
-    TimestampMs, TurnId, WatchId, WatchKind, WatchStatus, compute_tomorrow_9am_utc_ms,
-    format_rfc3339_utc_ms, is_snooze_expired, is_valid_safe_target_id, parse_rfc3339_to_ms,
+    NotificationTriageAction, OutboxIntentId, SecretScrubber, ThreadId, TurnId, WatchId, WatchKind,
+    WatchStatus, compute_tomorrow_9am_utc_ms, format_rfc3339_utc_ms, is_valid_safe_target_id,
+    parse_rfc3339_to_ms,
 };
 use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
@@ -175,6 +176,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/work/nodes/{id}/promote", post(post_promote_work_node))
         .route("/notifications", get(list_notifications))
         .route("/notifications/{id}/triage", post(post_triage_notification))
+        .route(
+            "/notifications/{id}/answer",
+            post(decision::post_answer_notification),
+        )
         .route(
             "/notifications/{id}/open-in-chat",
             post(post_open_notification_in_chat),
@@ -1415,40 +1420,6 @@ async fn post_promote_work_node(
 // Notification, Triage, Web Push & Presence Endpoints
 // =============================================================================
 
-fn enrich_notification_json(
-    rec: &NotificationRecord,
-    active_watch_ids: &HashSet<String>,
-    active_watch_targets: &HashSet<(String, String)>,
-    now_ms: TimestampMs,
-) -> Value {
-    let watch_active = rec
-        .watch_id
-        .as_ref()
-        .is_some_and(|wid| active_watch_ids.contains(wid))
-        || rec
-            .target_kind
-            .as_ref()
-            .zip(rec.target_id.as_ref())
-            .is_some_and(|(k, id)| active_watch_targets.contains(&(k.clone(), id.clone())));
-    let snooze_expired = rec.triage_state == NotificationTriageState::Snoozed
-        && is_snooze_expired(rec.snoozed_until.as_deref(), now_ms);
-    let effective_triage_state = if snooze_expired {
-        NotificationTriageState::Open
-    } else {
-        rec.triage_state
-    };
-    let mut val = serde_json::to_value(rec).unwrap_or_else(|_| json!({}));
-    if let Some(obj) = val.as_object_mut() {
-        obj.insert("watch_active".into(), json!(watch_active));
-        obj.insert("snooze_expired".into(), json!(snooze_expired));
-        obj.insert(
-            "effective_triage_state".into(),
-            json!(effective_triage_state.as_str()),
-        );
-    }
-    val
-}
-
 async fn list_notifications(
     State(state): State<AppState>,
     Query(params): Query<BTreeMap<String, String>>,
@@ -1488,10 +1459,14 @@ async fn list_notifications(
         Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     let (active_ids, active_targets) = storage.active_watch_lookup().unwrap_or_default();
-    let enriched: Vec<Value> = items
-        .iter()
-        .map(|rec| enrich_notification_json(rec, &active_ids, &active_targets, now_ms))
-        .collect();
+    let enriched = decision::enrich_notifications_list(
+        &state.runtime,
+        &items,
+        &active_ids,
+        &active_targets,
+        now_ms,
+    )
+    .await;
 
     (
         StatusCode::OK,
@@ -1586,8 +1561,14 @@ async fn post_triage_notification(
                 .get_notification_counts(runtime::now_ms())
                 .unwrap_or_default();
             let (active_ids, active_targets) = storage.active_watch_lookup().unwrap_or_default();
-            let enriched =
-                enrich_notification_json(&updated, &active_ids, &active_targets, runtime::now_ms());
+            let enriched = decision::enrich_single_notification_cached(
+                &state.runtime,
+                &updated,
+                &active_ids,
+                &active_targets,
+                runtime::now_ms(),
+            )
+            .await;
             (
                 StatusCode::OK,
                 Json(json!({
@@ -1769,6 +1750,64 @@ async fn build_notification_triage_context(
     md.trim().to_string()
 }
 
+pub(crate) async fn open_or_reuse_notification_chat_thread(
+    runtime: &RuntimeHandle,
+    notif: &NotificationRecord,
+) -> Result<(ThreadId, bool, NotificationRecord), String> {
+    let storage = runtime.storage();
+    let existing_thread_id = notif.thread_id.and_then(|tid| {
+        storage
+            .list_threads(false)
+            .ok()?
+            .into_iter()
+            .find(|t| t.thread_id == tid && !t.archived)
+            .map(|t| t.thread_id)
+    });
+
+    let (thread_id, reused) = if let Some(tid) = existing_thread_id {
+        (tid, true)
+    } else {
+        let raw_title = match notif.target_id.as_deref() {
+            Some(tid) => format!("Triage: {tid}"),
+            None => format!("Triage: {}", notif.title),
+        };
+        let title: String = raw_title.chars().take(120).collect();
+        let cfg = &runtime.config().harness;
+        match runtime
+            .create_thread(title, cfg.default_tier, cfg.primary)
+            .await
+        {
+            Ok(tid) => (tid, false),
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+
+    let needs_context = !reused
+        || storage
+            .list_messages(thread_id)
+            .map(|m| m.is_empty())
+            .unwrap_or(false);
+    if needs_context {
+        let context_md = build_notification_triage_context(runtime, notif).await;
+        let model_tag = format!("triage:{}", notif.target_kind.as_deref().unwrap_or("alert"));
+        runtime
+            .append_thread_notice(thread_id, context_md, model_tag)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+
+    let updated = if notif.thread_id == Some(thread_id) {
+        notif.clone()
+    } else {
+        runtime
+            .link_notification_thread(notif.notification_id, thread_id)
+            .await
+            .map_err(|e| e.to_string())?
+    };
+
+    Ok((thread_id, reused, updated))
+}
+
 async fn post_open_notification_in_chat(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1799,65 +1838,11 @@ async fn post_open_notification_in_chat(
         return api_error(StatusCode::NOT_FOUND, "notification not found");
     };
 
-    // Reuse linked thread if it still exists and is not archived; otherwise create a new thread.
-    let existing_thread_id = notif.thread_id.and_then(|tid| {
-        storage
-            .list_threads(false)
-            .ok()?
-            .into_iter()
-            .find(|t| t.thread_id == tid && !t.archived)
-            .map(|t| t.thread_id)
-    });
-
-    let (thread_id, reused) = if let Some(tid) = existing_thread_id {
-        (tid, true)
-    } else {
-        let raw_title = match notif.target_id.as_deref() {
-            Some(tid) => format!("Triage: {tid}"),
-            None => format!("Triage: {}", notif.title),
+    let (thread_id, reused, updated) =
+        match open_or_reuse_notification_chat_thread(&state.runtime, &notif).await {
+            Ok(res) => res,
+            Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
         };
-        let title: String = raw_title.chars().take(120).collect();
-        let cfg = &state.runtime.config().harness;
-        match state
-            .runtime
-            .create_thread(title, cfg.default_tier, cfg.primary)
-            .await
-        {
-            Ok(tid) => (tid, false),
-            Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-        }
-    };
-
-    // Hydrate read-only triage context when creating a new thread (or if linked thread is empty).
-    let needs_context = !reused
-        || storage
-            .list_messages(thread_id)
-            .map(|m| m.is_empty())
-            .unwrap_or(false);
-    if needs_context {
-        let context_md = build_notification_triage_context(&state.runtime, &notif).await;
-        let model_tag = format!("triage:{}", notif.target_kind.as_deref().unwrap_or("alert"));
-        if let Err(e) = state
-            .runtime
-            .append_thread_notice(thread_id, context_md, model_tag)
-            .await
-        {
-            return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-        }
-    }
-
-    let updated = if notif.thread_id == Some(thread_id) {
-        notif.clone()
-    } else {
-        match state
-            .runtime
-            .link_notification_thread(notification_id, thread_id)
-            .await
-        {
-            Ok(n) => n,
-            Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-        }
-    };
 
     let initial_message = custom_prompt
         .clone()
@@ -1888,7 +1873,14 @@ async fn post_open_notification_in_chat(
 
     let now_ms = runtime::now_ms();
     let (active_ids, active_targets) = storage.active_watch_lookup().unwrap_or_default();
-    let enriched = enrich_notification_json(&updated, &active_ids, &active_targets, now_ms);
+    let enriched = decision::enrich_single_notification_cached(
+        &state.runtime,
+        &updated,
+        &active_ids,
+        &active_targets,
+        now_ms,
+    )
+    .await;
 
     (
         StatusCode::OK,
@@ -2008,8 +2000,14 @@ async fn post_unwatch_notification(
         .get_notification_counts(runtime::now_ms())
         .unwrap_or_default();
     let (active_ids, active_targets) = storage.active_watch_lookup().unwrap_or_default();
-    let enriched =
-        enrich_notification_json(&updated, &active_ids, &active_targets, runtime::now_ms());
+    let enriched = decision::enrich_single_notification_cached(
+        &state.runtime,
+        &updated,
+        &active_ids,
+        &active_targets,
+        runtime::now_ms(),
+    )
+    .await;
 
     (
         StatusCode::OK,
@@ -2546,6 +2544,7 @@ mod tests {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use meridian_mcp::McpMuxClient;
     use meridian_storage::Storage;
+    use meridian_types::NotificationTriageState;
     use meridian_types::{
         BudgetEnvelope, CapabilityMask, EdgeCondition, MeridianConfig, ModelFamily, NodeKind,
         SecretScrubber,

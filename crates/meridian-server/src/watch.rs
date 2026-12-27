@@ -11,7 +11,8 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use meridian_harness::process::kill_process_group_and_reap;
 use meridian_kernel::{
-    KernelError, QuartermasterAction, QuartermasterTaskRequest, TaskNodeRecord, validate_task_id,
+    KernelError, QuartermasterAction, QuartermasterDecisionListRequest, QuartermasterTaskRequest,
+    TaskNodeRecord, parse_quartermaster_task_decision, validate_task_id,
 };
 use meridian_storage::{
     CreateWatchInput, Storage, StorageError, WatchPollObservationUpdate, WatchPollUpdate,
@@ -129,11 +130,12 @@ pub trait WatchProvider: Send + Sync {
 
 pub struct QuartermasterWatchProvider {
     bridge: QuartermasterBridge,
+    storage: Storage,
 }
 
 impl QuartermasterWatchProvider {
-    pub fn new(bridge: QuartermasterBridge) -> Self {
-        Self { bridge }
+    pub fn new(bridge: QuartermasterBridge, storage: Storage) -> Self {
+        Self { bridge, storage }
     }
 }
 
@@ -152,7 +154,7 @@ impl WatchProvider for QuartermasterWatchProvider {
     async fn poll(&self, watch: &WatchRecord) -> Result<WatchObservation, WatchError> {
         let action = QuartermasterAction::Task(QuartermasterTaskRequest {
             id: watch.target.clone(),
-            notes_limit: Some(5),
+            notes_limit: Some(10),
         });
         let res = self
             .bridge
@@ -166,6 +168,45 @@ impl WatchProvider for QuartermasterWatchProvider {
                 watch.target
             )));
         };
+
+        // Warm the Decision Inbox cache, including open qm.decisions rows so delivery
+        // routes to decision answer rather than a task note. The Inbox list treats a
+        // cache entry younger than 60s as fresh, and this poll runs every 60s, so a
+        // cache written without the decision lookup would hide open decisions.
+        // If the decision lookup fails, leave the previous cache entry alone.
+        let dec_action = QuartermasterAction::DecisionList(QuartermasterDecisionListRequest {
+            task: Some(watch.target.clone()),
+            all: false,
+            limit: Some(10),
+        });
+        let open_decisions: Option<Vec<Value>> = match tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            self.bridge.execute_action(&dec_action),
+        )
+        .await
+        {
+            Ok(Ok(dec_res)) => Some(
+                dec_res
+                    .data
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default(),
+            ),
+            _ => None,
+        };
+        if let Some(open_decisions) = open_decisions {
+            let task_val = Value::Object(obj.clone());
+            if let Some(parsed) = parse_quartermaster_task_decision(&task_val, &open_decisions) {
+                let cache_key = format!("quartermaster:{}", watch.target);
+                let now_ms = runtime::now_ms();
+                let _ = self.storage.upsert_decision_context_cache(
+                    &cache_key,
+                    "quartermaster",
+                    &parsed,
+                    now_ms,
+                    now_ms,
+                );
+            }
+        }
 
         let raw_status = obj
             .get("status")
@@ -1415,7 +1456,10 @@ impl WatchService {
         let mut map: HashMap<WatchKind, Arc<dyn WatchProvider>> = HashMap::new();
         map.insert(
             WatchKind::Quartermaster,
-            Arc::new(QuartermasterWatchProvider::new(quartermaster.clone())),
+            Arc::new(QuartermasterWatchProvider::new(
+                quartermaster.clone(),
+                storage.clone(),
+            )),
         );
         map.insert(
             WatchKind::SystemdUnit,
@@ -4985,8 +5029,12 @@ fi"#,
             &format!(
                 r#"if [ "$1" = "task" ]; then
   echo '{{"id":"t-safe1","title":"Build task","status":"closed","notes":[]}}'
-else
+elif [ "$1" = "decision" ]; then
+  echo '[]'
+elif [ "$1" = "dispatch" ]; then
   touch "{}"
+  echo '{{"ok":true}}'
+else
   echo '{{"ok":true}}'
 fi"#,
                 qm_dispatch_marker.display()

@@ -2,6 +2,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
+/// Maximum length (Unicode scalar values) for Quartermaster note / decision answer text.
+pub const MAX_QM_ANSWER_TEXT_CHARS: usize = 2000;
+
 /// Maximum number of directives executed from a single model step.
 pub const MAX_DIRECTIVES_PER_TURN: usize = 3;
 
@@ -101,12 +104,45 @@ pub struct QuartermasterDispatchRequest {
     pub candidates: Option<u8>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuartermasterDecisionListRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    #[serde(default)]
+    pub all: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuartermasterNoteRequest {
+    pub id: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuartermasterDecisionAnswerRequest {
+    pub id: String,
+    pub answer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    pub via: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuartermasterAction {
     Catchup,
     Tasks(QuartermasterTasksRequest),
     Task(QuartermasterTaskRequest),
     Dispatch(QuartermasterDispatchRequest),
+    DecisionList(QuartermasterDecisionListRequest),
+    Note(QuartermasterNoteRequest),
+    DecisionAnswer(QuartermasterDecisionAnswerRequest),
 }
 
 /// Canonical payload persisted in `OutboxIntent` for approval-gated `quartermaster.dispatch`.
@@ -180,11 +216,17 @@ impl QuartermasterAction {
             Self::Tasks(_) => "tasks",
             Self::Task(_) => "task",
             Self::Dispatch(_) => "dispatch",
+            Self::DecisionList(_) => "decision_list",
+            Self::Note(_) => "note",
+            Self::DecisionAnswer(_) => "decision_answer",
         }
     }
 
     pub fn is_write(&self) -> bool {
-        matches!(self, Self::Dispatch(_))
+        matches!(
+            self,
+            Self::Dispatch(_) | Self::Note(_) | Self::DecisionAnswer(_)
+        )
     }
 
     /// Validates all parameters against strict allowlists and produces the exact argument vector
@@ -250,6 +292,47 @@ impl QuartermasterAction {
                 }
                 argv.push(req.id.clone());
             }
+            Self::DecisionList(req) => {
+                argv.push("decision".to_string());
+                argv.push("list".to_string());
+                argv.push("--json".to_string());
+                if let Some(ref task) = req.task {
+                    argv.push("--task".to_string());
+                    argv.push(task.clone());
+                }
+                if req.all {
+                    argv.push("--all".to_string());
+                }
+                if let Some(limit) = req.limit {
+                    argv.push("--limit".to_string());
+                    argv.push(limit.to_string());
+                }
+            }
+            Self::Note(req) => {
+                argv.push("note".to_string());
+                argv.push("--json".to_string());
+                if let Some(ref actor) = req.actor {
+                    argv.push("--actor".to_string());
+                    argv.push(actor.clone());
+                }
+                argv.push("--".to_string());
+                argv.push(req.id.clone());
+                argv.push(req.text.trim().to_string());
+            }
+            Self::DecisionAnswer(req) => {
+                argv.push("decision".to_string());
+                argv.push("answer".to_string());
+                argv.push("--json".to_string());
+                if let Some(ref actor) = req.actor {
+                    argv.push("--actor".to_string());
+                    argv.push(actor.clone());
+                }
+                argv.push("--via".to_string());
+                argv.push(req.via.clone());
+                argv.push("--".to_string());
+                argv.push(req.id.clone());
+                argv.push(req.answer.trim().to_string());
+            }
         }
         Ok(argv)
     }
@@ -292,6 +375,32 @@ impl QuartermasterAction {
                 }
                 Ok(())
             }
+            Self::DecisionList(req) => {
+                if let Some(ref task) = req.task {
+                    validate_task_id(task)?;
+                }
+                if let Some(limit) = req.limit {
+                    validate_limit("limit", limit)?;
+                }
+                Ok(())
+            }
+            Self::Note(req) => {
+                validate_task_id(&req.id)?;
+                validate_qm_text("text", &req.text)?;
+                if let Some(ref actor) = req.actor {
+                    validate_actor(actor)?;
+                }
+                Ok(())
+            }
+            Self::DecisionAnswer(req) => {
+                validate_decision_id(&req.id)?;
+                validate_qm_text("answer", &req.answer)?;
+                if let Some(ref actor) = req.actor {
+                    validate_actor(actor)?;
+                }
+                validate_via(&req.via)?;
+                Ok(())
+            }
         }
     }
 
@@ -301,6 +410,13 @@ impl QuartermasterAction {
             Self::Tasks(req) => serde_json::to_string(req).unwrap_or_else(|_| "{}".to_string()),
             Self::Task(req) => serde_json::to_string(req).unwrap_or_else(|_| "{}".to_string()),
             Self::Dispatch(req) => serde_json::to_string(req).unwrap_or_else(|_| "{}".to_string()),
+            Self::DecisionList(req) => {
+                serde_json::to_string(req).unwrap_or_else(|_| "{}".to_string())
+            }
+            Self::Note(req) => serde_json::to_string(req).unwrap_or_else(|_| "{}".to_string()),
+            Self::DecisionAnswer(req) => {
+                serde_json::to_string(req).unwrap_or_else(|_| "{}".to_string())
+            }
         }
     }
 
@@ -587,6 +703,91 @@ pub fn validate_candidates(value: u8) -> Result<(), DirectiveError> {
         return Err(DirectiveError::InvalidValue {
             field: "candidates".to_string(),
             reason: "must be an integer between 2 and 8".to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Validates a Quartermaster decision identifier against `^dec-[0-9a-f]{12}$`.
+pub fn validate_decision_id(raw: &str) -> Result<(), DirectiveError> {
+    reject_dangerous_chars("id", raw)?;
+    let Some(hex) = raw.strip_prefix("dec-") else {
+        return Err(DirectiveError::InvalidValue {
+            field: "id".to_string(),
+            reason: "must match ^dec-[0-9a-f]{12}$".to_string(),
+        });
+    };
+    if hex.len() != 12 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(DirectiveError::InvalidValue {
+            field: "id".to_string(),
+            reason: "must match ^dec-[0-9a-f]{12}$".to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Validates a Quartermaster `--via` channel tag against `^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$`.
+pub fn validate_via(raw: &str) -> Result<(), DirectiveError> {
+    reject_dangerous_chars("via", raw)?;
+    if raw.len() > 64 {
+        return Err(DirectiveError::InvalidValue {
+            field: "via".to_string(),
+            reason: "must be at most 64 characters".to_string(),
+        });
+    }
+    let mut chars = raw.chars();
+    let Some(first) = chars.next() else {
+        return Err(DirectiveError::MissingRequired("via".into()));
+    };
+    if !first.is_ascii_alphanumeric()
+        || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-'))
+    {
+        return Err(DirectiveError::InvalidValue {
+            field: "via".to_string(),
+            reason: "must match ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$".to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Validates note / decision answer text: non-empty, `<= MAX_QM_ANSWER_TEXT_CHARS`,
+/// no NUL or disallowed control characters, and no leading `-` flag injection.
+pub fn validate_qm_text(field: &str, raw: &str) -> Result<(), DirectiveError> {
+    if raw.contains('\0') {
+        return Err(DirectiveError::InvalidValue {
+            field: field.to_string(),
+            reason: "NUL bytes are forbidden".to_string(),
+        });
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(DirectiveError::InvalidValue {
+            field: field.to_string(),
+            reason: "cannot be empty".to_string(),
+        });
+    }
+    if trimmed.starts_with('-') {
+        return Err(DirectiveError::InvalidValue {
+            field: field.to_string(),
+            reason: "leading '-' is forbidden".to_string(),
+        });
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+    {
+        return Err(DirectiveError::InvalidValue {
+            field: field.to_string(),
+            reason: "contains disallowed control characters".to_string(),
+        });
+    }
+    let count = trimmed.chars().count();
+    if count > MAX_QM_ANSWER_TEXT_CHARS {
+        return Err(DirectiveError::InvalidValue {
+            field: field.to_string(),
+            reason: format!(
+                "exceeds maximum length of {MAX_QM_ANSWER_TEXT_CHARS} characters (got {count})"
+            ),
         });
     }
     Ok(())
