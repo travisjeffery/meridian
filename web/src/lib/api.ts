@@ -1292,10 +1292,18 @@ export async function answerNotification(
     option_id?: string;
     free_text?: string;
     expected_content_hash?: string;
+    skip_dispatch?: boolean;
   },
 ): Promise<AnswerNotificationResponse> {
   return apiFetch(`/api/v1/notifications/${encodeURIComponent(notificationId)}/answer`, {
     method: 'POST',
     body: JSON.stringify(payload),
+  });
+}
+
+export async function retryDecisionFollowup(notificationId: string): Promise<unknown> {
+  return apiFetch('/api/v1/notifications/' + encodeURIComponent(notificationId) + '/followup/retry', {
+    method: 'POST',
+    body: JSON.stringify({}),
   });
 }

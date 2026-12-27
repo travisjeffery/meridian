@@ -39,6 +39,9 @@
     onUnwatch: () => void;
     onApproveFollowup?: () => void;
     onRejectFollowup?: () => void;
+    onRetryFollowup?: () => void;
+    skipDispatch?: boolean;
+    onToggleSkipDispatch?: () => void;
   }
 
   let {
@@ -73,6 +76,9 @@
     onUnwatch,
     onApproveFollowup,
     onRejectFollowup,
+    onRetryFollowup,
+    skipDispatch = false,
+    onToggleSkipDispatch,
   }: Props = $props();
 
   let detailsExpanded = $state(false);
@@ -252,7 +258,7 @@
             Replies in Chat
           </span>
         {/if}
-        {#if stateNow !== 'open'}
+        {#if stateNow !== 'open' && !(decision.followup && decision.followup.status !== 'done')}
           <span
             data-testid="alert-state-badge"
             class="rounded-md border border-slate-700 bg-slate-800/90 px-1.5 py-0.5 text-[10px] uppercase text-slate-300"
@@ -329,6 +335,20 @@
               onclick={() => onDispatch()}
             >
               Dispatch
+            </button>
+          {/if}
+
+          {#if decision.delivery_mode !== 'chat_fallback'}
+            <button
+              type="button"
+              role="menuitemcheckbox"
+              aria-checked={skipDispatch}
+              data-testid="alert-skip-dispatch"
+              disabled={isBusy}
+              class="touch-target rounded-xl border border-slate-700 bg-slate-900/80 px-3 text-xs font-medium text-slate-200 hover:border-teal-400/60 disabled:opacity-40"
+              onclick={() => onToggleSkipDispatch?.()}
+            >
+              {skipDispatch ? 'Start a worker when I answer' : 'Save answer without starting a worker'}
             </button>
           {/if}
 
@@ -594,7 +614,9 @@
                 ? 'Answer saved — worker already attached'
                 : decision.followup.status === 'failed'
                   ? 'Answer saved — follow-up failed'
-                  : 'Answer saved'}
+                  : decision.followup.status === 'answer_saved'
+                    ? 'Answer saved — no worker started'
+                    : 'Answer saved'}
         </div>
         {#if decision.followup.answer_text}
           <div class="text-[11.5px] text-slate-200 break-words">Your answer: {decision.followup.answer_text}</div>
@@ -604,6 +626,20 @@
         </div>
         {#if decision.followup.error}
           <div data-testid="decision-followup-error" class="text-[11.5px] text-rose-100 break-words">{decision.followup.error}</div>
+        {/if}
+        {#if decision.followup.status === 'failed'}
+          <button
+            type="button"
+            data-testid="decision-followup-retry"
+            disabled={isBusy}
+            class="touch-target rounded-xl bg-amber-400 px-4 text-xs font-semibold text-slate-950 hover:bg-amber-300 disabled:opacity-40"
+            onclick={(ev) => {
+              ev.stopPropagation();
+              onRetryFollowup?.();
+            }}
+          >
+            Retry dispatch of {decision.followup.task_id}
+          </button>
         {/if}
         {#if decision.followup.status === 'awaiting_dispatch_approval' && decision.followup.intent_id}
           <div class="flex flex-wrap gap-2">
@@ -722,7 +758,9 @@
             ? 'text-amber-200/85'
             : 'text-slate-400'}"
       >
-        {decision.delivery_effect}
+        {skipDispatch && decision.delivery_mode !== 'chat_fallback'
+          ? 'Saves your answer only. No worker will be started.'
+          : decision.delivery_effect}
       </div>
 
       <!-- Inline free-text reply (always available; primary when no options) -->

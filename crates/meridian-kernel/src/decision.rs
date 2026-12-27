@@ -188,11 +188,14 @@ pub fn parse_quartermaster_task_decision(
     {
         let effect = if any_external_write {
             format!(
-                "Records your answer on decision {}; the worker/approval flow performs any external action.",
+                "Records your answer on decision {}; the worker/approval flow performs any external action. If no worker is attached, answering starts a worker for this task.",
                 dec.id
             )
         } else {
-            format!("Records your answer on Quartermaster decision {}.", dec.id)
+            format!(
+                "Records your answer on Quartermaster decision {}. If no worker is attached, answering starts a worker for this task.",
+                dec.id
+            )
         };
         (
             DecisionDeliveryMode::QmDecision,
@@ -202,10 +205,12 @@ pub fn parse_quartermaster_task_decision(
     } else if is_quartermaster_status_answerable(&status) {
         let effect = if any_external_write {
             format!(
-                "Records your answer on {task_id}; does not approve or comment on GitHub. If no worker is running, Meridian then stages a dispatch approval on this card so a worker can carry out your answer."
+                "Records your answer on {task_id}; does not approve or comment on GitHub. If no worker is attached, answering starts a worker for this task."
             )
         } else {
-            format!("Records your answer note on Quartermaster task {task_id}.")
+            format!(
+                "Records your answer note on Quartermaster task {task_id}. If no worker is attached, answering starts a worker for this task."
+            )
         };
         (
             DecisionDeliveryMode::QmTaskNote,
@@ -284,11 +289,14 @@ pub fn parse_quartermaster_decision_row(dec_json: &Value) -> Option<DecisionCard
     let (delivery_mode, delivery_effect) = if is_open {
         let effect = if any_external_write {
             format!(
-                "Records your answer on decision {}; the worker/approval flow performs any external action.",
+                "Records your answer on decision {}; the worker/approval flow performs any external action. If no worker is attached, answering starts a worker for this task.",
                 dec.id
             )
         } else {
-            format!("Records your answer on Quartermaster decision {}.", dec.id)
+            format!(
+                "Records your answer on Quartermaster decision {}. If no worker is attached, answering starts a worker for this task.",
+                dec.id
+            )
         };
         (DecisionDeliveryMode::QmDecision, effect)
     } else {
@@ -757,12 +765,12 @@ pub fn apply_derived_options(card: &mut DecisionCardPayload, derived: &DerivedDe
         match (&card.delivery_mode, card.delivery_target.as_deref()) {
             (DecisionDeliveryMode::QmTaskNote, Some(tid)) => {
                 card.delivery_effect = format!(
-                    "Records your answer on {tid}; does not approve or comment on GitHub. If no worker is running, Meridian then stages a dispatch approval on this card so a worker can carry out your answer."
+                    "Records your answer on {tid}; does not approve or comment on GitHub. If no worker is attached, answering starts a worker for this task."
                 );
             }
             (DecisionDeliveryMode::QmDecision, Some(did)) => {
                 card.delivery_effect = format!(
-                    "Records your answer on decision {did}; the worker/approval flow performs any external action."
+                    "Records your answer on decision {did}; the worker/approval flow performs any external action. If no worker is attached, answering starts a worker for this task."
                 );
             }
             _ => {}
