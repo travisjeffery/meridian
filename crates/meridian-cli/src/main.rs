@@ -162,6 +162,18 @@ enum WatchCommands {
         /// Optional human label
         #[arg(long)]
         label: Option<String>,
+        /// Optional follow-up prompt to run as a normal Meridian turn on matching state transitions
+        #[arg(long = "on-complete")]
+        on_complete: Option<String>,
+        /// Comma-separated trigger states for follow-up (done,failed,needs_you,canceled,merged,closed,ci_passed,ci_failed)
+        #[arg(long = "follow-up-on", value_delimiter = ',')]
+        follow_up_on: Vec<String>,
+        /// Optional target thread ID for the automated follow-up turn
+        #[arg(long = "follow-up-thread")]
+        follow_up_thread: Option<String>,
+        /// Maximum number of follow-up runs for this watch (1..=3, default 1)
+        #[arg(long = "follow-up-max-runs")]
+        follow_up_max_runs: Option<u32>,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -200,6 +212,18 @@ enum QmCommands {
         /// Optional human label
         #[arg(long)]
         label: Option<String>,
+        /// Optional follow-up prompt to run as a normal Meridian turn on matching state transitions
+        #[arg(long = "on-complete")]
+        on_complete: Option<String>,
+        /// Comma-separated trigger states for follow-up (default: done,failed,needs_you)
+        #[arg(long = "follow-up-on", value_delimiter = ',')]
+        follow_up_on: Vec<String>,
+        /// Optional target thread ID for the automated follow-up turn
+        #[arg(long = "follow-up-thread")]
+        follow_up_thread: Option<String>,
+        /// Maximum number of follow-up runs for this watch (1..=3, default 1)
+        #[arg(long = "follow-up-max-runs")]
+        follow_up_max_runs: Option<u32>,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -445,8 +469,28 @@ async fn main() -> ExitCode {
                 thread,
                 log,
                 label,
+                on_complete,
+                follow_up_on,
+                follow_up_thread,
+                follow_up_max_runs,
                 json: as_json,
-            } => run_watch_add(&http, &base, &kind, &target, thread, log, label, as_json).await,
+            } => {
+                run_watch_add(
+                    &http,
+                    &base,
+                    &kind,
+                    &target,
+                    thread,
+                    log,
+                    label,
+                    on_complete,
+                    follow_up_on,
+                    follow_up_thread,
+                    follow_up_max_runs,
+                    as_json,
+                )
+                .await
+            }
             WatchCommands::List {
                 kind,
                 status,
@@ -462,6 +506,10 @@ async fn main() -> ExitCode {
                 task_id,
                 thread,
                 label,
+                on_complete,
+                follow_up_on,
+                follow_up_thread,
+                follow_up_max_runs,
                 json: as_json,
             } => {
                 run_watch_add(
@@ -472,6 +520,10 @@ async fn main() -> ExitCode {
                     thread,
                     None,
                     label,
+                    on_complete,
+                    follow_up_on,
+                    follow_up_thread,
+                    follow_up_max_runs,
                     as_json,
                 )
                 .await
@@ -1714,6 +1766,10 @@ async fn run_watch_add(
     thread: Option<String>,
     log: Option<String>,
     label: Option<String>,
+    on_complete: Option<String>,
+    follow_up_on: Vec<String>,
+    follow_up_thread: Option<String>,
+    follow_up_max_runs: Option<u32>,
     as_json: bool,
 ) -> ExitCode {
     let mut body = json!({
@@ -1729,6 +1785,18 @@ async fn run_watch_add(
     if let Some(lp) = log {
         body["options"] = json!({ "log_path": lp });
     }
+    if let Some(prompt) = on_complete {
+        body["follow_up_prompt"] = json!(prompt);
+    }
+    if !follow_up_on.is_empty() {
+        body["follow_up_on"] = json!(follow_up_on);
+    }
+    if let Some(ft) = follow_up_thread {
+        body["follow_up_thread_id"] = json!(ft);
+    }
+    if let Some(max) = follow_up_max_runs {
+        body["follow_up_max_runs"] = json!(max);
+    }
     match http
         .post(format!("{base}/api/v1/watches"))
         .json(&body)
@@ -1743,8 +1811,23 @@ async fn run_watch_add(
             } else if status.is_success() {
                 let w = &val["watch"];
                 let created = val["created"].as_bool().unwrap_or(true);
+                let fu_note = if w["follow_up_prompt"].as_str().is_some() {
+                    let triggers = w["follow_up_on"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        })
+                        .unwrap_or_default();
+                    let max = w["follow_up_max_runs"].as_u64().unwrap_or(1);
+                    format!("  follow-up=[{triggers}] max={max}")
+                } else {
+                    String::new()
+                };
                 println!(
-                    "{} watch {} [{}] {}",
+                    "{} watch {} [{}] {}{fu_note}",
                     if created { "Added" } else { "Existing" },
                     w["watch_id"].as_str().unwrap_or(""),
                     w["kind"].as_str().unwrap_or(kind),
@@ -1813,11 +1896,21 @@ async fn run_watch_list(
                             .as_str()
                             .or_else(|| w["title"].as_str())
                             .unwrap_or("");
+                        let fu = if w["follow_up_prompt"].as_str().is_some() {
+                            let runs = w["follow_up_runs_count"].as_u64().unwrap_or(0);
+                            let max = w["follow_up_max_runs"].as_u64().unwrap_or(1);
+                            match w["follow_up_last_run_id"].as_str() {
+                                Some(last) => format!("  follow-up={runs}/{max}({last})"),
+                                None => format!("  follow-up={runs}/{max}"),
+                            }
+                        } else {
+                            String::new()
+                        };
                         if title.is_empty() {
-                            println!("{id}  [{k}]  {target}  status={st}  state={last_state}");
+                            println!("{id}  [{k}]  {target}  status={st}  state={last_state}{fu}");
                         } else {
                             println!(
-                                "{id}  [{k}]  {target}  status={st}  state={last_state}  — {title}"
+                                "{id}  [{k}]  {target}  status={st}  state={last_state}{fu}  — {title}"
                             );
                         }
                     }
@@ -2023,14 +2116,84 @@ mod tests {
             }
         ));
 
-        let cli = Cli::try_parse_from(["mrd", "qm", "watch", "t-12345", "--json"])
-            .expect("parse mrd qm watch");
-        assert!(matches!(
-            cli.command,
+        let cli = Cli::try_parse_from([
+            "mrd",
+            "qm",
+            "watch",
+            "t-12345",
+            "--on-complete",
+            "Independently review PR #9",
+            "--follow-up-on",
+            "done,failed,needs_you",
+            "--follow-up-max-runs",
+            "2",
+            "--json",
+        ])
+        .expect("parse mrd qm watch with follow-up");
+        match cli.command {
             Commands::Qm {
-                action: QmCommands::Watch { json: true, .. }
+                action:
+                    QmCommands::Watch {
+                        task_id,
+                        on_complete,
+                        follow_up_on,
+                        follow_up_max_runs,
+                        json: true,
+                        ..
+                    },
+            } => {
+                assert_eq!(task_id, "t-12345");
+                assert_eq!(on_complete.as_deref(), Some("Independently review PR #9"));
+                assert_eq!(follow_up_on, vec!["done", "failed", "needs_you"]);
+                assert_eq!(follow_up_max_runs, Some(2));
             }
-        ));
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "mrd",
+            "--url",
+            "http://127.0.0.1:8788",
+            "watch",
+            "add",
+            "github_pr",
+            "travisjeffery/meridian#9",
+            "--on-complete",
+            "Review PR and report status",
+            "--follow-up-on",
+            "ci_passed,ci_failed,merged",
+            "--follow-up-thread",
+            "01JH0000000000000000000001",
+            "--follow-up-max-runs",
+            "3",
+        ])
+        .expect("parse mrd watch add with follow-up");
+        assert_eq!(cli.url, "http://127.0.0.1:8788");
+        match cli.command {
+            Commands::Watch {
+                action:
+                    WatchCommands::Add {
+                        kind,
+                        target,
+                        on_complete,
+                        follow_up_on,
+                        follow_up_thread,
+                        follow_up_max_runs,
+                        ..
+                    },
+            } => {
+                assert_eq!(kind, "github_pr");
+                assert_eq!(target, "travisjeffery/meridian#9");
+                assert_eq!(on_complete.as_deref(), Some("Review PR and report status"));
+                assert_eq!(follow_up_on, vec!["ci_passed", "ci_failed", "merged"]);
+                assert_eq!(
+                    follow_up_thread.as_deref(),
+                    Some("01JH0000000000000000000001")
+                );
+                assert_eq!(follow_up_max_runs, Some(3));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
 
         let cli = Cli::try_parse_from(["mrd", "qm", "watches"]).expect("parse mrd qm watches");
         assert!(matches!(

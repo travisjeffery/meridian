@@ -153,11 +153,14 @@ async fn main() -> ExitCode {
     }
 
     if cli.check_config {
+        let proactive_model = config.resolve_proactive_agy_model();
         info!(
             listen = %config.server.listen_addr,
             harness = config.harness.primary.as_str(),
             execution_mode = config.harness.execution_mode.as_str(),
             background_execution_mode = config.harness.background_execution_mode().map(|m| m.as_str()),
+            proactive_agy_model = proactive_model.agy_model.as_deref(),
+            proactive_agy_effort = proactive_model.agy_effort.as_deref(),
             allowed_mcp_servers = config.mcp.allowed_servers.len(),
             "configuration valid"
         );
@@ -222,7 +225,11 @@ async fn main() -> ExitCode {
     );
 
     let shutdown_runtime = runtime.clone();
-    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+    let server = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
         wait_for_shutdown_signal().await;
         info!("shutdown signal received; draining meridiand");
         shutdown_runtime.shutdown().await;
@@ -340,5 +347,72 @@ skills_dir = "~/.config/meridian/skills"
             cfg.mcp.token_path,
             PathBuf::from(&home).join(".local/state/mcp-mux/token")
         );
+    }
+
+    #[test]
+    fn load_config_parses_proactive_agy_model_and_effort_from_toml() {
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("meridian.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+[harness]
+agy_model = "gemini-4-neon-xhigh"
+agy_effort = "xhigh"
+
+[proactive]
+timezone = "America/Toronto"
+agy_model = "gemini-helium-medium"
+agy_effort = "medium"
+"#,
+        )
+        .unwrap();
+
+        let cfg = load_config(Some(&cfg_path)).expect("load_config");
+        assert!(cfg.validate().is_ok());
+        assert_eq!(
+            cfg.resolve_chat_agy_model().agy_model.as_deref(),
+            Some("gemini-4-neon-xhigh")
+        );
+        assert_eq!(
+            cfg.resolve_chat_agy_model().agy_effort.as_deref(),
+            Some("xhigh")
+        );
+        assert_eq!(
+            cfg.resolve_proactive_agy_model().agy_model.as_deref(),
+            Some("gemini-helium-medium")
+        );
+        assert_eq!(
+            cfg.resolve_proactive_agy_model().agy_effort.as_deref(),
+            Some("medium")
+        );
+
+        let cfg_unset_path = dir.path().join("meridian-unset.toml");
+        std::fs::write(
+            &cfg_unset_path,
+            r#"
+[harness]
+agy_model = "gemini-4-neon-xhigh"
+agy_effort = "xhigh"
+
+[proactive]
+timezone = "America/Toronto"
+"#,
+        )
+        .unwrap();
+        let cfg_unset = load_config(Some(&cfg_unset_path)).expect("load_config unset");
+        assert!(cfg_unset.validate().is_ok());
+        assert_eq!(
+            cfg_unset.resolve_proactive_agy_model().agy_model.as_deref(),
+            Some("gemini-4-neon-xhigh")
+        );
+        assert_eq!(
+            cfg_unset
+                .resolve_proactive_agy_model()
+                .agy_effort
+                .as_deref(),
+            Some("xhigh")
+        );
+        assert!(!cfg_unset.resolve_proactive_agy_model().override_active);
     }
 }

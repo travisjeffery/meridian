@@ -6,6 +6,27 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use thiserror::Error;
 
+/// Accepted effort values for `agy --effort`.
+pub const VALID_AGY_EFFORTS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
+
+/// Resolved `agy` model and effort pair for either interactive chat or scheduled proactive runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedAgyModelConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agy_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agy_effort: Option<String>,
+    pub override_active: bool,
+}
+
+impl ResolvedAgyModelConfig {
+    pub fn format_diagnostic(&self) -> String {
+        let model = self.agy_model.as_deref().unwrap_or("default");
+        let effort = self.agy_effort.as_deref().unwrap_or("default");
+        format!("agy_model={model}, agy_effort={effort}")
+    }
+}
+
 /// Permanently prohibited MCP server identifiers.
 pub const FORBIDDEN_SERVERS: &[&str] = &["admitter"];
 
@@ -391,6 +412,7 @@ impl MeridianConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.mcp.validate()?;
         self.harness.validate()?;
+        self.proactive.validate()?;
         self.quartermaster.validate()?;
         self.web.validate()?;
         self.watches.validate()?;
@@ -405,6 +427,17 @@ impl MeridianConfig {
             )));
         }
         Ok(())
+    }
+
+    /// Resolves the `agy` model/effort for interactive chat turns (strictly from `[harness]`).
+    pub fn resolve_chat_agy_model(&self) -> ResolvedAgyModelConfig {
+        self.harness.resolve_chat_agy_model()
+    }
+
+    /// Resolves the `agy` model/effort for scheduled proactive runs (Atlas cadences & sentinel
+    /// Stage-2 triage), applying `[proactive]` overrides with field-by-field fallback to `[harness]`.
+    pub fn resolve_proactive_agy_model(&self) -> ResolvedAgyModelConfig {
+        self.proactive.resolve_agy_model(&self.harness)
     }
 
     /// Returns the effective `[watches]` configuration with any `[quartermaster.watch]`
@@ -476,7 +509,11 @@ impl Default for ServerConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthConfig {
     /// Optional expected Tailscale-User-Login header value when served via tailscale serve.
-    /// When None (e.g. direct local loopback dev), loopback requests are accepted with session cookie.
+    /// Direct local loopback clients (`127.0.0.1`, `::1`, IPv4-mapped loopback) with NO
+    /// Tailscale or reverse-proxy forwarding headers (`Tailscale-*`, `X-Forwarded-*`,
+    /// `X-Real-IP`, `Forwarded`) are exempt so local `mrd`/`curl` succeed while Tailscale Serve
+    /// traffic (which injects forwarding/Tailscale headers) is always strictly checked.
+    /// When None (e.g. direct local loopback dev), Tailscale identity checks are disabled.
     #[serde(default)]
     pub allowed_tailscale_login: Option<String>,
     /// Require CSRF header on mutating API calls.
@@ -618,6 +655,15 @@ impl HarnessConfig {
             validate_policy_override(&format!("harness.roles.{role_name}"), ov)?;
         }
         Ok(())
+    }
+
+    /// Resolves the `agy` model and effort used for interactive chat turns.
+    pub fn resolve_chat_agy_model(&self) -> ResolvedAgyModelConfig {
+        ResolvedAgyModelConfig {
+            agy_model: normalize_opt_model(self.agy_model.as_deref()),
+            agy_effort: normalize_opt_effort(self.agy_effort.as_deref()),
+            override_active: false,
+        }
     }
 
     /// Returns the explicit `[harness.background]` execution mode override if configured.
@@ -961,6 +1007,15 @@ pub struct ProactiveConfig {
     /// Seed built-in Cadences & Sentinels (disabled by default for user review).
     #[serde(default = "default_true")]
     pub seed_defaults: bool,
+    /// Optional `agy` model override for scheduled proactive runs (Atlas cadences & sentinel
+    /// Stage-2 triage), independent of interactive chat's `[harness] agy_model`.
+    /// When unset, scheduled runs inherit `[harness] agy_model`.
+    #[serde(default)]
+    pub agy_model: Option<String>,
+    /// Optional `agy` effort override for scheduled proactive runs (`none|low|medium|high|xhigh|max`).
+    /// When unset, scheduled runs inherit `[harness] agy_effort`.
+    #[serde(default)]
+    pub agy_effort: Option<String>,
 }
 
 impl Default for ProactiveConfig {
@@ -969,8 +1024,59 @@ impl Default for ProactiveConfig {
             timezone: default_proactive_timezone(),
             wake_budget: WakeBudgetConfig::default(),
             seed_defaults: true,
+            agy_model: None,
+            agy_effort: None,
         }
     }
+}
+
+impl ProactiveConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(ref raw_model) = self.agy_model {
+            let trimmed = raw_model.trim();
+            if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                return Err(ConfigError::Invalid(format!(
+                    "proactive.agy_model '{raw_model}' must be a non-empty model identifier without whitespace or control characters"
+                )));
+            }
+        }
+        if let Some(ref raw_effort) = self.agy_effort {
+            let norm = raw_effort.trim().to_ascii_lowercase();
+            if !VALID_AGY_EFFORTS.contains(&norm.as_str()) {
+                return Err(ConfigError::Invalid(format!(
+                    "proactive.agy_effort '{raw_effort}' is invalid (expected one of: {})",
+                    VALID_AGY_EFFORTS.join(", ")
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolves the effective `agy` model/effort for scheduled proactive runs, applying
+    /// `[proactive]` overrides and falling back field-by-field to `[harness]`.
+    pub fn resolve_agy_model(&self, fallback_harness: &HarnessConfig) -> ResolvedAgyModelConfig {
+        let override_model = normalize_opt_model(self.agy_model.as_deref());
+        let override_effort = normalize_opt_effort(self.agy_effort.as_deref());
+        let override_active = override_model.is_some() || override_effort.is_some();
+        ResolvedAgyModelConfig {
+            agy_model: override_model
+                .or_else(|| normalize_opt_model(fallback_harness.agy_model.as_deref())),
+            agy_effort: override_effort
+                .or_else(|| normalize_opt_effort(fallback_harness.agy_effort.as_deref())),
+            override_active,
+        }
+    }
+}
+
+fn normalize_opt_model(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+fn normalize_opt_effort(raw: Option<&str>) -> Option<String> {
+    raw.map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
 }
 
 /// Progressive local Markdown skill registry configuration (docs/DESIGN.md §8.3).
@@ -1632,5 +1738,104 @@ mod tests {
         let mut bad_bin = MeridianConfig::default();
         bad_bin.watches.systemctl_bin = "systemctl; rm -rf /".into();
         assert!(bad_bin.validate().is_err());
+    }
+
+    #[test]
+    fn proactive_model_and_effort_config_parsing_validation_and_resolution() {
+        // 1. Unset [proactive] overrides inherit [harness] values for scheduled runs
+        let cfg_unset: MeridianConfig = serde_json::from_str(
+            r#"{
+                "harness": {
+                    "agy_model": "gemini-4-neon-xhigh",
+                    "agy_effort": "xhigh"
+                },
+                "proactive": {
+                    "timezone": "America/Toronto"
+                }
+            }"#,
+        )
+        .expect("parse unset proactive model");
+        assert!(cfg_unset.validate().is_ok());
+        assert_eq!(cfg_unset.proactive.agy_model, None);
+        assert_eq!(cfg_unset.proactive.agy_effort, None);
+        let chat = cfg_unset.resolve_chat_agy_model();
+        let pro = cfg_unset.resolve_proactive_agy_model();
+        assert_eq!(chat.agy_model.as_deref(), Some("gemini-4-neon-xhigh"));
+        assert_eq!(chat.agy_effort.as_deref(), Some("xhigh"));
+        assert!(!chat.override_active);
+        assert_eq!(pro.agy_model.as_deref(), Some("gemini-4-neon-xhigh"));
+        assert_eq!(pro.agy_effort.as_deref(), Some("xhigh"));
+        assert!(!pro.override_active);
+
+        // 2. Set [proactive] overrides resolve Helium for proactive while chat stays Neon xhigh
+        let cfg_set: MeridianConfig = serde_json::from_str(
+            r#"{
+                "harness": {
+                    "agy_model": "gemini-4-neon-xhigh",
+                    "agy_effort": "xhigh"
+                },
+                "proactive": {
+                    "timezone": "America/Toronto",
+                    "agy_model": "gemini-helium-medium",
+                    "agy_effort": "medium"
+                }
+            }"#,
+        )
+        .expect("parse set proactive model");
+        assert!(cfg_set.validate().is_ok());
+        let chat_set = cfg_set.resolve_chat_agy_model();
+        let pro_set = cfg_set.resolve_proactive_agy_model();
+        assert_eq!(chat_set.agy_model.as_deref(), Some("gemini-4-neon-xhigh"));
+        assert_eq!(chat_set.agy_effort.as_deref(), Some("xhigh"));
+        assert_eq!(pro_set.agy_model.as_deref(), Some("gemini-helium-medium"));
+        assert_eq!(pro_set.agy_effort.as_deref(), Some("medium"));
+        assert!(pro_set.override_active);
+
+        // 3. Partial override (only agy_model set) inherits agy_effort from [harness]
+        let cfg_partial: MeridianConfig = serde_json::from_str(
+            r#"{
+                "harness": {
+                    "agy_model": "gemini-4-neon-xhigh",
+                    "agy_effort": "high"
+                },
+                "proactive": {
+                    "agy_model": "gemini-helium-high"
+                }
+            }"#,
+        )
+        .expect("parse partial proactive model");
+        assert!(cfg_partial.validate().is_ok());
+        let pro_partial = cfg_partial.resolve_proactive_agy_model();
+        assert_eq!(pro_partial.agy_model.as_deref(), Some("gemini-helium-high"));
+        assert_eq!(pro_partial.agy_effort.as_deref(), Some("high"));
+        assert!(pro_partial.override_active);
+
+        // 4. All accepted effort values pass validation
+        for effort in ["none", "low", "medium", "high", "xhigh", "max", "HIGH"] {
+            let mut c = MeridianConfig::default();
+            c.proactive.agy_effort = Some(effort.into());
+            assert!(
+                c.validate().is_ok(),
+                "effort '{effort}' must be accepted in [proactive]"
+            );
+        }
+
+        // 5. Invalid efforts and empty/whitespace model strings are rejected
+        for bad_effort in ["", "   ", "ultra", "extreme", "super"] {
+            let mut c = MeridianConfig::default();
+            c.proactive.agy_effort = Some(bad_effort.into());
+            assert!(
+                c.validate().is_err(),
+                "invalid effort '{bad_effort}' must be rejected"
+            );
+        }
+        for bad_model in ["", "   ", "gemini helium", "model\nname"] {
+            let mut c = MeridianConfig::default();
+            c.proactive.agy_model = Some(bad_model.into());
+            assert!(
+                c.validate().is_err(),
+                "invalid model '{bad_model}' must be rejected"
+            );
+        }
     }
 }

@@ -71,6 +71,14 @@ impl AgyStreamJsonHarness {
         &self.policy
     }
 
+    pub fn default_model(&self) -> Option<&str> {
+        self.default_model.as_deref()
+    }
+
+    pub fn default_effort(&self) -> Option<&str> {
+        self.default_effort.as_deref()
+    }
+
     /// Builds exact CLI args for `agy`. Exposed for invariant testing (verifies zero forbidden flags).
     pub fn build_args(&self, req: &StepRequest) -> Vec<String> {
         let translated = self.policy.translate_agy_stream_json();
@@ -92,11 +100,11 @@ impl AgyStreamJsonHarness {
             args.push("--model".to_string());
             args.push(m.clone());
         }
-        if let Some(e) = self
-            .default_effort
+        let effort = req
+            .effort_override
             .as_ref()
-            .filter(|s| !s.trim().is_empty())
-        {
+            .or(self.default_effort.as_ref());
+        if let Some(e) = effort.filter(|s| !s.trim().is_empty()) {
             args.push("--effort".to_string());
             args.push(e.clone());
         }
@@ -608,6 +616,7 @@ mod tests {
             user_message: "hello".into(),
             external_conversation_id: None,
             model_override: None,
+            effort_override: None,
             timeout_secs: 30,
             scratch_cwd: PathBuf::from("/tmp"),
             capability_mask: meridian_types::CapabilityMask::READ_ONLY,

@@ -21,8 +21,9 @@ use meridian_types::{
     ApprovalState, BudgetEnvelope, BudgetUsage, CallId, CapabilityClass, CapabilityMask, CasHash,
     CriticVerdict, DeadLetterResolution, EventEnvelope, EventPayload, HarnessKind, HarnessRole,
     LeaseId, MeridianConfig, ModelFamily, ModelTier, NodeId, NodeKind, OutboxIntentId, OutboxState,
-    ReconcileOutcome, SecretScrubber, SecurityLayer, ThreadId, TimestampMs, TurnId, TurnState,
-    WatchId, WatchKind, WatchSource, WatchStatus, supports_remote_idempotency_key,
+    ReconcileOutcome, ResolvedAgyModelConfig, SecretScrubber, SecurityLayer, ThreadId, TimestampMs,
+    TurnId, TurnState, WatchId, WatchKind, WatchSource, WatchStatus,
+    supports_remote_idempotency_key,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -263,7 +264,11 @@ impl RuntimeHandle {
         mcp: McpMuxClient,
         scrubber: Arc<SecretScrubber>,
     ) -> Result<Self, RuntimeError> {
-        let harness_router = HarnessRouter::from_config(&config.harness, scrubber.clone());
+        let harness_router = HarnessRouter::from_config_with_proactive(
+            &config.harness,
+            &config.proactive,
+            scrubber.clone(),
+        );
         Self::spawn_with_harness_router(config, storage, mcp, harness_router, scrubber)
     }
 
@@ -396,6 +401,14 @@ impl RuntimeHandle {
 
     pub fn config(&self) -> &MeridianConfig {
         &self.config
+    }
+
+    pub fn resolve_chat_agy_model(&self) -> ResolvedAgyModelConfig {
+        self.config.resolve_chat_agy_model()
+    }
+
+    pub fn resolve_proactive_agy_model(&self) -> ResolvedAgyModelConfig {
+        self.config.resolve_proactive_agy_model()
     }
 
     pub fn subscribe_stream(&self) -> broadcast::Receiver<StreamFrame> {
@@ -2546,6 +2559,7 @@ impl RuntimeActor {
                                 user_message: objective,
                                 external_conversation_id: None,
                                 model_override: None,
+                                effort_override: None,
                                 timeout_secs,
                                 scratch_cwd,
                                 capability_mask: caps,
@@ -2665,6 +2679,7 @@ impl RuntimeActor {
                                 user_message: prompt,
                                 external_conversation_id: None,
                                 model_override: None,
+                                effort_override: None,
                                 timeout_secs,
                                 scratch_cwd,
                                 capability_mask: CapabilityMask::READ_ONLY,
@@ -2835,6 +2850,7 @@ impl RuntimeActor {
                                 user_message: critic_prompt,
                                 external_conversation_id: None,
                                 model_override: None,
+                                effort_override: None,
                                 timeout_secs: 45,
                                 scratch_cwd,
                                 capability_mask: CapabilityMask::READ_ONLY,
@@ -3076,6 +3092,7 @@ impl RuntimeActor {
                         user_message,
                         external_conversation_id: external_conversation_id.clone(),
                         model_override: None,
+                        effort_override: None,
                         timeout_secs,
                         scratch_cwd: scratch_cwd.clone(),
                         capability_mask: CapabilityMask::READ_ONLY,
@@ -3615,6 +3632,7 @@ impl RuntimeActor {
                             .clone()
                             .or(external_conversation_id),
                         model_override: None,
+                        effort_override: None,
                         timeout_secs,
                         scratch_cwd,
                         capability_mask: CapabilityMask::READ_ONLY,
@@ -4529,16 +4547,59 @@ pub fn is_watch_slash_command(text: &str) -> bool {
     trimmed == "/watch" || trimmed.starts_with("/watch ") || trimmed.starts_with("/watch\t")
 }
 
+fn tokenize_slash_args(input: &str) -> Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        match in_quote {
+            Some(q) => {
+                if c == '\\' && q == '"' {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                } else if c == q {
+                    in_quote = None;
+                } else {
+                    cur.push(c);
+                }
+            }
+            None => {
+                if c == '"' || c == '\'' {
+                    in_quote = Some(c);
+                } else if c.is_whitespace() {
+                    if !cur.is_empty() {
+                        tokens.push(std::mem::take(&mut cur));
+                    }
+                } else {
+                    cur.push(c);
+                }
+            }
+        }
+    }
+    if in_quote.is_some() {
+        return Err("unterminated quoted string".to_string());
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    Ok(tokens)
+}
+
 fn execute_watch_slash_command(runtime: &RuntimeHandle, thread_id: ThreadId, text: &str) -> String {
     use std::str::FromStr;
 
-    let parts: Vec<&str> = text.split_whitespace().collect();
+    let parts = match tokenize_slash_args(text) {
+        Ok(p) => p,
+        Err(e) => return format!("**Watch Error:** `{e}`"),
+    };
     if parts.len() <= 1 || parts[1] == "list" {
         let mut kind_filter = None;
         let mut i = 2usize;
         while i < parts.len() {
             if parts[i] == "--kind" && i + 1 < parts.len() {
-                match WatchKind::from_str(parts[i + 1]) {
+                match WatchKind::from_str(&parts[i + 1]) {
                     Ok(k) => kind_filter = Some(k),
                     Err(e) => return format!("**Watch Error:** `{e}`"),
                 }
@@ -4560,8 +4621,16 @@ fn execute_watch_slash_command(runtime: &RuntimeHandle, thread_id: ThreadId, tex
                         .as_deref()
                         .or(w.title.as_deref())
                         .unwrap_or(&w.target);
+                    let fu = if w.follow_up_prompt.is_some() {
+                        format!(
+                            " · follow-up: {}/{}",
+                            w.follow_up_runs_count, w.follow_up_max_runs
+                        )
+                    } else {
+                        String::new()
+                    };
                     out.push_str(&format!(
-                        "- `{}` [{}] `{}` — state: `{}` ({})\n",
+                        "- `{}` [{}] `{}` — state: `{}` ({}){fu}\n",
                         w.watch_id,
                         w.kind.as_str(),
                         w.target,
@@ -4575,21 +4644,70 @@ fn execute_watch_slash_command(runtime: &RuntimeHandle, thread_id: ThreadId, tex
         }
     } else if parts[1] == "add" {
         if parts.len() < 4 {
-            return "**Usage:** `/watch add <quartermaster|systemd_unit|meridian_run|github_pr> <target> [--log PATH]`".to_string();
+            return "**Usage:** `/watch add <quartermaster|systemd_unit|meridian_run|github_pr> <target> [--log PATH] [--label TEXT] [--on-complete \"PROMPT\"] [--follow-up-on done,failed,needs_you] [--follow-up-thread ID] [--follow-up-max-runs N]`".to_string();
         }
-        let kind = match WatchKind::from_str(parts[2]) {
+        let kind = match WatchKind::from_str(&parts[2]) {
             Ok(k) => k,
             Err(e) => return format!("**Watch Error:** `{e}`"),
         };
-        let target = parts[3].to_string();
+        let target = parts[3].clone();
         let mut log_path: Option<String> = None;
+        let mut label: Option<String> = None;
+        let mut follow_up_prompt: Option<String> = None;
+        let mut follow_up_on: Vec<String> = Vec::new();
+        let mut follow_up_thread_id: Option<ThreadId> = None;
+        let mut follow_up_max_runs: Option<u32> = None;
         let mut i = 4usize;
         while i < parts.len() {
-            if parts[i] == "--log" && i + 1 < parts.len() {
-                log_path = Some(parts[i + 1].to_string());
-                i += 2;
-            } else {
-                i += 1;
+            match parts[i].as_str() {
+                "--log" if i + 1 < parts.len() => {
+                    log_path = Some(parts[i + 1].clone());
+                    i += 2;
+                }
+                "--label" if i + 1 < parts.len() => {
+                    label = Some(parts[i + 1].clone());
+                    i += 2;
+                }
+                "--on-complete" if i + 1 < parts.len() => {
+                    follow_up_prompt = Some(parts[i + 1].clone());
+                    i += 2;
+                }
+                "--follow-up-on" if i + 1 < parts.len() => {
+                    follow_up_on.extend(
+                        parts[i + 1]
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty()),
+                    );
+                    i += 2;
+                }
+                "--follow-up-thread" if i + 1 < parts.len() => {
+                    match ThreadId::from_str(parts[i + 1].trim()) {
+                        Ok(tid) => follow_up_thread_id = Some(tid),
+                        Err(_) => {
+                            return format!(
+                                "**Watch Error:** invalid --follow-up-thread `{}`",
+                                parts[i + 1]
+                            );
+                        }
+                    }
+                    i += 2;
+                }
+                "--follow-up-max-runs" if i + 1 < parts.len() => {
+                    match parts[i + 1].trim().parse::<u32>() {
+                        Ok(n) => follow_up_max_runs = Some(n),
+                        Err(_) => {
+                            return format!(
+                                "**Watch Error:** invalid --follow-up-max-runs `{}`",
+                                parts[i + 1]
+                            );
+                        }
+                    }
+                    i += 2;
+                }
+                _ => {
+                    i += 1;
+                }
             }
         }
         let options = match log_path {
@@ -4601,24 +4719,39 @@ fn execute_watch_slash_command(runtime: &RuntimeHandle, thread_id: ThreadId, tex
             target,
             thread_id: Some(thread_id),
             source: WatchSource::Manual,
-            label: None,
+            label,
             title: None,
             options,
             poll_interval_secs: None,
             max_duration_hours: None,
+            follow_up_prompt,
+            follow_up_on,
+            follow_up_thread_id,
+            follow_up_max_runs,
         };
         match runtime.watches().register_watch(runtime, req, now_ms()) {
-            Ok((w, created)) => format!(
-                "{} watch `{}` for `{}` (`{}`).",
-                if created {
-                    "Registered"
+            Ok((w, created)) => {
+                let fu = if w.follow_up_prompt.is_some() {
+                    format!(
+                        " (follow-up on [{}], max {} run(s))",
+                        w.follow_up_on.join(","),
+                        w.follow_up_max_runs
+                    )
                 } else {
-                    "Already watching"
-                },
-                w.watch_id,
-                w.kind.as_str(),
-                w.target
-            ),
+                    String::new()
+                };
+                format!(
+                    "{} watch `{}` for `{}` (`{}`){fu}.",
+                    if created {
+                        "Registered"
+                    } else {
+                        "Already watching"
+                    },
+                    w.watch_id,
+                    w.kind.as_str(),
+                    w.target
+                )
+            }
             Err(e) => format!("**Watch Error:** `{e}`"),
         }
     } else if parts[1] == "remove" || parts[1] == "cancel" {
@@ -4634,7 +4767,7 @@ fn execute_watch_slash_command(runtime: &RuntimeHandle, thread_id: ThreadId, tex
             Err(e) => format!("**Watch Error:** `{e}`"),
         }
     } else {
-        "**Usage:** `/watch list [--kind K]` | `/watch add <kind> <target> [--log PATH]` | `/watch remove <id>`".to_string()
+        "**Usage:** `/watch list [--kind K]` | `/watch add <kind> <target> [--log PATH] [--on-complete \"PROMPT\"]` | `/watch remove <id>`".to_string()
     }
 }
 

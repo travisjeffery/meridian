@@ -630,6 +630,7 @@ mod tests {
             user_message: "hi".into(),
             external_conversation_id: None,
             model_override: None,
+            effort_override: None,
             timeout_secs: 30,
             scratch_cwd: PathBuf::from("/tmp"),
             capability_mask: meridian_types::CapabilityMask::READ_ONLY,
