@@ -137,6 +137,10 @@ pub enum StorageError {
     Io(#[from] std::io::Error),
     #[error("corrupt database row: {0}")]
     CorruptRow(String),
+    #[error(
+        "refusing to open live data dir {data_dir} from development/test binary {exe}; pass an isolated --data-dir (or set MERIDIAN_ALLOW_LIVE_DATA_DIR=1 to override)"
+    )]
+    LiveDataDirRefused { data_dir: String, exe: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,10 +187,103 @@ pub struct Storage {
     cas: CasStore,
 }
 
+/// Environment variable that lets a binary built inside a Cargo target/ tree open the
+/// live production data directory on purpose.
+pub const ALLOW_LIVE_DATA_DIR_ENV: &str = "MERIDIAN_ALLOW_LIVE_DATA_DIR";
+
+/// Refuses to open the live production data directory (~/.local/share/meridian, or
+/// XDG_DATA_HOME/meridian) from any binary that runs out of a Cargo build tree
+/// (target/debug, target/release, test binaries under target/*/deps).
+///
+/// Storage::open applies pending migrations, so a dev build of meridiand/mrd, a
+/// cargo test binary, or a manual dev server that falls back to the default data dir
+/// (the live config ~/.config/meridian/meridian.toml points at the live dir) would
+/// otherwise migrate the production database before the change is reviewed and deployed.
+/// Installed binaries (~/.local/bin/meridiand, ~/.local/bin/mrd) are unaffected.
+pub fn guard_live_data_dir(data_dir: &Path) -> Result<(), StorageError> {
+    let allow = std::env::var_os(ALLOW_LIVE_DATA_DIR_ENV).is_some_and(|v| v == "1");
+    if allow {
+        return Ok(());
+    }
+    let Some(exe) = std::env::current_exe().ok() else {
+        return Ok(());
+    };
+    if !executable_runs_from_cargo_target_dir(&exe) {
+        return Ok(());
+    }
+    for live in live_data_dir_candidates() {
+        if same_path(data_dir, &live) {
+            return Err(StorageError::LiveDataDirRefused {
+                data_dir: data_dir.display().to_string(),
+                exe: exe.display().to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn executable_runs_from_cargo_target_dir(exe: &Path) -> bool {
+    let comps: Vec<String> = exe
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let has_target = comps.iter().any(|c| c == "target");
+    let profile_dir = comps
+        .windows(2)
+        .any(|w| w[0] == "target" && matches!(w[1].as_str(), "debug" | "release"));
+    profile_dir || (has_target && comps.iter().any(|c| c == "deps"))
+}
+
+fn live_data_dir_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        out.push(PathBuf::from(home).join(".local/share/meridian"));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|x| !x.is_empty()) {
+        out.push(PathBuf::from(xdg).join("meridian"));
+    }
+    out
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return c;
+    }
+    // The directory may not exist yet; canonicalize the nearest existing ancestor.
+    let mut rest = Vec::new();
+    let mut cur = path.to_path_buf();
+    while let Some(parent) = cur.parent().map(Path::to_path_buf) {
+        if let Some(name) = cur.file_name() {
+            rest.push(name.to_os_string());
+        }
+        if let Ok(c) = std::fs::canonicalize(&parent) {
+            let mut out = c;
+            for name in rest.iter().rev() {
+                out.push(name);
+            }
+            return out;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    let a_abs = if a.is_absolute() {
+        a.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|d| d.join(a))
+            .unwrap_or_else(|_| a.to_path_buf())
+    };
+    normalize_path(&a_abs) == normalize_path(b)
+}
+
 impl Storage {
     /// Opens (or creates) a durable file-backed SQLite WAL database + CAS store under `data_dir`.
     pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, StorageError> {
         let data_dir = data_dir.as_ref();
+        guard_live_data_dir(data_dir)?;
         std::fs::create_dir_all(data_dir)?;
         let db_path = data_dir.join("meridian.db");
         let cas = CasStore::open(data_dir.join("cas"))?;

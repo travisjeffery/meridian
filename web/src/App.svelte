@@ -1704,7 +1704,7 @@
             Inbox · Approvals &amp; Outbox
           </div>
           <div class="truncate text-[11px] text-slate-400">
-            BLAKE3 payload-bound · {pendingApprovalCount} pending · {notificationCounts.active} active alert{notificationCounts.active === 1 ? '' : 's'}
+            {notificationCounts.active} decision{notificationCounts.active === 1 ? '' : 's'} · {pendingApprovalCount} approval{pendingApprovalCount === 1 ? '' : 's'} pending
           </div>
         {:else if activeTab === 'work'}
           <div class="truncate text-sm font-semibold text-slate-100" data-testid="header-title">

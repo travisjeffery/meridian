@@ -76,23 +76,67 @@
   const isFallback = $derived(decision.delivery_mode === 'chat_fallback');
   const hasOptions = $derived(decision.options.length > 0);
   const anyExternalWrite = $derived(decision.options.some((o) => o.implies_external_write));
+  // Only an explicit recommendation from the task itself is labelled "Recommended".
+  // A conservative pick Meridian made because the source gave none is labelled as
+  // Meridian's safe default, and model-drafted picks as an AI suggestion.
   const recBadgeText = $derived(
-    decision.recommendation_source === 'source_explicit' ? 'Recommended' : 'Suggested',
+    decision.recommendation_source === 'source_explicit'
+      ? 'Recommended'
+      : decision.recommendation_source === 'helium_suggested'
+        ? 'AI suggestion'
+        : "Meridian's safe default",
+  );
+  const recBadgeTitle = $derived(
+    decision.recommendation_source === 'source_explicit'
+      ? 'Recommended by the task'
+      : decision.recommendation_source === 'helium_suggested'
+        ? 'Suggested by Meridian from the alert context; the task gave no recommendation'
+        : 'Meridian picked this safe default because the task gave no recommendation',
   );
   const effectiveError = $derived(
     cardError ??
       (decision.last_delivery?.status === 'failed' ? decision.last_delivery.error ?? null : null),
   );
-  const hasDetailsContent = $derived(
-    Boolean(decision.details?.trim()) ||
-      Boolean(decision.recommendation_reason?.trim()) ||
-      decision.references.some((r) => Boolean(r.head_sha)),
+  const hiddenOptionDetails = $derived(
+    decision.options.filter((o) => Boolean(o.detail?.trim()) && !optionDetailIsShort(o.detail)),
   );
+  const contextLine = $derived.by(() => {
+    const title = decision.context_title?.trim();
+    if (title) return shortenShas(title);
+    if (decision.references.length === 0 && decision.summary?.trim()) {
+      return shortenShas(decision.summary.trim());
+    }
+    return null;
+  });
+
+  const SHORT_OPTION_DETAIL_CHARS = 72;
+
+  function shortenShas(text: string): string {
+    return text.replace(/\b[0-9a-fA-F]{12,64}\b/g, (m) =>
+      /[0-9]/.test(m) && /[a-fA-F]/.test(m) ? m.slice(0, 7) : m,
+    );
+  }
+
+  function optionDetailIsShort(detail?: string | null): boolean {
+    if (!detail) return true;
+    const s = shortenShas(detail.trim());
+    return s.length <= SHORT_OPTION_DETAIL_CHARS && !s.includes('\n');
+  }
   const safeReferences = $derived(
     decision.references.map((ref) => ({
       ...ref,
       href: safeExternalUrl(ref.url),
     })),
+  );
+  const referenceSummaries = $derived(
+    safeReferences.filter((r) => Boolean(r.summary?.trim())),
+  );
+  const hasDetailsContent = $derived(
+    Boolean(decision.details?.trim()) ||
+      Boolean(decision.recommendation_reason?.trim()) ||
+      decision.references.some((r) => Boolean(r.head_sha)) ||
+      referenceSummaries.length > 0 ||
+      hiddenOptionDetails.length > 0,
   );
   const showBlockerLine = $derived(
     Boolean(meta.blocker?.trim()) &&
@@ -364,11 +408,15 @@
         data-testid="decision-question"
         class="text-[14px] font-semibold leading-snug text-slate-100 break-words"
       >
-        {decision.question}
+        {shortenShas(decision.question)}
       </h3>
-      {#if decision.context_title}
-        <div class="text-[11.5px] leading-snug text-slate-400 break-words">
-          {decision.context_title}
+      {#if contextLine}
+        <div
+          data-testid="decision-context-line"
+          title={contextLine}
+          class="truncate text-[11.5px] leading-snug text-slate-400"
+        >
+          {contextLine}
         </div>
       {/if}
     </div>
@@ -385,49 +433,44 @@
 
     <!-- Inline context summary (only when no references already convey it) -->
     {#if decision.summary && decision.references.length === 0}
-      <p class="text-xs leading-relaxed text-slate-300 break-words">
-        {decision.summary}
+      <p
+        data-testid="decision-summary"
+        class="line-clamp-2 text-xs leading-relaxed text-slate-300 break-words"
+      >
+        {shortenShas(decision.summary)}
       </p>
     {/if}
 
-    <!-- Inline PR / head SHA / reason references so the user can decide without opening Chat -->
+    <!-- Compact PR links + short head SHAs; long per-PR reasons live behind Details -->
     {#if decision.references.length > 0}
-      <ul
-        data-testid="decision-references"
-        class="space-y-1.5 rounded-lg border border-slate-800/90 bg-inset p-2.5"
-      >
+      <ul data-testid="decision-references" class="flex flex-wrap items-center gap-1.5">
         {#each safeReferences as ref, idx (`${ref.label}-${idx}`)}
-          <li class="space-y-0.5 text-xs">
-            <div class="flex flex-wrap items-center gap-1.5">
-              {#if ref.href}
-                <a
-                  href={ref.href}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  class="font-mono text-[11.5px] font-semibold text-teal-300 underline decoration-teal-500/50 underline-offset-2 hover:text-teal-200 break-all"
-                  onclick={(ev) => ev.stopPropagation()}
-                >
-                  {ref.label}
-                </a>
-              {:else}
-                <span class="font-mono text-[11.5px] font-semibold text-teal-200 break-all">
-                  {ref.label}
-                </span>
-              {/if}
-              {#if ref.head_sha}
-                <span
-                  data-testid="decision-ref-sha"
-                  title={ref.head_sha}
-                  class="rounded bg-slate-900 border border-slate-700/80 px-1.5 py-0.5 font-mono text-[10.5px] text-slate-300"
-                >
-                  @{shortSha(ref.head_sha)}
-                </span>
-              {/if}
-            </div>
-            {#if ref.summary}
-              <p class="text-[11.5px] leading-snug text-slate-300 break-words">
-                {ref.summary}
-              </p>
+          <li
+            class="inline-flex max-w-full flex-wrap items-center gap-1.5 rounded-lg border border-slate-800/90 bg-inset px-2 py-1 text-xs"
+          >
+            {#if ref.href}
+              <a
+                href={ref.href}
+                target="_blank"
+                rel="noopener noreferrer"
+                class="font-mono text-[11.5px] font-semibold text-teal-300 underline decoration-teal-500/50 underline-offset-2 hover:text-teal-200 break-all"
+                onclick={(ev) => ev.stopPropagation()}
+              >
+                {ref.label}
+              </a>
+            {:else}
+              <span class="font-mono text-[11.5px] font-semibold text-teal-200 break-all">
+                {ref.label}
+              </span>
+            {/if}
+            {#if ref.head_sha}
+              <span
+                data-testid="decision-ref-sha"
+                title={ref.head_sha}
+                class="rounded bg-slate-900 border border-slate-700/80 px-1.5 py-0.5 font-mono text-[10.5px] text-slate-300"
+              >
+                @{shortSha(ref.head_sha)}
+              </span>
             {/if}
           </li>
         {/each}
@@ -548,6 +591,8 @@
                   {#if opt.recommended}
                     <span
                       data-testid="decision-recommended-badge"
+                      data-recommendation-source={decision.recommendation_source ?? 'conservative_default'}
+                      title={recBadgeTitle}
                       class="rounded-md bg-teal-400 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-slate-950"
                     >
                       {recBadgeText}
@@ -566,9 +611,12 @@
                     </span>
                   {/if}
                 </span>
-                {#if opt.detail}
-                  <span class="block text-[11px] leading-snug text-slate-300/90 break-words">
-                    {opt.detail}
+                {#if opt.detail && optionDetailIsShort(opt.detail)}
+                  <span
+                    data-testid="decision-option-detail"
+                    class="block text-[11px] leading-snug text-slate-300/90 break-words"
+                  >
+                    {shortenShas(opt.detail)}
                   </span>
                 {/if}
               </span>
@@ -722,6 +770,26 @@
                   {/if}
                 {/each}
               </div>
+            {/if}
+            {#if referenceSummaries.length > 0}
+              <ul data-testid="decision-reference-summaries" class="space-y-1.5">
+                {#each referenceSummaries as ref, idx (`detail-ref-${idx}`)}
+                  <li class="text-[11.5px] leading-snug break-words">
+                    <span class="font-mono font-semibold text-teal-200">{ref.label}</span>
+                    <span class="text-slate-300"> — {shortenShas(ref.summary ?? '')}</span>
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+            {#if hiddenOptionDetails.length > 0}
+              <ul data-testid="decision-option-details" class="space-y-1">
+                {#each hiddenOptionDetails as opt (opt.id)}
+                  <li class="text-[11.5px] leading-snug break-words">
+                    <span class="font-semibold text-slate-200">{opt.number}. {opt.label}:</span>
+                    <span class="text-slate-300"> {shortenShas(opt.detail ?? '')}</span>
+                  </li>
+                {/each}
+              </ul>
             {/if}
             {#if decision.details}
               <pre
