@@ -29,14 +29,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
     about = "Meridian CLI: status, doctor, chat, inbox, work, web, watch, replay, backup, and evals"
 )]
 struct Cli {
-    /// Base URL for local meridiand daemon
-    #[arg(
-        long,
-        global = true,
-        env = "MERIDIAN_URL",
-        default_value = "http://127.0.0.1:8787"
-    )]
-    url: String,
+    /// Base URL for local meridiand daemon (overrides MERIDIAN_URL and meridian.toml)
+    #[arg(long, global = true)]
+    url: Option<String>,
 
     /// Optional path to meridian.toml configuration file
     #[arg(long, global = true, env = "MERIDIAN_CONFIG")]
@@ -397,10 +392,39 @@ enum MediaCommands {
 
 #[derive(Debug, Subcommand)]
 enum McpCommands {
+    /// List allowed MCP servers (or list tools for a specific server)
+    List {
+        /// Optional MCP server name to list tools for
+        server: Option<String>,
+    },
     /// List allowed MCP servers
     Servers,
     /// List tools for an allowed MCP server
     Tools { server: String },
+    /// Search bridged MCP tools across allowed servers
+    Search {
+        /// Search query (matches server name, tool name, or description)
+        query: String,
+        /// Optional single server filter
+        #[arg(long)]
+        server: Option<String>,
+        /// Maximum number of results to return
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Invoke a bridged MCP tool through meridiand
+    Call {
+        /// Allowed MCP server name (admitter is permanently excluded)
+        server: String,
+        /// Tool name on the MCP server
+        tool: String,
+        /// JSON object of tool arguments
+        #[arg(long, default_value = "{}")]
+        args: String,
+        /// Optional thread ID (enables Draft-Before-Send staging for W2 writes)
+        #[arg(long, env = "MERIDIAN_THREAD_ID")]
+        thread: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -450,7 +474,12 @@ enum EvalCommands {
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    let base = cli.url.trim_end_matches('/').to_string();
+    let env_url = std::env::var("MERIDIAN_URL").ok();
+    let base = resolve_meridian_url(
+        cli.url.as_deref(),
+        env_url.as_deref(),
+        cli.config.as_deref(),
+    );
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()
@@ -466,7 +495,14 @@ async fn main() -> ExitCode {
         Commands::Status => run_status(&http, &base, &default_data_dir, &loaded_cfg).await,
 
         Commands::Doctor { json: as_json } => {
-            run_doctor(&http, cli.config.as_deref(), &default_data_dir, as_json).await
+            run_doctor(
+                &http,
+                &base,
+                cli.config.as_deref(),
+                &default_data_dir,
+                as_json,
+            )
+            .await
         }
 
         Commands::Threads => match http.get(format!("{base}/api/v1/threads")).send().await {
@@ -566,12 +602,17 @@ async fn main() -> ExitCode {
         }
 
         Commands::Mcp { action } => match action {
-            McpCommands::Servers => {
+            McpCommands::List { server: None } | McpCommands::Servers => {
                 match http.get(format!("{base}/api/v1/mcp/servers")).send().await {
                     Ok(resp) => {
+                        let status = resp.status();
                         let v: Value = resp.json().await.unwrap_or(Value::Null);
                         println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
-                        ExitCode::SUCCESS
+                        if status.is_success() {
+                            ExitCode::SUCCESS
+                        } else {
+                            ExitCode::FAILURE
+                        }
                     }
                     Err(e) => {
                         eprintln!("request failed: {e}");
@@ -579,9 +620,83 @@ async fn main() -> ExitCode {
                     }
                 }
             }
-            McpCommands::Tools { server } => {
+            McpCommands::List {
+                server: Some(server),
+            }
+            | McpCommands::Tools { server } => {
                 match http
                     .get(format!("{base}/api/v1/mcp/servers/{server}/tools"))
+                    .send()
+                    .await
+                {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        let v: Value = resp.json().await.unwrap_or(Value::Null);
+                        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                        if status.is_success() {
+                            ExitCode::SUCCESS
+                        } else {
+                            ExitCode::FAILURE
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("request failed: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            McpCommands::Search {
+                query,
+                server,
+                limit,
+            } => {
+                let mut req = http
+                    .get(format!("{base}/api/v1/mcp/search"))
+                    .query(&[("q", query.as_str()), ("limit", &limit.to_string())]);
+                if let Some(ref srv) = server {
+                    req = req.query(&[("server", srv.as_str())]);
+                }
+                match req.send().await {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        let v: Value = resp.json().await.unwrap_or(Value::Null);
+                        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                        if status.is_success() {
+                            ExitCode::SUCCESS
+                        } else {
+                            ExitCode::FAILURE
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("request failed: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            McpCommands::Call {
+                server,
+                tool,
+                args,
+                thread,
+            } => {
+                let parsed_args: Value = match serde_json::from_str(&args) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("invalid --args JSON: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let mut body = json!({
+                    "server": server,
+                    "tool": tool,
+                    "arguments": parsed_args,
+                });
+                if let Some(tid) = thread {
+                    body["thread_id"] = Value::String(tid);
+                }
+                match http
+                    .post(format!("{base}/api/v1/mcp/call"))
+                    .json(&body)
                     .send()
                     .await
                 {
@@ -995,6 +1110,7 @@ async fn run_status(
 
 async fn run_doctor(
     http: &reqwest::Client,
+    base_url: &str,
     config_path: Option<&Path>,
     data_dir: &Path,
     as_json: bool,
@@ -1506,6 +1622,202 @@ async fn run_doctor(
             );
         }
         None => record("disk_space", "warn", "unable to query statvfs".to_string()),
+    }
+
+    // 8. Resolved MERIDIAN_URL reachability
+    match tokio::time::timeout(
+        Duration::from_secs(3),
+        http.get(format!("{base_url}/api/v1/health")).send(),
+    )
+    .await
+    {
+        Ok(Ok(resp)) if resp.status().is_success() => {
+            let body: Value = resp.json().await.unwrap_or(Value::Null);
+            let ver = body["version"].as_str().unwrap_or("unknown");
+            record(
+                "daemon_reachability",
+                "ok",
+                format!("reachable at {base_url} (version={ver})"),
+            );
+        }
+        Ok(Ok(resp)) => record(
+            "daemon_reachability",
+            "warn",
+            format!("{base_url}/api/v1/health returned HTTP {}", resp.status()),
+        ),
+        Ok(Err(e)) => record(
+            "daemon_reachability",
+            "warn",
+            format!("meridiand unreachable at {base_url}: {e}"),
+        ),
+        Err(_) => record(
+            "daemon_reachability",
+            "warn",
+            format!("timed out reaching {base_url}/api/v1/health"),
+        ),
+    }
+
+    // 9. agy model/effort consistency across [harness] and [proactive]
+    {
+        let chat = cfg.resolve_chat_agy_model();
+        let pro = cfg.resolve_proactive_agy_model();
+        let chat_res = meridian_types::validate_agy_model_effort(
+            "[harness]",
+            chat.agy_model.as_deref(),
+            chat.agy_effort.as_deref(),
+        );
+        let pro_res = meridian_types::validate_agy_model_effort(
+            "[proactive]",
+            pro.agy_model.as_deref(),
+            pro.agy_effort.as_deref(),
+        );
+        match (chat_res, pro_res) {
+            (Ok(()), Ok(())) => record(
+                "agy_model_effort",
+                "ok",
+                format!(
+                    "chat=({:?}, {:?}) proactive=({:?}, {:?})",
+                    chat.agy_model, chat.agy_effort, pro.agy_model, pro.agy_effort
+                ),
+            ),
+            (Err(e), _) | (_, Err(e)) => record("agy_model_effort", "fail", e.to_string()),
+        }
+    }
+
+    // 10. Systemd user unit hardening check (if installed)
+    {
+        let unit_path = std::env::var("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .ok()
+            .or_else(|| {
+                std::env::var("HOME")
+                    .ok()
+                    .map(|h| PathBuf::from(h).join(".config"))
+            })
+            .map(|c| c.join("systemd/user/meridiand.service"));
+        if let Some(up) = unit_path.filter(|p| p.exists()) {
+            match std::fs::read_to_string(&up) {
+                Ok(content) => {
+                    let mut issues: Vec<String> = Vec::new();
+                    if let Some(line) = content
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| l.starts_with("RestrictNamespaces="))
+                    {
+                        let ns: Vec<&str> = line
+                            .trim_start_matches("RestrictNamespaces=")
+                            .split_whitespace()
+                            .collect();
+                        for req in ["user", "mnt", "pid", "uts", "net"] {
+                            if !ns.contains(&req) {
+                                issues.push(format!("RestrictNamespaces missing '{req}'"));
+                            }
+                        }
+                    }
+                    for bad in [
+                        "ProtectKernelTunables=yes",
+                        "ProtectKernelLogs=yes",
+                        "ProtectHostname=yes",
+                    ] {
+                        if content.lines().map(str::trim).any(|l| l == bad) {
+                            issues.push(format!("contains {bad} (blocks /proc mount)"));
+                        }
+                    }
+                    if issues.is_empty() {
+                        record(
+                            "systemd_unit",
+                            "ok",
+                            format!(
+                                "{} allows agy sandbox namespaces & /proc mount",
+                                up.display()
+                            ),
+                        );
+                    } else {
+                        record(
+                            "systemd_unit",
+                            "warn",
+                            format!("{}: {}", up.display(), issues.join("; ")),
+                        );
+                    }
+                }
+                Err(e) => record(
+                    "systemd_unit",
+                    "warn",
+                    format!("could not read {}: {e}", up.display()),
+                ),
+            }
+        } else {
+            record(
+                "systemd_unit",
+                "warn",
+                "~/.config/systemd/user/meridiand.service not installed".to_string(),
+            );
+        }
+    }
+
+    // 11. Live MCP bridge tools/list probe
+    if let Ok(mcp_client) = McpMuxClient::from_config(&cfg.mcp) {
+        let first_server = mcp_client
+            .allowed_servers()
+            .into_iter()
+            .next()
+            .map(|s| s.name);
+        if let Some(srv) = first_server {
+            match tokio::time::timeout(Duration::from_secs(3), mcp_client.list_tools(&srv)).await {
+                Ok(Ok(tools)) => record(
+                    "mcp_bridge_live",
+                    "ok",
+                    format!("mcp-mux responded for '{srv}' ({} tools)", tools.len()),
+                ),
+                Ok(Err(e)) => record(
+                    "mcp_bridge_live",
+                    "warn",
+                    format!("mcp-mux tools/list for '{srv}' failed: {e}"),
+                ),
+                Err(_) => record(
+                    "mcp_bridge_live",
+                    "warn",
+                    format!("mcp-mux tools/list for '{srv}' timed out"),
+                ),
+            }
+        } else {
+            record(
+                "mcp_bridge_live",
+                "warn",
+                "no allowed MCP servers configured".to_string(),
+            );
+        }
+    }
+
+    // 12. Backup timer status (non-fatal warning when systemd is not used)
+    match Command::new("systemctl")
+        .args(["--user", "is-active", "meridian-backup.timer"])
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            let state = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            record(
+                "backup_timer",
+                "ok",
+                format!("meridian-backup.timer is {state}"),
+            );
+        }
+        Ok(out) => {
+            let state = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            record(
+                "backup_timer",
+                "warn",
+                format!(
+                    "meridian-backup.timer is {}",
+                    if state.is_empty() { "inactive" } else { &state }
+                ),
+            );
+        }
+        Err(_) => record(
+            "backup_timer",
+            "warn",
+            "systemctl unavailable; skipping meridian-backup.timer check".to_string(),
+        ),
     }
 
     if as_json {
@@ -3340,7 +3652,7 @@ mod tests {
             "3",
         ])
         .expect("parse mrd watch add with follow-up");
-        assert_eq!(cli.url, "http://127.0.0.1:8788");
+        assert_eq!(cli.url.as_deref(), Some("http://127.0.0.1:8788"));
         match cli.command {
             Commands::Watch {
                 action:
@@ -3396,7 +3708,7 @@ mod tests {
             "https://example.com",
         ])
         .expect("parse mrd --url ... web fetch");
-        assert_eq!(cli.url, "http://127.0.0.1:8788");
+        assert_eq!(cli.url.as_deref(), Some("http://127.0.0.1:8788"));
         match cli.command {
             Commands::Web {
                 action: WebCommands::Fetch { target_url, .. },
@@ -3487,7 +3799,7 @@ skills_dir = "~/.config/meridian/skills"
             "--json",
         ])
         .expect("parse mrd media upload");
-        assert_eq!(cli.url, "http://127.0.0.1:8788");
+        assert_eq!(cli.url.as_deref(), Some("http://127.0.0.1:8788"));
         assert!(matches!(
             cli.command,
             Commands::Media {
@@ -3655,5 +3967,103 @@ skills_dir = "~/.config/meridian/skills"
                 action: NotificationsCommands::Unwatch { .. }
             }
         ));
+    }
+}
+
+const DEFAULT_MERIDIAN_URL: &str = "http://127.0.0.1:8788";
+
+fn normalize_base_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    }
+}
+
+/// Resolves the Meridian daemon URL with precedence:
+/// 1. --url CLI flag
+/// 2. MERIDIAN_URL env var
+/// 3. server.listen_addr (or server.bind) in --config or ~/.config/meridian/meridian.toml
+/// 4. Default http://127.0.0.1:8788
+fn resolve_meridian_url(
+    cli_url: Option<&str>,
+    env_url: Option<&str>,
+    config_path: Option<&Path>,
+) -> String {
+    if let Some(u) = cli_url.map(str::trim).filter(|s| !s.is_empty()) {
+        return normalize_base_url(u);
+    }
+    if let Some(u) = env_url.map(str::trim).filter(|s| !s.is_empty()) {
+        return normalize_base_url(u);
+    }
+    let resolved_path = match config_path {
+        Some(p) => Some(p.to_path_buf()),
+        None => {
+            let default_path = if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+                PathBuf::from(xdg).join("meridian/meridian.toml")
+            } else if let Ok(home) = std::env::var("HOME") {
+                PathBuf::from(home).join(".config/meridian/meridian.toml")
+            } else {
+                PathBuf::from("meridian.toml")
+            };
+            if default_path.exists() {
+                Some(default_path)
+            } else {
+                None
+            }
+        }
+    };
+    if let Some(path) = resolved_path {
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            if let Ok(doc) = toml::from_str::<toml::Value>(&content) {
+                if let Some(server) = doc.get("server").and_then(|v| v.as_table()) {
+                    if let Some(addr) = server
+                        .get("listen_addr")
+                        .or_else(|| server.get("bind"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return normalize_base_url(addr);
+                    }
+                }
+            }
+        }
+    }
+    DEFAULT_MERIDIAN_URL.to_string()
+}
+
+#[cfg(test)]
+mod url_resolution_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_url_with_exact_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("meridian.toml");
+        std::fs::write(&cfg_path, "[server]\nlisten_addr = \"127.0.0.1:9999\"\n").unwrap();
+
+        assert_eq!(
+            resolve_meridian_url(
+                Some("http://127.0.0.1:7777/"),
+                Some("http://127.0.0.1:8888"),
+                Some(&cfg_path)
+            ),
+            "http://127.0.0.1:7777"
+        );
+        assert_eq!(
+            resolve_meridian_url(None, Some("http://127.0.0.1:8888/"), Some(&cfg_path)),
+            "http://127.0.0.1:8888"
+        );
+        assert_eq!(
+            resolve_meridian_url(None, None, Some(&cfg_path)),
+            "http://127.0.0.1:9999"
+        );
+        let missing = dir.path().join("missing.toml");
+        assert_eq!(
+            resolve_meridian_url(None, None, Some(&missing)),
+            "http://127.0.0.1:8788"
+        );
     }
 }

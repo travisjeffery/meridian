@@ -260,10 +260,20 @@ impl HarnessRouter {
         proactive: &ProactiveConfig,
         scrubber: Arc<SecretScrubber>,
     ) -> Self {
+        Self::from_config_with_proactive_and_url(cfg, proactive, scrubber, None)
+    }
+
+    pub fn from_config_with_proactive_and_url(
+        cfg: &HarnessConfig,
+        proactive: &ProactiveConfig,
+        scrubber: Arc<SecretScrubber>,
+        meridian_url: Option<String>,
+    ) -> Self {
         let mut role_backends: HashMap<(HarnessRole, HarnessKind), Arc<dyn AgentHarness>> =
             HashMap::new();
         for role in HarnessRole::ALL {
-            let policy = HarnessPolicy::from_config(cfg, role);
+            let policy =
+                HarnessPolicy::from_config(cfg, role).with_meridian_url(meridian_url.clone());
             for (kind, backend) in
                 build_backends_for_policy(cfg, &scrubber, policy, &cfg.agy_model, &cfg.agy_effort)
             {
@@ -286,7 +296,8 @@ impl HarnessRouter {
 
         let chat_agy_model = cfg.resolve_chat_agy_model();
         let proactive_agy_model = proactive.resolve_agy_model(cfg);
-        let proactive_policy = HarnessPolicy::from_config(cfg, HarnessRole::Background);
+        let proactive_policy = HarnessPolicy::from_config(cfg, HarnessRole::Background)
+            .with_meridian_url(meridian_url);
         let proactive_backends: HashMap<HarnessKind, Arc<dyn AgentHarness>> =
             build_backends_for_policy(
                 cfg,
@@ -482,7 +493,7 @@ fn build_backends_for_policy(
     agy_model: &Option<String>,
     agy_effort: &Option<String>,
 ) -> Vec<(HarnessKind, Arc<dyn AgentHarness>)> {
-    vec![
+    let mut list: Vec<(HarnessKind, Arc<dyn AgentHarness>)> = vec![
         (
             HarnessKind::AgyStreamJson,
             Arc::new(AgyStreamJsonHarness::with_policy(
@@ -521,8 +532,11 @@ fn build_backends_for_policy(
                 policy,
             )),
         ),
-        (HarnessKind::Mock, Arc::new(MockHarness::default())),
-    ]
+    ];
+    if cfg.primary == HarnessKind::Mock || cfg.fallback == HarnessKind::Mock || cfg.enable_mock {
+        list.push((HarnessKind::Mock, Arc::new(MockHarness::default())));
+    }
+    list
 }
 
 #[cfg(test)]
@@ -1017,5 +1031,110 @@ log.close()
             Some("gemini-helium-medium")
         );
         assert_eq!(req_override.effort_override.as_deref(), Some("medium"));
+    }
+}
+
+#[cfg(test)]
+mod audit_regression_tests {
+    use super::*;
+    use meridian_types::{CapabilityMask, ProactiveConfig};
+    use tempfile::tempdir;
+
+    #[test]
+    fn mock_harness_hidden_by_default_and_enabled_when_configured() {
+        let scrubber = Arc::new(SecretScrubber::new());
+        let prod_cfg = HarnessConfig::default();
+        let prod_router = HarnessRouter::from_config(&prod_cfg, scrubber.clone());
+        assert!(!prod_router.available_kinds().contains(&HarnessKind::Mock));
+
+        let mut opt_in_cfg = HarnessConfig::default();
+        opt_in_cfg.enable_mock = true;
+        let opt_in_router = HarnessRouter::from_config(&opt_in_cfg, scrubber.clone());
+        assert!(opt_in_router.available_kinds().contains(&HarnessKind::Mock));
+
+        let mut primary_mock = HarnessConfig::default();
+        primary_mock.primary = HarnessKind::Mock;
+        let primary_router = HarnessRouter::from_config(&primary_mock, scrubber);
+        assert!(
+            primary_router
+                .available_kinds()
+                .contains(&HarnessKind::Mock)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn meridian_url_injected_into_agy_and_pi_child_env() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempdir().unwrap();
+        let agy_env = tmp.path().join("agy-env.txt");
+        let pi_env = tmp.path().join("pi-env.txt");
+
+        let fake_agy = tmp.path().join("fake-agy.sh");
+        let agy_script = format!(
+            "#!/usr/bin/env sh\nenv > \"{}\"\nprintf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"ok\"}}}}'\n",
+            agy_env.display()
+        );
+        std::fs::write(&fake_agy, agy_script).unwrap();
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_pi = tmp.path().join("fake-pi.sh");
+        let pi_script = format!(
+            "#!/usr/bin/env sh\nenv > \"{}\"\nprintf '%s\\n' '{{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"ok\"}}]}}}}'\n",
+            pi_env.display()
+        );
+        std::fs::write(&fake_pi, pi_script).unwrap();
+        std::fs::set_permissions(&fake_pi, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = HarnessConfig::default();
+        cfg.agy_bin = fake_agy.to_string_lossy().to_string();
+        cfg.pi_bin = fake_pi.to_string_lossy().to_string();
+
+        let router = HarnessRouter::from_config_with_proactive_and_url(
+            &cfg,
+            &ProactiveConfig::default(),
+            Arc::new(SecretScrubber::new()),
+            Some("http://127.0.0.1:8788".to_string()),
+        );
+
+        let req = StepRequest {
+            thread_id: ThreadId::new_random(),
+            turn_id: TurnId::new_random(),
+            tier: ModelTier::T1Balanced,
+            system_prompt: "sys".into(),
+            compiled_prompt: "hi".into(),
+            user_message: "hi".into(),
+            attachments: Vec::new(),
+            external_conversation_id: None,
+            model_override: None,
+            effort_override: None,
+            timeout_secs: 5,
+            scratch_cwd: tmp.path().to_path_buf(),
+            capability_mask: CapabilityMask::READ_ONLY,
+        };
+
+        for (kind, env_file) in [
+            (HarnessKind::AgyStreamJson, &agy_env),
+            (HarnessKind::PiJson, &pi_env),
+        ] {
+            let backend = router.resolve(Some(kind)).unwrap();
+            let (tx, _rx) = mpsc::channel(32);
+            let _ = backend
+                .execute_step(req.clone(), tx, CancellationToken::new())
+                .await
+                .unwrap();
+            let env_text = std::fs::read_to_string(env_file).unwrap();
+            assert!(
+                env_text
+                    .lines()
+                    .any(|l| l == "MERIDIAN_URL=http://127.0.0.1:8788"),
+                "MERIDIAN_URL missing for {kind:?}: {env_text}"
+            );
+            assert!(
+                !env_text.contains("MCP_MUX_TOKEN="),
+                "secret leaked for {kind:?}"
+            );
+        }
     }
 }

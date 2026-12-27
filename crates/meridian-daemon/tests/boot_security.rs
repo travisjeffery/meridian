@@ -379,3 +379,48 @@ fn strip_ansi(input: &str) -> String {
     }
     out
 }
+
+#[test]
+fn systemd_unit_allows_agy_sandbox_namespaces_and_proc_mount() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let unit_path = manifest_dir.join("../../deploy/systemd/meridiand.service");
+    let content = std::fs::read_to_string(&unit_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", unit_path.display()));
+
+    let restrict_line = content
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("RestrictNamespaces="))
+        .expect("deploy/systemd/meridiand.service must set RestrictNamespaces=");
+    let namespaces: Vec<&str> = restrict_line
+        .trim_start_matches("RestrictNamespaces=")
+        .split_whitespace()
+        .collect();
+    for required in ["user", "mnt", "pid", "uts", "net"] {
+        assert!(
+            namespaces.contains(&required),
+            "RestrictNamespaces must include '{required}' for agy --sandbox, got: {restrict_line}"
+        );
+    }
+
+    for forbidden in [
+        "ProtectKernelTunables=yes",
+        "ProtectKernelLogs=yes",
+        "ProtectHostname=yes",
+    ] {
+        assert!(
+            !content.lines().map(str::trim).any(|l| l == forbidden),
+            "deploy/systemd/meridiand.service must not set {forbidden} (blocks /proc mount in agy sandbox)"
+        );
+    }
+
+    let path_line = content
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("Environment=PATH="))
+        .expect("deploy/systemd/meridiand.service must set Environment=PATH=");
+    assert!(
+        path_line.contains(".blood/bin") && path_line.contains(".local/bin"),
+        "Environment=PATH= must include .local/bin and .blood/bin, got: {path_line}"
+    );
+}

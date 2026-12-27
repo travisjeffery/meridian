@@ -519,10 +519,17 @@ mod tests {
             "Tier-0 tokens {} must be strictly < {TIER0_MAX_TOKENS}",
             ctx.telemetry.tier0_tokens
         );
-        assert!(ctx.tier0_system.contains("meridian.search_tools"));
-        assert!(ctx.tier0_system.contains("meridian.mount_tools"));
-        assert!(ctx.tier0_system.contains("meridian.load_skill"));
-        assert!(ctx.tier0_system.contains("meridian.recall_cas"));
+        assert!(ctx.tier0_system.contains("mrd mcp list"));
+        assert!(ctx.tier0_system.contains("mrd mcp search"));
+        assert!(ctx.tier0_system.contains("mrd mcp call"));
+        assert!(
+            !ctx.tier0_system.contains("meridian.search_tools"),
+            "Tier-0 prompt must not advertise unimplemented meridian.search_tools pseudo-tool"
+        );
+        assert!(
+            !ctx.tier0_system.contains("meridian.mount_tools"),
+            "Tier-0 prompt must not advertise unimplemented meridian.mount_tools pseudo-tool"
+        );
         // Admitter never appears as a permitted server line
         assert!(!ctx.tier0_system.contains("- admitter "));
     }
@@ -1095,7 +1102,7 @@ Lead with the answer and report times in America/Toronto.";
             .tier0_system
             .find("Operator Instructions (trusted local config; additive only")
             .unwrap();
-        let dir_pos = c1.tier0_system.find("Discovery Meta-Tools").unwrap();
+        let dir_pos = c1.tier0_system.find("Local Meridian CLI Tools").unwrap();
         assert!(contract_pos < op_pos && op_pos < dir_pos);
         assert!(c1.tier0_system.contains("W2_WriteExternal"));
         assert!(c1.tier0_system.contains("WebAuthn passkey step-up"));

@@ -1,6 +1,6 @@
 pub use crate::policy::AGY_READ_ONLY_SETTINGS_JSON;
 use crate::policy::HarnessPolicy;
-use crate::process::{apply_isolated_env_with_extra, kill_process_group_and_reap};
+use crate::process::{apply_isolated_env_with_extra_and_url, kill_process_group_and_reap};
 use crate::{
     AgentHarness, HarnessAttachment, HarnessCapabilities, HarnessError, HarnessEvent, StepRequest,
     StepUsage,
@@ -195,7 +195,11 @@ impl AgentHarness for AgyStreamJsonHarness {
         let effective_cwd = self.policy.effective_cwd(&req.scratch_cwd).to_path_buf();
         let _ = std::fs::create_dir_all(&effective_cwd);
         let mut cmd = Command::new(&self.binary);
-        apply_isolated_env_with_extra(&mut cmd, self.policy.extra_inherit_env());
+        apply_isolated_env_with_extra_and_url(
+            &mut cmd,
+            self.policy.extra_inherit_env(),
+            self.policy.meridian_url(),
+        );
         cmd.args(&args)
             .current_dir(&effective_cwd)
             .stdin(Stdio::null())
@@ -614,7 +618,11 @@ impl AgentHarness for AgyAcpHarness {
         let _ = std::fs::create_dir_all(&effective_cwd);
 
         let mut cmd = Command::new(&self.binary);
-        apply_isolated_env_with_extra(&mut cmd, self.policy.extra_inherit_env());
+        apply_isolated_env_with_extra_and_url(
+            &mut cmd,
+            self.policy.extra_inherit_env(),
+            self.policy.meridian_url(),
+        );
         cmd.args(&args)
             .current_dir(&effective_cwd)
             .stdin(Stdio::piped())

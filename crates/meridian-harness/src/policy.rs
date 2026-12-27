@@ -38,7 +38,11 @@ pub const DEFAULT_LIBERAL_ALLOW_COMMANDS: &[&str] = &[
     "pwd",
     "echo",
     "printf",
+    "date",
     "jq",
+    "curl",
+    "psql",
+    "sqlite3",
     // Workspace file operations
     "mkdir",
     "touch",
@@ -196,6 +200,7 @@ pub struct PiTranslation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HarnessPolicy {
     config: ResolvedHarnessPolicyConfig,
+    meridian_url: Option<String>,
 }
 
 impl Default for HarnessPolicy {
@@ -208,17 +213,31 @@ impl HarnessPolicy {
     pub fn strict() -> Self {
         Self {
             config: ResolvedHarnessPolicyConfig::default(),
+            meridian_url: None,
         }
     }
 
     pub fn from_resolved(config: ResolvedHarnessPolicyConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            meridian_url: None,
+        }
     }
 
     pub fn from_config(cfg: &HarnessConfig, role: HarnessRole) -> Self {
         Self {
             config: cfg.resolve_policy(role),
+            meridian_url: None,
         }
+    }
+
+    pub fn with_meridian_url(mut self, url: Option<String>) -> Self {
+        self.meridian_url = url.filter(|u| !u.trim().is_empty());
+        self
+    }
+
+    pub fn meridian_url(&self) -> Option<&str> {
+        self.meridian_url.as_deref()
     }
 
     pub fn mode(&self) -> HarnessExecutionMode {
@@ -1214,7 +1233,6 @@ mod tests {
                 "json",
                 "--no-tools",
                 "--no-mcp",
-                "--no-extensions",
                 "--no-skills",
                 "--no-prompt-templates",
                 "--no-context-files",
@@ -1239,7 +1257,6 @@ mod tests {
                 "--mode",
                 "rpc",
                 "--no-mcp",
-                "--no-extensions",
                 "--no-skills",
                 "--no-prompt-templates",
                 "--no-context-files",
@@ -1255,7 +1272,6 @@ mod tests {
                 "--mode",
                 "rpc",
                 "--no-mcp",
-                "--no-extensions",
                 "--no-skills",
                 "--no-prompt-templates",
                 "--no-context-files",
@@ -1561,8 +1577,13 @@ mod tests {
         );
         // Non-allowlisted command denied in liberal
         assert!(
-            !liberal
+            liberal
                 .decide_acp_permission(&acp_cmd_params("curl https://example.com"))
+                .is_approved()
+        );
+        assert!(
+            !liberal
+                .decide_acp_permission(&acp_cmd_params("telnet example.com 80"))
                 .is_approved()
         );
         // Compound command sneaking non-allowlisted or dangerous command denied

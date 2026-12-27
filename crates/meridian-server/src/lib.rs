@@ -200,6 +200,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/stream", get(get_stream))
         .route("/mcp/servers", get(get_mcp_servers))
         .route("/mcp/servers/{server}/tools", get(get_mcp_tools))
+        .route("/mcp/search", get(get_mcp_search))
         .route("/mcp/call", post(post_mcp_call))
         .route("/cas/{hash}", get(get_cas_blob));
     let api = quartermaster::attach_quartermaster_routes(api);
@@ -2179,14 +2180,20 @@ async fn get_stream(
         })
         .collect();
 
+    let shutdown_cancel = state.runtime.shutdown_token();
     let live_stream = stream::unfold(
-        (BroadcastStream::new(rx), false),
-        move |(mut stream, terminated)| async move {
-            if terminated {
+        (BroadcastStream::new(rx), shutdown_cancel, false),
+        move |(mut stream, cancel, terminated)| async move {
+            if terminated || cancel.is_cancelled() {
                 return None;
             }
             loop {
-                match stream.next().await {
+                let next_item = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return None,
+                    item = stream.next() => item,
+                };
+                match next_item {
                     Some(Ok(frame)) => {
                         if let Some(seq) = frame.global_seq {
                             if seq <= max_replayed_seq {
@@ -2199,7 +2206,7 @@ async fn get_stream(
                             }
                         }
                         if let Some(ev) = frame_to_sse_event(&frame) {
-                            return Some((Ok(ev), (stream, false)));
+                            return Some((Ok(ev), (stream, cancel, false)));
                         }
                     }
                     Some(Err(BroadcastStreamRecvError::Lagged(skipped))) => {
@@ -2211,7 +2218,7 @@ async fn get_stream(
                         let ev = SseEvent::default()
                             .event("resync")
                             .data(payload.to_string());
-                        return Some((Ok(ev), (stream, true)));
+                        return Some((Ok(ev), (stream, cancel, true)));
                     }
                     None => {
                         return None;
@@ -2257,8 +2264,137 @@ async fn get_mcp_tools(State(state): State<AppState>, Path(server): Path<String>
 }
 
 #[derive(Deserialize)]
+struct McpSearchQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    server: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn get_mcp_search(
+    State(state): State<AppState>,
+    Query(params): Query<McpSearchQuery>,
+) -> Response {
+    let query_trimmed = params.q.trim().to_string();
+    let limit = params.limit.unwrap_or(20).clamp(1, 100);
+    let mcp = state.runtime.mcp().clone();
+
+    let target_servers: Vec<String> = if let Some(ref srv) = params.server {
+        let srv_trim = srv.trim();
+        if meridian_types::is_forbidden_server(srv_trim) {
+            let _ = state
+                .runtime
+                .record_security_violation(
+                    None,
+                    None,
+                    srv_trim.to_string(),
+                    "search".to_string(),
+                    "admitter_hard_excluded_mcp_search".to_string(),
+                    meridian_types::SecurityLayer::ToolCall,
+                )
+                .await;
+            return api_error(
+                StatusCode::FORBIDDEN,
+                "SecurityPolicyViolation: admitter is permanently excluded",
+            );
+        }
+        if let Err(e) = mcp.resolve_upstream_url(srv_trim) {
+            return api_error(StatusCode::FORBIDDEN, e.to_string());
+        }
+        vec![srv_trim.to_string()]
+    } else {
+        mcp.allowed_servers().into_iter().map(|s| s.name).collect()
+    };
+
+    let tokens: Vec<String> = query_trimmed
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+
+    let mut handles = Vec::with_capacity(target_servers.len());
+    for srv in target_servers {
+        let client = mcp.clone();
+        handles.push(tokio::spawn(async move {
+            let res = tokio::time::timeout(Duration::from_secs(4), client.list_tools(&srv)).await;
+            (srv, res)
+        }));
+    }
+
+    let mut matches: Vec<(u32, Value)> = Vec::new();
+    let mut errors: Vec<Value> = Vec::new();
+    for h in handles {
+        let Ok((srv, res)) = h.await else {
+            continue;
+        };
+        match res {
+            Ok(Ok(tools)) => {
+                for t in tools {
+                    let haystack = format!(
+                        "{} {} {}",
+                        srv.to_ascii_lowercase(),
+                        t.name.to_ascii_lowercase(),
+                        t.description.to_ascii_lowercase()
+                    );
+                    let score: u32 = if tokens.is_empty() {
+                        1
+                    } else if tokens.iter().all(|tok| haystack.contains(tok)) {
+                        let mut s = 10u32;
+                        if t.name
+                            .to_ascii_lowercase()
+                            .contains(&query_trimmed.to_ascii_lowercase())
+                        {
+                            s += 20;
+                        }
+                        if srv.eq_ignore_ascii_case(&query_trimmed) {
+                            s += 15;
+                        }
+                        s
+                    } else {
+                        0
+                    };
+                    if score > 0 {
+                        matches.push((
+                            score,
+                            json!({
+                                "server": srv,
+                                "tool": t.name,
+                                "description": t.description,
+                                "input_schema": t.input_schema,
+                            }),
+                        ));
+                    }
+                }
+            }
+            Ok(Err(e)) => {
+                errors.push(json!({ "server": srv, "error": e.to_string() }));
+            }
+            Err(_) => {
+                errors.push(json!({ "server": srv, "error": "timeout" }));
+            }
+        }
+    }
+
+    matches.sort_by(|a, b| b.0.cmp(&a.0));
+    let results: Vec<Value> = matches.into_iter().take(limit).map(|(_, v)| v).collect();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "query": query_trimmed,
+            "count": results.len(),
+            "results": results,
+            "errors": errors,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
 struct McpCallReq {
-    thread_id: String,
+    #[serde(default)]
+    thread_id: Option<String>,
     server: String,
     tool: String,
     #[serde(default)]
@@ -2266,30 +2402,76 @@ struct McpCallReq {
 }
 
 async fn post_mcp_call(State(state): State<AppState>, Json(req): Json<McpCallReq>) -> Response {
-    let Ok(thread_id) = ThreadId::from_str(&req.thread_id) else {
-        return api_error(StatusCode::BAD_REQUEST, "invalid thread_id");
-    };
-    let args_json = serde_json::to_string(&req.arguments).unwrap_or_else(|_| "{}".to_string());
+    if let Some(raw_tid) = req.thread_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        let Ok(thread_id) = ThreadId::from_str(raw_tid) else {
+            return api_error(StatusCode::BAD_REQUEST, "invalid thread_id");
+        };
+        let args_json = serde_json::to_string(&req.arguments).unwrap_or_else(|_| "{}".to_string());
+        return match state
+            .runtime
+            .execute_read_only_tool(thread_id, req.server, req.tool, args_json)
+            .await
+        {
+            Ok(outcome) => {
+                let status = if outcome.staged_for_approval == Some(true) {
+                    StatusCode::ACCEPTED
+                } else if outcome.ok {
+                    StatusCode::OK
+                } else {
+                    match outcome.error_kind {
+                        Some(StandaloneToolErrorKind::PolicyDenied) => StatusCode::FORBIDDEN,
+                        Some(StandaloneToolErrorKind::Cancelled) => StatusCode::CONFLICT,
+                        Some(StandaloneToolErrorKind::UpstreamError) | None => {
+                            StatusCode::BAD_GATEWAY
+                        }
+                    }
+                };
+                (status, Json(outcome)).into_response()
+            }
+            Err(e) => api_error(StatusCode::BAD_REQUEST, e.to_string()),
+        };
+    }
+
     match state
         .runtime
-        .execute_read_only_tool(thread_id, req.server, req.tool, args_json)
+        .mcp()
+        .call_tool(&req.server, &req.tool, req.arguments)
         .await
     {
-        Ok(outcome) => {
-            let status = if outcome.staged_for_approval == Some(true) {
-                StatusCode::ACCEPTED
-            } else if outcome.ok {
-                StatusCode::OK
-            } else {
-                match outcome.error_kind {
-                    Some(StandaloneToolErrorKind::PolicyDenied) => StatusCode::FORBIDDEN,
-                    Some(StandaloneToolErrorKind::Cancelled) => StatusCode::CONFLICT,
-                    Some(StandaloneToolErrorKind::UpstreamError) | None => StatusCode::BAD_GATEWAY,
-                }
-            };
-            (status, Json(outcome)).into_response()
+        Ok(res) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": !res.is_error,
+                "server": res.server,
+                "tool": res.tool,
+                "capability": res.capability,
+                "content_text": res.content_text,
+                "raw_json": res.raw_json,
+            })),
+        )
+            .into_response(),
+        Err(McpPolicyError::SecurityPolicyViolation {
+            server,
+            tool,
+            rule,
+            layer,
+        }) => {
+            let _ = state
+                .runtime
+                .record_security_violation(None, None, server, tool, rule.clone(), layer)
+                .await;
+            api_error(
+                StatusCode::FORBIDDEN,
+                format!("SecurityPolicyViolation: {rule}"),
+            )
         }
-        Err(e) => api_error(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(McpPolicyError::WriteBlockedDirect { server, tool, cap }) => api_error(
+            StatusCode::FORBIDDEN,
+            format!(
+                "write tool {server}.{tool} ({cap:?}) requires a thread_id for Draft-Before-Send approval"
+            ),
+        ),
+        Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }
 
@@ -5000,5 +5182,206 @@ EOF
         assert_eq!(ok_triage.status(), StatusCode::OK);
 
         runtime.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod audit_server_regression_tests {
+    use super::*;
+    use axum::routing::post as axum_post;
+    use meridian_mcp::McpMuxClient;
+    use meridian_storage::Storage;
+    use meridian_types::{HarnessKind, MeridianConfig, SecretScrubber};
+    use tempfile::tempdir;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn graceful_shutdown_closes_active_sse_stream_promptly() {
+        let dir = tempdir().unwrap();
+        let mut cfg = MeridianConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        cfg.harness.primary = HarnessKind::Mock;
+        cfg.mcp.token_path = dir.path().join("no-token");
+        cfg.notifications.enable_dbus = false;
+
+        let storage = Storage::open(&cfg.data_dir).unwrap();
+        let mcp = McpMuxClient::from_config(&cfg.mcp).unwrap();
+        let runtime =
+            RuntimeHandle::spawn(cfg, storage, mcp, Arc::new(SecretScrubber::new())).unwrap();
+        let app = build_router(AppState::new(runtime.clone()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let shutdown_rt = runtime.clone();
+
+        let server_task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = stop_rx.await;
+                shutdown_rt.shutdown().await;
+            })
+            .await
+            .unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!("http://{addr}/api/v1/events/stream"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        let _ = stop_tx.send(());
+        let finished = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+        assert!(
+            finished.is_ok(),
+            "server with active SSE stream must shut down cleanly within 2s"
+        );
+        drop(resp);
+    }
+
+    #[tokio::test]
+    async fn mcp_search_and_call_endpoints_work_and_exclude_admitter() {
+        let mock_mux = Router::new().route(
+            "/{server}/mcp",
+            axum_post(|Path(server): Path<String>, Json(body): Json<Value>| async move {
+                let method = body["method"].as_str().unwrap_or("");
+                let id = body["id"].clone();
+                if method == "tools/list" {
+                    let tools = if server == "linear" {
+                        json!([
+                            {
+                                "name": "list_issues",
+                                "description": "List Linear issues for a team",
+                                "inputSchema": { "type": "object" }
+                            },
+                            {
+                                "name": "create_issue",
+                                "description": "Create a new Linear issue",
+                                "inputSchema": { "type": "object" }
+                            }
+                        ])
+                    } else {
+                        json!([])
+                    };
+                    Json(json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": tools } }))
+                } else if method == "tools/call" {
+                    let tool = body["params"]["name"].as_str().unwrap_or("");
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": format!("called {server}.{tool}") }],
+                            "isError": false
+                        }
+                    }))
+                } else {
+                    Json(json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
+                }
+            }),
+        );
+        let mux_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mux_addr = mux_listener.local_addr().unwrap();
+        let mux_task = tokio::spawn(async move {
+            let _ = axum::serve(mux_listener, mock_mux).await;
+        });
+
+        let dir = tempdir().unwrap();
+        let mut cfg = MeridianConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        cfg.harness.primary = HarnessKind::Mock;
+        cfg.mcp.base_url = format!("http://{mux_addr}");
+        cfg.mcp.token_path = dir.path().join("no-token");
+        cfg.mcp.enforce_token_permissions = false;
+        cfg.mcp.allowed_servers = ["linear".to_string()].into_iter().collect();
+        cfg.notifications.enable_dbus = false;
+
+        let storage = Storage::open(&cfg.data_dir).unwrap();
+        let mcp = McpMuxClient::from_config(&cfg.mcp).unwrap();
+        let runtime =
+            RuntimeHandle::spawn(cfg, storage, mcp, Arc::new(SecretScrubber::new())).unwrap();
+        let app = build_router(AppState::new(runtime.clone()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::new();
+
+        let search_resp = client
+            .get(format!("http://{addr}/api/v1/mcp/search?q=issue"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(search_resp.status(), reqwest::StatusCode::OK);
+        let search_body: Value = search_resp.json().await.unwrap();
+        assert!(search_body["count"].as_u64().unwrap_or(0) >= 1);
+        assert!(
+            search_body["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["server"] == "linear" && r["tool"] == "list_issues")
+        );
+
+        let admitter_search = client
+            .get(format!(
+                "http://{addr}/api/v1/mcp/search?server=admitter&q=a"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(admitter_search.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let call_resp = client
+            .post(format!("http://{addr}/api/v1/mcp/call"))
+            .json(&json!({
+                "server": "linear",
+                "tool": "list_issues",
+                "arguments": {}
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(call_resp.status(), reqwest::StatusCode::OK);
+        let call_body: Value = call_resp.json().await.unwrap();
+        assert_eq!(call_body["ok"], true);
+        assert!(
+            call_body["content_text"]
+                .as_str()
+                .unwrap()
+                .contains("called linear.list_issues")
+        );
+
+        let admitter_call = client
+            .post(format!("http://{addr}/api/v1/mcp/call"))
+            .json(&json!({
+                "server": "admitter",
+                "tool": "request_access",
+                "arguments": {}
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(admitter_call.status(), reqwest::StatusCode::FORBIDDEN);
+
+        runtime.shutdown().await;
+        srv_task.abort();
+        mux_task.abort();
     }
 }

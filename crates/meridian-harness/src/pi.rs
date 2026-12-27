@@ -1,5 +1,5 @@
 use crate::policy::{HarnessPolicy, PiAdapterKind};
-use crate::process::{apply_isolated_env_with_extra, kill_process_group_and_reap};
+use crate::process::{apply_isolated_env_with_extra_and_url, kill_process_group_and_reap};
 use crate::{
     AgentHarness, HarnessAttachment, HarnessCapabilities, HarnessError, HarnessEvent, StepRequest,
     StepUsage,
@@ -71,7 +71,6 @@ impl PiJsonHarness {
             "SECURITY INVARIANT: pi harness-side MCP must stay disabled"
         );
         args.push("--no-mcp".to_string());
-        args.push("--no-extensions".to_string());
         args.push("--no-skills".to_string());
         args.push("--no-prompt-templates".to_string());
         args.push("--no-context-files".to_string());
@@ -148,7 +147,11 @@ impl AgentHarness for PiJsonHarness {
         let _ = std::fs::create_dir_all(&effective_cwd);
 
         let mut cmd = Command::new(&self.binary);
-        apply_isolated_env_with_extra(&mut cmd, self.policy.extra_inherit_env());
+        apply_isolated_env_with_extra_and_url(
+            &mut cmd,
+            self.policy.extra_inherit_env(),
+            self.policy.meridian_url(),
+        );
         cmd.args(&args)
             .current_dir(&effective_cwd)
             .stdin(Stdio::null())
@@ -322,7 +325,6 @@ impl PiRpcHarness {
             "--mode".to_string(),
             "rpc".to_string(),
             "--no-mcp".to_string(),
-            "--no-extensions".to_string(),
             "--no-skills".to_string(),
             "--no-prompt-templates".to_string(),
             "--no-context-files".to_string(),
@@ -439,7 +441,11 @@ impl AgentHarness for PiRpcHarness {
         let _ = std::fs::create_dir_all(&effective_cwd);
 
         let mut cmd = Command::new(&self.binary);
-        apply_isolated_env_with_extra(&mut cmd, self.policy.extra_inherit_env());
+        apply_isolated_env_with_extra_and_url(
+            &mut cmd,
+            self.policy.extra_inherit_env(),
+            self.policy.meridian_url(),
+        );
         cmd.args(&args)
             .current_dir(&effective_cwd)
             .stdin(Stdio::piped())
@@ -811,6 +817,57 @@ mod tests {
         assert_eq!(
             cmd["images"][0]["data"],
             base64::engine::general_purpose::STANDARD.encode(png_bytes)
+        );
+    }
+}
+
+#[cfg(test)]
+mod extension_flag_tests {
+    use super::*;
+    use meridian_types::CapabilityMask;
+
+    #[test]
+    fn pi_json_and_rpc_preserve_extensions_and_disable_mcp() {
+        let scrubber = Arc::new(SecretScrubber::new());
+        let req = StepRequest {
+            thread_id: meridian_types::ThreadId::new_random(),
+            turn_id: meridian_types::TurnId::new_random(),
+            tier: meridian_types::ModelTier::T1Balanced,
+            system_prompt: "sys".into(),
+            compiled_prompt: "hi".into(),
+            user_message: "hi".into(),
+            attachments: Vec::new(),
+            external_conversation_id: None,
+            model_override: None,
+            effort_override: None,
+            timeout_secs: 10,
+            scratch_cwd: std::path::PathBuf::from("/tmp"),
+            capability_mask: CapabilityMask::READ_ONLY,
+        };
+        let pj = PiJsonHarness::new(
+            "pi".into(),
+            Some("antigravity".into()),
+            Some("gemini-4-neon".into()),
+            scrubber.clone(),
+        );
+        let pj_args = pj.build_args(&req);
+        assert!(pj_args.iter().any(|a| a == "--no-mcp"));
+        assert!(
+            !pj_args.iter().any(|a| a == "--no-extensions"),
+            "pi_json passed --no-extensions: {pj_args:?}"
+        );
+
+        let pr = PiRpcHarness::new(
+            "pi".into(),
+            Some("antigravity".into()),
+            Some("gemini-4-neon".into()),
+            scrubber,
+        );
+        let pr_args = pr.build_args(&req);
+        assert!(pr_args.iter().any(|a| a == "--no-mcp"));
+        assert!(
+            !pr_args.iter().any(|a| a == "--no-extensions"),
+            "pi_rpc passed --no-extensions: {pr_args:?}"
         );
     }
 }
