@@ -1582,8 +1582,14 @@ async fn list_notifications(
         {
             for rec in all {
                 let id = rec.notification_id.to_string();
+                let auto_cleared = storage
+                    .get_inbox_expiry_state(&id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|e| e.auto_cleared);
                 if pending.iter().any(|p| p == &id)
                     && rec.triage_state == meridian_types::NotificationTriageState::Resolved
+                    && !auto_cleared
                     && !items
                         .iter()
                         .any(|i| i.notification_id == rec.notification_id)

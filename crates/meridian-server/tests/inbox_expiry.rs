@@ -2298,3 +2298,382 @@ async fn persisted_inferred_conditions_are_recomputed_for_pr_review_with_inciden
 
     rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn failed_followup_cards_expire_retry_rechecks_and_undo_restores_without_reclear() {
+    let dir = tempdir().unwrap();
+    let argv_log = dir.path().join("qm.argv");
+    let status_file = dir.path().join("qm.status");
+    std::fs::write(&status_file, "needs_me").unwrap();
+    let qm_stub = write_stub_qm_script(dir.path(), &argv_log, &status_file);
+
+    let mut cfg = base_cfg(dir.path());
+    cfg.quartermaster = QuartermasterConfig {
+        enabled: true,
+        bin: qm_stub.to_string_lossy().into_owned(),
+        timeout_secs: 10,
+        require_approval_for_dispatch: true,
+        watch: None,
+    };
+    cfg.inbox_expiry.answer_recheck_max_age_secs = 0;
+    let helium = RecordingHeliumHarness::new(r#"{"verdict":"resolved","reason":"unused"}"#);
+    let (rt, app) = spawn_with_helium(cfg, helium.clone());
+
+    let now = runtime::now_ms();
+    let gh_mock = MockSourceAdapter::new("github_pr");
+    let merged = |at: i64| SourceStateObservation {
+        normalized_state: "merged".into(),
+        satisfied_states: vec!["merged".into()],
+        raw_state: Some("closed".into()),
+        head_sha: Some("140a29220a19956503d2605ae0f54de838761fea".into()),
+        review_decision: None,
+        detail: None,
+        fetched_at_ms: at,
+    };
+    let open = |at: i64| SourceStateObservation {
+        normalized_state: "open".into(),
+        satisfied_states: vec![],
+        raw_state: Some("open".into()),
+        head_sha: Some("140a29220a19956503d2605ae0f54de838761fea".into()),
+        review_decision: Some("REVIEW_REQUIRED".into()),
+        detail: None,
+        fetched_at_ms: at,
+    };
+    gh_mock.set_obs("acme/backend#19546", merged(now));
+    gh_mock.set_obs("acme/backend#19600", open(now));
+    gh_mock.set_obs("acme/backend#19601", merged(now));
+    gh_mock.set_obs("acme/backend#19602", merged(now));
+    rt.inbox_expiry()
+        .registry()
+        .register(Arc::new(gh_mock.clone()));
+    let qm_mock = MockSourceAdapter::new("quartermaster_task");
+    for t in ["t-fail1", "t-fail2", "t-work1", "t-appr1"] {
+        qm_mock.set_obs(
+            t,
+            SourceStateObservation {
+                normalized_state: "needs_me".into(),
+                satisfied_states: vec![],
+                raw_state: Some("needs_me".into()),
+                head_sha: None,
+                review_decision: None,
+                detail: None,
+                fetched_at_ms: now,
+            },
+        );
+    }
+    rt.inbox_expiry()
+        .registry()
+        .register(Arc::new(qm_mock.clone()));
+
+    async fn seed(
+        rt: &RuntimeHandle,
+        dir: &Path,
+        task: &str,
+        pr: u32,
+        followup_status: &str,
+        now: i64,
+    ) -> String {
+        rt.emit_notification_with_meta(
+            NotificationUrgency::P1Action,
+            "watch:catchup",
+            &format!("Needs Attention: {task}"),
+            &format!(
+                "Quartermaster task {task} (PR review escalation: backend#{pr}) needs your attention\n- https://github.com/acme/backend/pull/{pr} @ 140a29220a19956503d2605ae0f54de838761fea"
+            ),
+            Some("/inbox".into()),
+            &format!("watch:quartermaster:{task}:needs_attention"),
+            false,
+            now,
+            NotificationMeta {
+                target_key: Some(format!("quartermaster:{task}")),
+                target_kind: Some("quartermaster".into()),
+                target_id: Some(task.into()),
+                watch_id: None,
+                metadata_json: Some(format!(
+                    r#"{{"state_key":"needs_attention","target_title":"PR review escalation: backend#{pr}"}}"#
+                )),
+                initial_triage_state: None,
+                validity_conditions: None,
+            },
+        )
+        .await;
+        let conn = Connection::open(dir.join("meridian.db")).unwrap();
+        let nid: String = conn
+            .query_row(
+                "SELECT notification_id FROM notifications_log WHERE dedup_key = ?1",
+                params![format!("watch:quartermaster:{task}:needs_attention")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        // Answering resolves the notification; the failed/working follow-up keeps the card visible.
+        conn.execute(
+            "UPDATE notifications_log SET triage_state = 'resolved' WHERE notification_id = ?1",
+            params![nid],
+        )
+        .unwrap();
+        drop(conn);
+        rt.storage()
+            .upsert_decision_followup(&meridian_storage::DecisionFollowupRow {
+                notification_id: nid.clone(),
+                task_id: task.into(),
+                status: followup_status.into(),
+                intent_id: None,
+                error_text: Some("remote check confirmed dispatch failed".into()),
+                answer_text: Some("1. Approve listed clean high-risk PR(s) at exact head".into()),
+                dismissed: false,
+                created_at_ms: now,
+                updated_at_ms: now,
+            })
+            .unwrap();
+        nid
+    }
+
+    let stale_failed = seed(&rt, dir.path(), "t-fail1", 19546, "failed", now).await;
+    let relevant_failed = seed(&rt, dir.path(), "t-fail2", 19600, "failed", now).await;
+    let working = seed(&rt, dir.path(), "t-work1", 19601, "working", now).await;
+    let awaiting = seed(
+        &rt,
+        dir.path(),
+        "t-appr1",
+        19602,
+        "awaiting_dispatch_approval",
+        now,
+    )
+    .await;
+
+    // Stale inferred conditions persisted earlier, including an incidental Linear key, must be
+    // recomputed when the failed follow-up card is evaluated.
+    {
+        let conn = Connection::open(dir.path().join("meridian.db")).unwrap();
+        let stale_conditions = json!([
+            {"id":"inferred:quartermaster_task:t-fail1","role":"item_owner","origin":"inferred","kind":"source_state","source":"quartermaster_task","target":"t-fail1","resolved_when":["closed","not_needs_me"],"label":"t-fail1"},
+            {"id":"inferred:github_pr:acme/backend#19546","role":"reference","origin":"inferred","kind":"source_state","source":"github_pr","target":"acme/backend#19546","resolved_when":["merged","closed","approved"],"label":"acme/backend#19546"},
+            {"id":"inferred:linear_issue:INF-4076","role":"reference","origin":"inferred","kind":"source_state","source":"linear_issue","target":"INF-4076","resolved_when":["done","canceled"],"label":"INF-4076"}
+        ]);
+        conn.execute(
+            "INSERT INTO inbox_expiry_state (notification_id, conditions_json, conditions_source, inferred_from_hash, outcome, evaluations_json, auto_cleared, dropped_references_json, changed_sources_json, updated_at_ms)
+             VALUES (?1, ?2, 'inferred', 'legacyhash000000', 'active', '[]', 0, '[]', '[]', ?3)
+             ON CONFLICT(notification_id) DO UPDATE SET conditions_json = excluded.conditions_json, inferred_from_hash = 'legacyhash000000'",
+            params![stale_failed, stale_conditions.to_string(), now],
+        )
+        .unwrap();
+    }
+
+    let list_before = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/notifications?state=active")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let active_ids = |list: &Value| -> Vec<String> {
+        list["notifications"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["notification_id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert!(active_ids(&list_before).contains(&stale_failed));
+
+    let _ = rt.evaluate_inbox_expiry_once(runtime::now_ms()).await;
+
+    let row = rt
+        .storage()
+        .get_inbox_expiry_state(&stale_failed)
+        .unwrap()
+        .unwrap();
+    let stored = serde_json::to_value(&row.conditions).unwrap().to_string();
+    assert!(
+        !stored.contains("INF-4076"),
+        "stale incidental condition should be recomputed away: {stored}"
+    );
+    assert!(
+        row.auto_cleared,
+        "failed follow-up whose PR merged should auto-clear: {:?}",
+        row.outcome
+    );
+    assert!(
+        row.clear_reason.as_deref().unwrap_or("").contains("19546"),
+        "clear reason should name the merged PR: {:?}",
+        row.clear_reason
+    );
+
+    for (id, label) in [
+        (&relevant_failed, "failed follow-up that is still relevant"),
+        (&working, "follow-up worker running"),
+        (&awaiting, "dispatch awaiting approval"),
+    ] {
+        let r = rt.storage().get_inbox_expiry_state(id).unwrap();
+        assert!(
+            !r.as_ref().is_some_and(|r| r.auto_cleared),
+            "{label} must stay visible"
+        );
+    }
+
+    let list = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/notifications?state=active")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let ids = active_ids(&list);
+    assert!(
+        !ids.contains(&stale_failed),
+        "auto-cleared failed follow-up left active list"
+    );
+    assert!(ids.contains(&relevant_failed));
+    assert!(ids.contains(&working));
+    assert!(ids.contains(&awaiting));
+    let cleared_ids: Vec<String> = list["auto_cleared"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["notification_id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        cleared_ids.contains(&stale_failed),
+        "cleared failed follow-up should be listed under Cleared automatically: {cleared_ids:?}"
+    );
+
+    // Follow-up row itself is untouched by auto-clear.
+    let fu = rt
+        .storage()
+        .get_decision_followup(&stale_failed)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fu.status, "failed");
+
+    // Retry on the stale card rechecks first and does not dispatch.
+    let dispatches_before = read_argv_log(&argv_log)
+        .iter()
+        .filter(|a| a.first().map(String::as_str) == Some("dispatch"))
+        .count();
+    let retry = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/notifications/{stale_failed}/followup/retry"
+                ))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry.status(), StatusCode::CONFLICT);
+    let retry_body = read_json(retry).await;
+    assert_eq!(retry_body["stale"], true, "{retry_body}");
+    assert!(
+        retry_body["stale_reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("19546"),
+        "{retry_body}"
+    );
+    let dispatches_after = read_argv_log(&argv_log)
+        .iter()
+        .filter(|a| a.first().map(String::as_str) == Some("dispatch"))
+        .count();
+    assert_eq!(
+        dispatches_before, dispatches_after,
+        "stale retry must not dispatch"
+    );
+
+    // Undo restores the failed follow-up card to the active Inbox and does not re-clear it.
+    let undo = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/notifications/{stale_failed}/expiry/undo"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(undo.status(), StatusCode::OK);
+    let _ = rt
+        .evaluate_inbox_expiry_once(runtime::now_ms() + 1_000)
+        .await;
+    let row = rt
+        .storage()
+        .get_inbox_expiry_state(&stale_failed)
+        .unwrap()
+        .unwrap();
+    assert!(!row.auto_cleared, "undo must not be immediately re-cleared");
+    let list = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/notifications?state=active")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        active_ids(&list).contains(&stale_failed),
+        "undo restores the card"
+    );
+    let restored = list["notifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["notification_id"] == stale_failed.as_str())
+        .unwrap();
+    assert_eq!(restored["decision"]["followup"]["status"], "failed");
+
+    // A retry after undo is still stale, so it is refused without dispatching, and the
+    // undone card stays visible.
+    let retry = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/notifications/{stale_failed}/followup/retry"
+                ))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry.status(), StatusCode::CONFLICT);
+    let retry_body = read_json(retry).await;
+    assert_eq!(retry_body["stale"], true, "{retry_body}");
+    let row = rt
+        .storage()
+        .get_inbox_expiry_state(&stale_failed)
+        .unwrap()
+        .unwrap();
+    assert!(
+        !row.auto_cleared,
+        "stale retry after undo must not undo the user's undo"
+    );
+    let dispatches_end = read_argv_log(&argv_log)
+        .iter()
+        .filter(|a| a.first().map(String::as_str) == Some("dispatch"))
+        .count();
+    assert_eq!(dispatches_before, dispatches_end);
+    assert_eq!(helium.call_count(), 0);
+
+    rt.shutdown().await;
+}

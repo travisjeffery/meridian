@@ -433,7 +433,21 @@
       await retryDecisionFollowup(note.notification_id);
       await onRefresh();
     } catch (e) {
-      setAlertError(note.notification_id, e instanceof Error ? e.message : String(e));
+      const id = note.notification_id;
+      if (isStaleAnswerError(e)) {
+        const reason = e.data.stale_reason ?? e.message;
+        staleOnAnswerReasons = { ...staleOnAnswerReasons, [id]: reason };
+        if (e.data.notification) {
+          staleNotificationOverrides = {
+            ...staleNotificationOverrides,
+            [id]: e.data.notification,
+          };
+        }
+        feedback = { tone: 'err', text: 'Retry not dispatched — ' + reason };
+        await onRefresh();
+      } else {
+        setAlertError(id, e instanceof Error ? e.message : String(e));
+      }
     } finally {
       alertBusyId = null;
     }
