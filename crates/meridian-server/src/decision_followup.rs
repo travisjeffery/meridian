@@ -337,6 +337,115 @@ pub async fn followup_view(
     ))
 }
 
+/// How a follow-up affects Inbox expiry for the card it keeps visible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FollowupExpiryDisposition {
+    /// No follow-up row, or it is finished or dismissed. Normal Inbox rules apply.
+    None,
+    /// The follow-up failed and the answered card is still shown. Evaluate expiry.
+    FailedVisible,
+    /// A worker is running, a dispatch is in flight or awaiting approval, a retry is
+    /// in flight, or the answer was saved without dispatch. Do not auto-clear.
+    Hold,
+}
+
+fn retry_inflight() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static SET: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Marks a retry as in flight until dropped, so expiry will not auto-clear the card mid-retry.
+pub struct RetryInflightGuard {
+    notification_id: String,
+}
+
+impl RetryInflightGuard {
+    pub fn acquire(notification_id: &str) -> Self {
+        retry_inflight()
+            .lock()
+            .expect("retry inflight mutex poisoned")
+            .insert(notification_id.to_string());
+        Self {
+            notification_id: notification_id.to_string(),
+        }
+    }
+}
+
+impl Drop for RetryInflightGuard {
+    fn drop(&mut self) {
+        retry_inflight()
+            .lock()
+            .expect("retry inflight mutex poisoned")
+            .remove(&self.notification_id);
+    }
+}
+
+pub fn retry_is_inflight(notification_id: &str) -> bool {
+    retry_inflight()
+        .lock()
+        .expect("retry inflight mutex poisoned")
+        .contains(notification_id)
+}
+
+/// Effective follow-up status from the stored row and its staged intent, without live lookups
+/// and without writing anything.
+fn effective_followup_status(runtime: &RuntimeHandle, row: &DecisionFollowupRow) -> String {
+    let mut status = row.status.clone();
+    if let Some(intent_id) = row.intent_id.clone()
+        && let Some(intent) = intent_by_id(runtime, &intent_id)
+    {
+        match intent.approval_state {
+            ApprovalState::PendingReview | ApprovalState::Drafted | ApprovalState::Edited => {
+                status = "awaiting_dispatch_approval".into();
+            }
+            ApprovalState::Rejected | ApprovalState::Expired => {
+                status = "failed".into();
+            }
+            ApprovalState::Approved => match intent.outbox_state {
+                OutboxState::Confirmed => {
+                    if status != "done" {
+                        status = "working".into();
+                    }
+                }
+                OutboxState::Uncertain
+                | OutboxState::DeadLettered
+                | OutboxState::Cancelled
+                | OutboxState::Compensated => {
+                    status = "failed".into();
+                }
+                _ => {
+                    status = "working".into();
+                }
+            },
+            ApprovalState::Superseded => {}
+        }
+    }
+    status
+}
+
+pub fn followup_expiry_disposition(
+    runtime: &RuntimeHandle,
+    notification_id: &str,
+) -> FollowupExpiryDisposition {
+    let Some(row) = runtime
+        .storage()
+        .get_decision_followup(notification_id)
+        .ok()
+        .flatten()
+    else {
+        return FollowupExpiryDisposition::None;
+    };
+    if row.dismissed || row.status == "done" {
+        return FollowupExpiryDisposition::None;
+    }
+    match effective_followup_status(runtime, &row).as_str() {
+        "failed" => FollowupExpiryDisposition::FailedVisible,
+        "done" => FollowupExpiryDisposition::None,
+        _ => FollowupExpiryDisposition::Hold,
+    }
+}
+
 /// Resolved notifications whose follow-up is still pending stay in the active Inbox.
 pub fn pending_followup_notification_ids(runtime: &RuntimeHandle) -> Vec<String> {
     runtime

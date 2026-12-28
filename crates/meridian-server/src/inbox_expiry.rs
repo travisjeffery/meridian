@@ -894,6 +894,8 @@ pub struct EvaluateOptions {
     pub allow_model_check: bool,
     /// Allow live external adapter lookups when cache is stale/missing.
     pub allow_live_lookups: bool,
+    /// Set by the retry recheck itself, which holds the retry-in-flight guard while evaluating.
+    pub allow_during_retry: bool,
 }
 
 impl Default for EvaluateOptions {
@@ -902,6 +904,7 @@ impl Default for EvaluateOptions {
             max_cache_age_ms_override: None,
             allow_model_check: true,
             allow_live_lookups: true,
+            allow_during_retry: false,
         }
     }
 }
@@ -1075,18 +1078,31 @@ impl InboxExpiryService {
                     .collect::<Vec<NotificationId>>(),
             )
             .unwrap_or_default();
-        let pending_followups: HashSet<String> =
-            crate::decision_followup::pending_followup_notification_ids(runtime)
-                .into_iter()
-                .collect();
-
         let candidates: Vec<NotificationRecord> = all
             .into_iter()
             .filter(|rec| {
                 let nid = rec.notification_id.to_string();
-                rec.triage_state.is_reconcilable()
-                    && !pending_followups.contains(&nid)
-                    && !existing_states.get(&nid).is_some_and(|s| s.auto_cleared)
+                if existing_states.get(&nid).is_some_and(|s| s.auto_cleared) {
+                    return false;
+                }
+                if rec.triage_state == meridian_types::NotificationTriageState::Dismissed {
+                    return false;
+                }
+                if crate::decision_followup::retry_is_inflight(&nid) {
+                    return false;
+                }
+                match crate::decision_followup::followup_expiry_disposition(runtime, &nid) {
+                    // Failed follow-ups stay visible after the answer resolved the notification,
+                    // so they go through the same expiry evaluation, including recomputing
+                    // stale inferred conditions.
+                    crate::decision_followup::FollowupExpiryDisposition::FailedVisible => true,
+                    // Worker running, dispatch in flight or awaiting approval, retry in flight,
+                    // or answer saved without dispatch: leave the card alone.
+                    crate::decision_followup::FollowupExpiryDisposition::Hold => false,
+                    crate::decision_followup::FollowupExpiryDisposition::None => {
+                        rec.triage_state.is_reconcilable()
+                    }
+                }
             })
             .collect();
 
@@ -1144,7 +1160,21 @@ impl InboxExpiryService {
             now_ms,
         );
 
-        if !cfg.enabled || !notif.triage_state.is_reconcilable() {
+        let nid_for_followup = notif.notification_id.to_string();
+        let followup_disposition =
+            crate::decision_followup::followup_expiry_disposition(runtime, &nid_for_followup);
+        let failed_followup_visible = followup_disposition
+            == crate::decision_followup::FollowupExpiryDisposition::FailedVisible;
+        let followup_holds =
+            followup_disposition == crate::decision_followup::FollowupExpiryDisposition::Hold;
+        let dismissed = notif.triage_state == meridian_types::NotificationTriageState::Dismissed;
+        if !cfg.enabled
+            || dismissed
+            || followup_holds
+            || (crate::decision_followup::retry_is_inflight(&nid_for_followup)
+                && !options.allow_during_retry)
+            || (!notif.triage_state.is_reconcilable() && !failed_followup_visible)
+        {
             return SingleEvalOutcome {
                 record: row,
                 model_check_ran: false,
@@ -1543,6 +1573,7 @@ impl InboxExpiryService {
                     max_cache_age_ms_override: Some(max_age_ms),
                     allow_model_check: false,
                     allow_live_lookups: true,
+                    allow_during_retry: false,
                 },
             )
             .await;
@@ -1603,6 +1634,148 @@ impl InboxExpiryService {
         }
 
         // Clear any old stale_on_answer_reason on a valid answer.
+        if rec.stale_on_answer_reason.is_some() {
+            rec.stale_on_answer_reason = None;
+            rec.stale_on_answer_at_ms = None;
+            rec.updated_at_ms = now_ms;
+            let _ = runtime.storage().upsert_inbox_expiry_state(&rec);
+        }
+
+        AnswerRecheckOutcome::Valid { record: rec }
+    }
+
+    /// Freshness-bounded recheck performed before retrying a failed follow-up dispatch.
+    /// Zero model calls. Unlike an answer, a retry carries no chosen option, so any recorded
+    /// source change (for example a moved PR head) is treated as stale.
+    pub async fn recheck_for_retry(
+        &self,
+        runtime: &RuntimeHandle,
+        notif: &NotificationRecord,
+        now_ms: TimestampMs,
+    ) -> AnswerRecheckOutcome {
+        let cfg = &runtime.config().inbox_expiry;
+        let cached_card = load_cached_card_for_notification(runtime, notif);
+        let existing_record = self.ensure_conditions_for_notification(
+            runtime,
+            notif,
+            cached_card.as_ref(),
+            None,
+            now_ms,
+        );
+        if !cfg.enabled {
+            return AnswerRecheckOutcome::Valid {
+                record: existing_record,
+            };
+        }
+
+        if existing_record.auto_cleared {
+            let reason = existing_record
+                .clear_reason
+                .clone()
+                .unwrap_or_else(|| "Item was already cleared automatically".into());
+            let mut rec = existing_record;
+            rec.stale_on_answer_reason = Some(reason.clone());
+            rec.stale_on_answer_at_ms = Some(now_ms);
+            rec.updated_at_ms = now_ms;
+            let _ = runtime.storage().upsert_inbox_expiry_state(&rec);
+            return AnswerRecheckOutcome::Stale {
+                stale_outcome: "resolved",
+                reason,
+                record: rec,
+            };
+        }
+
+        let max_age_ms = (cfg.answer_recheck_max_age_secs as i64).saturating_mul(1_000);
+        let step = self
+            .evaluate_notification(
+                runtime,
+                notif,
+                now_ms,
+                EvaluateOptions {
+                    max_cache_age_ms_override: Some(max_age_ms),
+                    allow_model_check: false,
+                    allow_live_lookups: true,
+                    allow_during_retry: true,
+                },
+            )
+            .await;
+        let mut rec = step.record;
+
+        if rec.auto_cleared {
+            let reason = rec
+                .clear_reason
+                .clone()
+                .unwrap_or_else(|| "Item is no longer valid".into());
+            rec.stale_on_answer_reason = Some(reason.clone());
+            rec.stale_on_answer_at_ms = Some(now_ms);
+            rec.updated_at_ms = now_ms;
+            let _ = runtime.storage().upsert_inbox_expiry_state(&rec);
+            return AnswerRecheckOutcome::Stale {
+                stale_outcome: "resolved",
+                reason,
+                record: rec,
+            };
+        }
+
+        // Model-check fallback items that were cleared by a resolved verdict and then undone.
+        if rec.evaluations.is_empty()
+            && rec.undone_at_ms.is_some()
+            && rec.last_model_check_verdict.as_deref() == Some("resolved")
+        {
+            let reason = rec
+                .last_model_check_reason
+                .clone()
+                .unwrap_or_else(|| "Item is no longer valid".into());
+            rec.stale_on_answer_reason = Some(reason.clone());
+            rec.stale_on_answer_at_ms = Some(now_ms);
+            rec.updated_at_ms = now_ms;
+            let _ = runtime.storage().upsert_inbox_expiry_state(&rec);
+            return AnswerRecheckOutcome::Stale {
+                stale_outcome: "resolved",
+                reason,
+                record: rec,
+            };
+        }
+
+        // Undo keeps the card visible, but the underlying item can still be resolved.
+        // A retry must not dispatch in that case, so re-aggregate the stored evaluations.
+        if !rec.evaluations.is_empty() {
+            let agg = aggregate_condition_evaluations(&rec.conditions, &rec.evaluations, now_ms);
+            if agg.should_auto_clear {
+                let reason = agg
+                    .clear_reason
+                    .clone()
+                    .unwrap_or_else(|| "Item is no longer valid".into());
+                rec.stale_on_answer_reason = Some(reason.clone());
+                rec.stale_on_answer_at_ms = Some(now_ms);
+                rec.updated_at_ms = now_ms;
+                let _ = runtime.storage().upsert_inbox_expiry_state(&rec);
+                return AnswerRecheckOutcome::Stale {
+                    stale_outcome: "resolved",
+                    reason,
+                    record: rec,
+                };
+            }
+        }
+
+        if !rec.changed_sources.is_empty() {
+            let reason = rec
+                .changed_sources
+                .iter()
+                .map(|c| c.reason.as_str())
+                .collect::<Vec<_>>()
+                .join("; ");
+            rec.stale_on_answer_reason = Some(reason.clone());
+            rec.stale_on_answer_at_ms = Some(now_ms);
+            rec.updated_at_ms = now_ms;
+            let _ = runtime.storage().upsert_inbox_expiry_state(&rec);
+            return AnswerRecheckOutcome::Stale {
+                stale_outcome: "changed",
+                reason,
+                record: rec,
+            };
+        }
+
         if rec.stale_on_answer_reason.is_some() {
             rec.stale_on_answer_reason = None;
             rec.stale_on_answer_at_ms = None;

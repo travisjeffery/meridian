@@ -1359,6 +1359,53 @@ pub async fn post_retry_followup(
     let Ok(notification_id) = NotificationId::from_str(id.trim()) else {
         return api_error(StatusCode::NOT_FOUND, "notification not found");
     };
+    // Hold the card against auto-clear for the whole retry, including the validity recheck.
+    let _retry_guard =
+        crate::decision_followup::RetryInflightGuard::acquire(&notification_id.to_string());
+    let storage = state.runtime.storage();
+    let Some(notif) = storage.get_notification(notification_id).ok().flatten() else {
+        return api_error(StatusCode::NOT_FOUND, "notification not found");
+    };
+    // Recheck validity BEFORE dispatching. If the item is stale, do not dispatch and say why.
+    match state
+        .runtime
+        .inbox_expiry()
+        .recheck_for_retry(&state.runtime, &notif, runtime::now_ms())
+        .await
+    {
+        AnswerRecheckOutcome::Stale {
+            stale_outcome,
+            reason,
+            ..
+        } => {
+            let counts = storage
+                .get_notification_counts(runtime::now_ms())
+                .unwrap_or_default();
+            let (active_ids, active_targets) = storage.active_watch_lookup().unwrap_or_default();
+            let enriched = enrich_single_notification_cached(
+                &state.runtime,
+                &notif,
+                &active_ids,
+                &active_targets,
+                runtime::now_ms(),
+            )
+            .await;
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false,
+                    "stale": true,
+                    "stale_outcome": stale_outcome,
+                    "stale_reason": reason,
+                    "error": format!("Retry not dispatched: {reason}"),
+                    "notification": enriched,
+                    "counts": counts,
+                })),
+            )
+                .into_response();
+        }
+        AnswerRecheckOutcome::Valid { .. } => {}
+    }
     match crate::decision_followup::retry_failed_followup(
         &state.runtime,
         &notification_id.to_string(),

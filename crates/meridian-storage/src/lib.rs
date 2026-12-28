@@ -1766,7 +1766,10 @@ impl Storage {
                     rec.triage_state,
                     NotificationTriageState::Resolved | NotificationTriageState::Dismissed
                 );
-                let cleared_at = if !is_resolved_bucket {
+                // Auto-clear is Meridian's own Inbox state. An answered card whose failed
+                // follow-up kept it visible has triage_state = resolved, and auto-clearing it
+                // must still move it into "Cleared automatically". Dismissed cards stay dismissed.
+                let cleared_at = if !is_dismissed {
                     auto_cleared_map.get(&nid).copied()
                 } else {
                     None
@@ -1803,7 +1806,7 @@ impl Storage {
                 let matches = match filter {
                     NotificationFilterState::Active => eff_active,
                     NotificationFilterState::Snoozed => is_active_snooze,
-                    NotificationFilterState::Resolved => is_resolved_bucket,
+                    NotificationFilterState::Resolved => is_resolved_bucket && !is_auto_cleared,
                     NotificationFilterState::Dismissed => is_dismissed,
                     NotificationFilterState::AutoCleared => is_auto_cleared,
                     NotificationFilterState::All => true,
