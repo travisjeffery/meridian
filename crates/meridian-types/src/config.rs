@@ -647,11 +647,13 @@ pub struct HarnessConfig {
     #[serde(default = "default_turn_timeout_secs")]
     pub turn_timeout_secs: u64,
     /// No-progress (idle) timeout in seconds for interactive chat turns, reset whenever the
-    /// harness emits stream activity (default: 300s = 5 minutes).
+    /// harness emits stream activity (default: 300s = 5 minutes). Time spent
+    /// inside an in-flight harness tool call (for example a long silent build) does not count as
+    /// idle; the overall ceiling still applies.
     #[serde(default = "default_turn_idle_timeout_secs")]
     pub turn_idle_timeout_secs: u64,
     /// Generous overall wall-clock ceiling in seconds for a chat turn so a runaway turn still
-    /// terminates (default: 1800s = 30 minutes).
+    /// terminates (default: 14400s = 4 hours).
     #[serde(default = "default_turn_max_duration_secs")]
     pub turn_max_duration_secs: u64,
     /// Seconds of ongoing foreground turn work after which Meridian promotes the turn to the
@@ -663,7 +665,7 @@ pub struct HarnessConfig {
     #[serde(default = "default_worker_idle_timeout_secs")]
     pub worker_idle_timeout_secs: u64,
     /// Overall wall-clock ceiling in seconds for Meridian background worker nodes
-    /// (default: 3600s = 60 minutes; never clamped to `turn_timeout_secs`).
+    /// (default: 28800s = 8 hours; never clamped to `turn_timeout_secs`).
     #[serde(default = "default_worker_max_duration_secs")]
     pub worker_max_duration_secs: u64,
     /// Generic execution policy mode applied across all harness adapters:
@@ -1108,7 +1110,7 @@ fn default_turn_idle_timeout_secs() -> u64 {
 }
 
 fn default_turn_max_duration_secs() -> u64 {
-    1_800
+    14_400
 }
 
 fn default_background_promote_after_secs() -> u64 {
@@ -1120,7 +1122,7 @@ fn default_worker_idle_timeout_secs() -> u64 {
 }
 
 fn default_worker_max_duration_secs() -> u64 {
-    3_600
+    28_800
 }
 
 fn default_harness_execution_mode() -> HarnessExecutionMode {
@@ -2373,10 +2375,10 @@ mod tests {
             HarnessExecutionMode::Strict
         );
         assert_eq!(cfg.harness.turn_idle_timeout_secs, 300);
-        assert_eq!(cfg.harness.turn_max_duration_secs, 1_800);
+        assert_eq!(cfg.harness.turn_max_duration_secs, 14_400);
         assert_eq!(cfg.harness.background_promote_after_secs, 120);
         assert_eq!(cfg.harness.worker_idle_timeout_secs, 600);
-        assert_eq!(cfg.harness.worker_max_duration_secs, 3_600);
+        assert_eq!(cfg.harness.worker_max_duration_secs, 28_800);
         assert!(cfg.harness.allow_tools.is_empty());
         assert!(cfg.harness.deny_tools.is_empty());
         assert!(cfg.harness.allow_commands.is_empty());
@@ -2391,7 +2393,7 @@ mod tests {
                 .expect("legacy turn_timeout_secs config parses");
         assert_eq!(legacy.harness.turn_timeout_secs, 120);
         assert_eq!(legacy.harness.turn_idle_timeout_secs, 300);
-        assert_eq!(legacy.harness.turn_max_duration_secs, 1_800);
+        assert_eq!(legacy.harness.turn_max_duration_secs, 14_400);
         assert!(legacy.validate().is_ok());
 
         // Ceiling < idle rejected

@@ -29,9 +29,17 @@ impl Default for BudgetEnvelope {
 
 impl BudgetEnvelope {
     /// Builds a chat turn budget envelope aligned to the configured overall turn ceiling.
+    ///
+    /// Token, cost, and tool-call limits are sized for multi-hour agentic turns (a single
+    /// ~90s turn already reports ~60k input tokens), so the no-progress idle timeout and the
+    /// overall wall-clock ceiling remain the guards that actually stop a chat turn.
     pub fn for_chat_turn(max_duration_secs: u64) -> Self {
         Self {
+            max_input_tokens: 50_000_000,
+            max_output_tokens: 4_000_000,
+            max_cost_microdollars: 100_000_000, // $100.00
             max_wall_clock_ms: max_duration_secs.max(10).saturating_mul(1_000),
+            max_tool_calls: 5_000,
             ..Self::default()
         }
     }
@@ -39,11 +47,11 @@ impl BudgetEnvelope {
     /// Builds a generous budget envelope for a Meridian-owned background worker run.
     pub fn for_background_worker(max_duration_secs: u64) -> Self {
         Self {
-            max_input_tokens: 1_000_000,
-            max_output_tokens: 131_072,
-            max_cost_microdollars: 5_000_000, // $5.00
+            max_input_tokens: 100_000_000,
+            max_output_tokens: 8_000_000,
+            max_cost_microdollars: 200_000_000, // $200.00
             max_wall_clock_ms: max_duration_secs.max(60).saturating_mul(1_000),
-            max_tool_calls: 128,
+            max_tool_calls: 10_000,
             max_recursion_depth: 3,
             max_concurrent_workers: 4,
         }

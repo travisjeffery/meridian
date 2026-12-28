@@ -2565,15 +2565,11 @@ impl Kernel {
                             model,
                         },
                     )?;
-                    let target_state = if usage_check.check_within(&updated_turn.budget).is_ok() {
-                        TurnState::Completed
-                    } else {
-                        TurnState::BudgetExhausted
-                    };
-                    let reason = match usage_check.check_within(&updated_turn.budget) {
-                        Ok(()) => Some("final_answer".to_string()),
-                        Err(e) => Some(e.to_string()),
-                    };
+                    // The harness already produced its final answer: record it as completed even
+                    // if cumulative usage crossed a budget dimension. Budgets only stop further
+                    // continuation or new tool calls, never a finished reply.
+                    let target_state = TurnState::Completed;
+                    let reason = Some("final_answer".to_string());
                     let reason_str = reason
                         .clone()
                         .unwrap_or_else(|| "turn_completed".to_string());

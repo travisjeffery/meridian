@@ -259,6 +259,7 @@ impl AgentHarness for AgyStreamJsonHarness {
         let mut reader = BufReader::new(stdout).lines();
         let mut accumulated = String::new();
         let mut diag = AgyStreamDiagnostics::default();
+        let mut in_flight_tools = AgyInFlightTools::default();
         let mut usage = StepUsage {
             harness: HarnessKind::AgyStreamJson,
             model: req
@@ -291,6 +292,13 @@ impl AgentHarness for AgyStreamJsonHarness {
                     return Err(HarnessError::TimedOut(overall_secs));
                 }
                 _ = &mut idle_deadline => {
+                    if in_flight_tools.any() {
+                        // A tool call is still running; silence here is expected work, not a stall.
+                        idle_deadline
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + Duration::from_secs(idle_secs));
+                        continue;
+                    }
                     kill_process_group_and_reap(&mut child).await;
                     let _ = stderr_task.await;
                     return Err(HarnessError::IdleTimedOut {
@@ -313,6 +321,7 @@ impl AgentHarness for AgyStreamJsonHarness {
                                 continue;
                             }
                             if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                                in_flight_tools.observe(&val);
                                 handle_agy_event(&val, &self.scrubber, &tx, &mut accumulated, &mut usage, &mut diag).await;
                             }
                         }
@@ -343,6 +352,88 @@ impl AgentHarness for AgyStreamJsonHarness {
             ));
         }
         Ok(usage)
+    }
+}
+
+/// Tracks agy stream-json tool steps that are currently executing, keyed by step_index.
+///
+/// agy 1.6.1 emits a tool step_update with state ACTIVE when a command starts and nothing
+/// further until the command finishes (observed: 40s of silence during a 40s foreground
+/// sleep). A long silent build would otherwise look like "no progress" and trip the idle
+/// timeout, so an in-flight tool call counts as progress until the overall ceiling.
+#[derive(Debug, Default)]
+struct AgyInFlightTools {
+    active: BTreeSet<u64>,
+}
+
+impl AgyInFlightTools {
+    fn observe(&mut self, val: &Value) {
+        if val.get("event").and_then(|v| v.as_str()) != Some("step_update") {
+            return;
+        }
+        let Some(su) = val.get("step_update") else {
+            return;
+        };
+        if su.get("step_type").and_then(|v| v.as_str()) != Some("tool") {
+            return;
+        }
+        let idx = su.get("step_index").and_then(|v| v.as_u64()).unwrap_or(0);
+        match su.get("state").and_then(|v| v.as_str()).unwrap_or("") {
+            "ACTIVE" | "RUNNING" | "PENDING" | "IN_PROGRESS" => {
+                self.active.insert(idx);
+            }
+            "DONE" | "ERROR" | "FAILED" | "CANCELED" | "CANCELLED" | "SUCCESS" => {
+                self.active.remove(&idx);
+            }
+            _ => {}
+        }
+    }
+
+    fn any(&self) -> bool {
+        !self.active.is_empty()
+    }
+}
+
+/// Tracks ACP tool calls that are currently executing, keyed by toolCallId.
+#[derive(Debug, Default)]
+struct AcpInFlightTools {
+    active: BTreeSet<String>,
+}
+
+impl AcpInFlightTools {
+    fn observe(&mut self, val: &Value) {
+        if val.get("method").and_then(|m| m.as_str()) != Some("session/update") {
+            return;
+        }
+        let Some(update) = val.pointer("/params/update") else {
+            return;
+        };
+        let kind = update
+            .get("sessionUpdate")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if kind != "tool_call" && kind != "tool_call_update" {
+            return;
+        }
+        let id = update
+            .get("toolCallId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("tool")
+            .to_string();
+        match update.get("status").and_then(|v| v.as_str()).unwrap_or("") {
+            "completed" | "failed" | "cancelled" | "canceled" => {
+                self.active.remove(&id);
+            }
+            _ => {
+                if kind == "tool_call" {
+                    self.active.insert(id);
+                }
+            }
+        }
+    }
+
+    fn any(&self) -> bool {
+        !self.active.is_empty()
     }
 }
 
@@ -708,6 +799,7 @@ impl AgentHarness for AgyAcpHarness {
         let mut session_id: Option<String> = None;
         let mut prompt_sent = false;
         let mut accumulated = String::new();
+        let mut in_flight_tools = AcpInFlightTools::default();
         let started = tokio::time::Instant::now();
         let overall_secs = req.timeout_secs.max(1);
         let idle_secs = req.idle_timeout_secs.unwrap_or(overall_secs).max(1);
@@ -728,6 +820,13 @@ impl AgentHarness for AgyAcpHarness {
                     return Err(HarnessError::TimedOut(overall_secs));
                 }
                 _ = &mut idle_deadline => {
+                    if in_flight_tools.any() {
+                        // A tool call is still running; silence here is expected work, not a stall.
+                        idle_deadline
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + Duration::from_secs(idle_secs));
+                        continue;
+                    }
                     kill_process_group_and_reap(&mut child).await;
                     return Err(HarnessError::IdleTimedOut {
                         idle_secs,
@@ -743,6 +842,7 @@ impl AgentHarness for AgyAcpHarness {
                         .reset(tokio::time::Instant::now() + Duration::from_secs(idle_secs));
                     if !trimmed.starts_with('{') { continue; }
                     let Ok(val) = serde_json::from_str::<Value>(trimmed) else { continue; };
+                    in_flight_tools.observe(&val);
 
                     // Respond to initialize (id=1) by creating a session (always mcpServers: [])
                     if val.get("id").and_then(|v| v.as_i64()) == Some(1) {
@@ -1199,6 +1299,102 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"c1","status":"SUCC
         assert!(
             d.contains("run_command ERROR: permission check failed for unsandboxed command"),
             "{d}"
+        );
+    }
+
+    fn idle_test_request(dir: &std::path::Path, idle: u64, overall: u64) -> StepRequest {
+        StepRequest {
+            thread_id: ThreadId::from_parts(3, 1),
+            turn_id: TurnId::from_parts(3, 2),
+            tier: ModelTier::T1Balanced,
+            system_prompt: "sys".into(),
+            compiled_prompt: "run a long build".into(),
+            resumed_prompt: None,
+            user_message: "run a long build".into(),
+            attachments: vec![],
+            external_conversation_id: None,
+            model_override: None,
+            effort_override: None,
+            timeout_secs: overall,
+            idle_timeout_secs: Some(idle),
+            scratch_cwd: dir.to_path_buf(),
+            capability_mask: meridian_types::CapabilityMask::READ_ONLY,
+        }
+    }
+
+    #[test]
+    fn agy_in_flight_tool_tracking_follows_tool_step_states() {
+        let mut t = AgyInFlightTools::default();
+        t.observe(&serde_json::json!({"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"run_command"}}));
+        assert!(t.any());
+        t.observe(&serde_json::json!({"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"agent_response"}}));
+        assert!(t.any(), "non-tool steps must not clear an in-flight tool");
+        t.observe(&serde_json::json!({"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"tool","tool_name":"run_command"}}));
+        assert!(!t.any());
+    }
+
+    #[tokio::test]
+    async fn agy_stream_json_long_silent_tool_call_does_not_trip_idle_timeout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Tool starts, then agy is silent for ~3s (longer than the 1s idle timeout) while the
+        // command runs, then the tool finishes and the answer arrives.
+        let fake_agy = write_fake_agy(
+            dir.path(),
+            r##"#!/bin/sh
+printf '%s\n' '{"event":"init","conversation_id":"conv-tool"}'
+printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"conv-tool","step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"run_command"}}'
+sleep 3
+printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"conv-tool","step_index":3,"state":"DONE","step_type":"tool","tool_name":"run_command","duration_seconds":3.0}}'
+printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-tool","status":"SUCCESS","response":"BUILD_OK","usage":{"input_tokens":10,"output_tokens":2}}}'
+"##,
+        );
+        let h = AgyStreamJsonHarness::new(
+            fake_agy.clone(),
+            None,
+            None,
+            Arc::new(SecretScrubber::new()),
+        );
+        let (tx, _rx) = mpsc::channel(16);
+        let usage = h
+            .execute_step(
+                idle_test_request(dir.path(), 1, 20),
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("silent in-flight tool call must not be treated as idle");
+        assert_eq!(usage.full_text, "BUILD_OK");
+    }
+
+    #[tokio::test]
+    async fn agy_stream_json_silence_without_tool_call_still_trips_idle_timeout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake_agy = write_fake_agy(
+            dir.path(),
+            r##"#!/bin/sh
+printf '%s\n' '{"event":"init","conversation_id":"conv-stall"}'
+sleep 5
+printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-stall","status":"SUCCESS","response":"LATE"}}'
+"##,
+        );
+        let h = AgyStreamJsonHarness::new(
+            fake_agy.clone(),
+            None,
+            None,
+            Arc::new(SecretScrubber::new()),
+        );
+        let (tx, _rx) = mpsc::channel(16);
+        let err = h
+            .execute_step(
+                idle_test_request(dir.path(), 1, 20),
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("silence with no tool in flight must still idle-timeout");
+        assert!(
+            matches!(err, HarnessError::IdleTimedOut { idle_secs: 1, .. }),
+            "{err:?}"
         );
     }
 }
