@@ -53,13 +53,13 @@ pub use directives::{
 };
 pub use expiry::{
     AggregatedExpiryEvaluation, ExpiryModelVerdict, INBOX_EXPIRY_MODEL_CHECK_SYSTEM_PROMPT,
-    aggregate_condition_evaluations, apply_expiry_to_decision_card,
+    INFERENCE_RULE_VERSION, aggregate_condition_evaluations, apply_expiry_to_decision_card,
     build_changed_head_refresh_prompt, build_expiry_model_check_prompt, canonical_github_pr_slug,
-    compute_changed_state_hash, compute_eval_fingerprint, evaluate_condition_against_observation,
-    evaluate_deadline_condition, extract_explicit_conditions_from_metadata,
-    extract_linear_references_from_text, infer_validity_conditions, normalize_linear_issue_key,
-    parse_expiry_model_check_response, parse_github_pr_url, parse_linear_issue_url,
-    should_suppress_auto_clear,
+    compute_changed_state_hash, compute_eval_fingerprint, dropped_references_still_visible,
+    evaluate_condition_against_observation, evaluate_deadline_condition,
+    extract_explicit_conditions_from_metadata, extract_linear_references_from_text,
+    infer_validity_conditions, normalize_linear_issue_key, parse_expiry_model_check_response,
+    parse_github_pr_url, parse_linear_issue_url, should_suppress_auto_clear,
 };
 pub use fsm::{
     ApprovalFsm, FsmError, OutboxFsm, ToolCallFsm, TurnFsm, WorkerFsm,
