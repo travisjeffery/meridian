@@ -1813,7 +1813,7 @@ impl Storage {
                 }
             }
             if filter == NotificationFilterState::AutoCleared {
-                filtered.sort_by(|a, b| b.0.cmp(&a.0));
+                filtered.sort_by_key(|entry| std::cmp::Reverse(entry.0));
             }
             let out = filtered.into_iter().take(cap).map(|(_, r)| r).collect();
             Ok((out, counts))

@@ -1993,3 +1993,161 @@ async fn malformed_and_failed_model_checks_leave_item_in_place_and_refresh_endpo
 
     rt.shutdown().await;
 }
+
+/// Live mcp-mux Linear server shape: no `get_issue`; `ListIssues` rejects `query`;
+/// `RetrieveEntities` takes `entities: [{type, id}]` and returns YAML text plus
+/// `structuredContent.entities[]` with a `status` name.
+async fn spawn_live_shape_linear_mcp(
+    issue_status: Arc<Mutex<HashMap<String, &'static str>>>,
+    called_tools: Arc<Mutex<Vec<(String, String)>>>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let app = Router::new().route(
+        "/{server}/mcp",
+        post(
+            move |AxumPath(server): AxumPath<String>, axum::Json(req): axum::Json<Value>| {
+                let states = issue_status.clone();
+                let log = called_tools.clone();
+                async move {
+                    let method = req["method"].as_str().unwrap_or("");
+                    if method == "initialize" {
+                        return axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": { "protocolVersion": "2025-03-26", "capabilities": {} }
+                        }));
+                    }
+                    if method == "tools/list" {
+                        return axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": {
+                                "tools": [
+                                    { "name": "ListIssues", "inputSchema": {}, "annotations": { "readOnlyHint": true } },
+                                    { "name": "RetrieveEntities", "inputSchema": {}, "annotations": { "readOnlyHint": true } },
+                                    { "name": "UpdateIssue", "inputSchema": {} }
+                                ]
+                            }
+                        }));
+                    }
+                    if method == "tools/call" {
+                        let tool = req["params"]["name"].as_str().unwrap_or("").to_string();
+                        log.lock().unwrap().push((server.clone(), tool.clone()));
+                        if tool != "RetrieveEntities" {
+                            return axum::Json(json!({
+                                "jsonrpc": "2.0", "id": 1,
+                                "result": { "isError": true, "content": [{ "type": "text", "text": "Input validation error: Unrecognized key" }] }
+                            }));
+                        }
+                        let id = req["params"]["arguments"]["entities"][0]["id"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
+                        let status = states.lock().unwrap().get(&id).copied();
+                        let entities = match status {
+                            Some(st) => json!([{ "type": "Issue", "identifier": id, "status": st, "title": format!("Issue {id}") }]),
+                            None => json!([]),
+                        };
+                        let yaml = match status {
+                            Some(st) => format!("entities:\n -\n  identifier: {id}\n  status: {st}\n"),
+                            None => "entities: []\n".to_string(),
+                        };
+                        return axum::Json(json!({
+                            "jsonrpc": "2.0", "id": 1,
+                            "result": {
+                                "content": [{ "type": "text", "text": yaml }],
+                                "structuredContent": { "entities": entities }
+                            }
+                        }));
+                    }
+                    axum::Json(json!({ "jsonrpc": "2.0", "id": 1, "result": {} }))
+                }
+            },
+        ),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), handle)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn linear_lookup_works_against_live_mcp_mux_retrieve_entities_shape() {
+    let dir = tempdir().unwrap();
+    let states = Arc::new(Mutex::new(HashMap::from([
+        ("ENG-201".to_string(), "Done"),
+        ("ENG-202".to_string(), "Canceled"),
+        ("ENG-203".to_string(), "In Review"),
+    ])));
+    let called_tools = Arc::new(Mutex::new(Vec::new()));
+    let (mcp_url, server_handle) =
+        spawn_live_shape_linear_mcp(states.clone(), called_tools.clone()).await;
+
+    let mut cfg = base_cfg(dir.path());
+    cfg.mcp.base_url = mcp_url;
+    let helium = RecordingHeliumHarness::new(r#"{"verdict":"resolved","reason":"unused"}"#);
+    let (rt, app) = spawn_with_helium(cfg, helium.clone());
+
+    for (title, body) in [
+        ("Linear ENG-201", "Decision needed on ENG-201"),
+        ("Linear ENG-202", "Decision needed on ENG-202"),
+        ("Linear ENG-203", "Decision needed on ENG-203"),
+        ("Linear ENG-204", "Decision needed on ENG-204"),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/notifications")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "title": title, "body": body }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+
+    let report = rt.evaluate_inbox_expiry_once(runtime::now_ms()).await;
+    assert_eq!(
+        report.auto_cleared, 2,
+        "Done and Canceled Linear issues clear"
+    );
+    assert_eq!(report.model_checks_run, 0);
+
+    let list = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/notifications?state=active")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        list["counts"]["active"], 2,
+        "In Review and missing issues stay"
+    );
+    assert_eq!(list["counts"]["auto_cleared"], 2);
+
+    let calls = called_tools.lock().unwrap().clone();
+    assert!(!calls.is_empty());
+    for (srv, tool) in &calls {
+        assert_eq!(srv, "linear");
+        assert_eq!(
+            tool, "RetrieveEntities",
+            "unexpected MCP tool call: {srv}.{tool}"
+        );
+    }
+
+    rt.shutdown().await;
+    server_handle.abort();
+}

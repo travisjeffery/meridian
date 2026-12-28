@@ -421,13 +421,26 @@ fn parse_github_reviews_decision(text: &str) -> Option<String> {
 // =============================================================================
 
 /// Explicit allowlist of strictly read-only Linear MCP tools used by the expiry adapter.
+/// `RetrieveEntities` comes first because the live mcp-mux Linear server exposes it (and
+/// `ListIssues`) but not `get_issue`, and `ListIssues` has no identifier lookup argument.
 const LINEAR_READONLY_ISSUE_TOOLS: &[&str] = &[
+    "RetrieveEntities",
     "get_issue",
     "GetIssue",
     "list_issues",
     "ListIssues",
-    "RetrieveEntities",
 ];
+
+/// Read-only arguments for looking up one Linear issue with `tool`.
+fn linear_lookup_args(tool: &str, canonical: &str) -> Value {
+    match tool {
+        "RetrieveEntities" => {
+            json!({ "entities": [{ "type": "Issue", "id": canonical }] })
+        }
+        "list_issues" | "ListIssues" => json!({ "query": canonical }),
+        _ => json!({ "id": canonical }),
+    }
+}
 
 pub struct LinearIssueSourceAdapter {
     mcp: McpMuxClient,
@@ -517,17 +530,15 @@ impl SourceStateAdapter for LinearIssueSourceAdapter {
         }
 
         let candidates: Vec<(&str, Value)> = match discovered.as_deref() {
-            Some("get_issue") => vec![("get_issue", json!({ "id": canonical }))],
-            Some("GetIssue") => vec![("GetIssue", json!({ "id": canonical }))],
-            Some("list_issues") => vec![("list_issues", json!({ "query": canonical }))],
-            Some("ListIssues") => vec![("ListIssues", json!({ "query": canonical }))],
-            Some("RetrieveEntities") => vec![(
-                "RetrieveEntities",
-                json!({ "entityType": "issue", "ids": [canonical] }),
-            )],
+            Some(tool) if LINEAR_READONLY_ISSUE_TOOLS.contains(&tool) => {
+                vec![(tool, linear_lookup_args(tool, &canonical))]
+            }
             _ => vec![
-                ("get_issue", json!({ "id": canonical })),
-                ("list_issues", json!({ "query": canonical })),
+                (
+                    "RetrieveEntities",
+                    linear_lookup_args("RetrieveEntities", &canonical),
+                ),
+                ("get_issue", linear_lookup_args("get_issue", &canonical)),
             ],
         };
 
@@ -656,7 +667,7 @@ fn find_linear_issue_object<'a>(val: &'a Value, target_key: &str) -> Option<&'a 
     if looks_like_linear_issue(val) {
         return Some(val);
     }
-    for key in ["issue", "data", "entity", "result"] {
+    for key in ["issue", "data", "entity", "result", "structuredContent"] {
         if let Some(sub) = obj.get(key)
             && let Some(found) = find_linear_issue_object(sub, target_key)
         {
