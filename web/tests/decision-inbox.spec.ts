@@ -934,3 +934,502 @@ test('Failed follow-up dispatch shows the failure and retries', async ({ page })
   await retry.click();
   await expect.poll(() => retried).toBe(true);
 });
+
+test('Inbox auto-expiry UI: collapsed Cleared automatically section, Undo, partial resolution, changed-state disabled options, stale-on-answer explanation, compact layout', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const now = Date.now();
+  const undoCalls: string[] = [];
+  const answerCalls: Array<{ id: string; body: Record<string, unknown> }> = [];
+
+  const activeItems: Array<Record<string, unknown>> = [
+    {
+      notification_id: '01JH000000000000000000E001',
+      urgency: 'p1_action',
+      channel: 'inline',
+      title: 'Needs Attention: t-multi99',
+      body: 'Review remaining PR after #51 merged',
+      route: '/inbox',
+      dedup_key: 'watch:quartermaster:t-multi99:needs_attention',
+      status: 'delivered',
+      created_at_ms: now - 600_000,
+      triage_state: 'open',
+      effective_triage_state: 'open',
+      snoozed_until: null,
+      resolved_at: null,
+      target_key: 'quartermaster:t-multi99',
+      target_kind: 'quartermaster',
+      target_id: 't-multi99',
+      watch_id: null,
+      watch_active: false,
+      snooze_expired: false,
+      thread_id: null,
+      occurrence_count: 1,
+      last_seen_at: new Date(now - 60_000).toISOString(),
+      metadata_json: '{}',
+      decision: {
+        question: 'How should we disposition acme/repo#52?',
+        warning: 'STOP: Approving a high-risk PR requires sign-off.',
+        references: [
+          {
+            label: 'acme/repo#52',
+            url: 'https://github.com/acme/repo/pull/52',
+            head_sha: '1111111111111111111111111111111111111111',
+            live_state: 'open',
+            live_head_sha: '9999999999999999999999999999999999999999',
+            stale_reason: 'acme/repo#52 head changed from 1111111 to 9999999',
+          },
+        ],
+        options: [
+          {
+            id: '1',
+            number: 1,
+            label: 'Approve acme/repo#52 at exact head',
+            full_text: 'Approve acme/repo#52 at exact head 1111111',
+            detail: 'acme/repo#52 @ 1111111',
+            recommended: false,
+            implies_external_write: true,
+            disabled: true,
+            disabled_reason:
+              'Disabled — acme/repo#52 head changed from 1111111 to 9999999 (cannot approve stale head)',
+          },
+          {
+            id: '2',
+            number: 2,
+            label: 'Skip and close',
+            full_text: 'Skip and close',
+            detail: null,
+            recommended: true,
+            implies_external_write: false,
+            disabled: false,
+          },
+        ],
+        option_source: 'parsed',
+        recommendation_source: 'conservative_default',
+        delivery_mode: 'qm_task_note',
+        delivery_effect: 'Records your answer on t-multi99.',
+        delivery_target: 't-multi99',
+        content_hash: 'exp-hash-1',
+        deriving_options: false,
+      },
+      expiry: {
+        outcome: 'changed',
+        auto_cleared: false,
+        conditions_source: 'inferred',
+        dropped_references: [
+          {
+            condition_id: 'inferred:github_pr:acme/repo#51',
+            source: 'github_pr',
+            target: 'acme/repo#51',
+            label: 'acme/repo#51',
+            reason: 'acme/repo#51 is already merged',
+            live_state: 'merged',
+            dropped_at_ms: now - 30_000,
+          },
+        ],
+        partial_resolution_note: 'Dropped resolved: acme/repo#51 is already merged (1 remaining)',
+        changed_sources: [
+          {
+            condition_id: 'inferred:github_pr:acme/repo#52',
+            source: 'github_pr',
+            target: 'acme/repo#52',
+            label: 'acme/repo#52',
+            expected_head_sha: '1111111111111111111111111111111111111111',
+            live_head_sha: '9999999999999999999999999999999999999999',
+            reason: 'acme/repo#52 head changed from 1111111 to 9999999',
+            detected_at_ms: now - 20_000,
+          },
+        ],
+        options_refreshed: false,
+      },
+    },
+    {
+      notification_id: '01JH000000000000000000E002',
+      urgency: 'p1_action',
+      channel: 'inline',
+      title: 'Needs Attention: t-race42',
+      body: 'Approve acme/repo#88',
+      route: '/inbox',
+      dedup_key: 'watch:quartermaster:t-race42:needs_attention',
+      status: 'delivered',
+      created_at_ms: now - 300_000,
+      triage_state: 'open',
+      effective_triage_state: 'open',
+      snoozed_until: null,
+      resolved_at: null,
+      target_key: 'quartermaster:t-race42',
+      target_kind: 'quartermaster',
+      target_id: 't-race42',
+      watch_id: null,
+      watch_active: false,
+      snooze_expired: false,
+      thread_id: null,
+      occurrence_count: 1,
+      last_seen_at: new Date(now - 30_000).toISOString(),
+      metadata_json: '{}',
+      decision: {
+        question: 'Approve acme/repo#88?',
+        references: [
+          {
+            label: 'acme/repo#88',
+            url: 'https://github.com/acme/repo/pull/88',
+            head_sha: 'abcdef1234567',
+          },
+        ],
+        options: [
+          {
+            id: '1',
+            number: 1,
+            label: 'Approve acme/repo#88',
+            full_text: 'Approve acme/repo#88',
+            recommended: false,
+            implies_external_write: true,
+          },
+          {
+            id: '2',
+            number: 2,
+            label: 'Skip and close',
+            full_text: 'Skip and close',
+            recommended: true,
+            implies_external_write: false,
+          },
+        ],
+        option_source: 'parsed',
+        recommendation_source: 'conservative_default',
+        delivery_mode: 'qm_task_note',
+        delivery_effect: 'Records your answer on t-race42.',
+        delivery_target: 't-race42',
+        content_hash: 'exp-hash-2',
+        deriving_options: false,
+      },
+      expiry: {
+        outcome: 'active',
+        auto_cleared: false,
+        conditions_source: 'inferred',
+        dropped_references: [],
+        changed_sources: [],
+      },
+    },
+  ];
+
+  const autoClearedItems: Array<Record<string, unknown>> = [
+    {
+      notification_id: '01JH000000000000000000E010',
+      urgency: 'p1_action',
+      channel: 'inline',
+      title: 'Review travisjeffery/meridian#25',
+      body: 'Please review travisjeffery/meridian#25',
+      route: '/inbox',
+      dedup_key: 'pr:25',
+      status: 'delivered',
+      created_at_ms: now - 900_000,
+      triage_state: 'open',
+      effective_triage_state: 'open',
+      snoozed_until: null,
+      resolved_at: null,
+      target_key: 'github_pr:travisjeffery/meridian#25',
+      target_kind: 'github_pr',
+      target_id: 'travisjeffery/meridian#25',
+      watch_id: null,
+      watch_active: false,
+      snooze_expired: false,
+      thread_id: null,
+      occurrence_count: 1,
+      last_seen_at: new Date(now - 900_000).toISOString(),
+      metadata_json: '{}',
+      decision: {
+        question: 'Review travisjeffery/meridian#25',
+        references: [],
+        options: [],
+        delivery_mode: 'chat_fallback',
+        delivery_effect: 'No direct answer channel.',
+        content_hash: 'exp-hash-10',
+      },
+      expiry: {
+        outcome: 'auto_cleared',
+        auto_cleared: true,
+        clear_reason: 'travisjeffery/meridian#25 is already merged',
+        cleared_at: new Date(now - 180_000).toISOString(),
+        cleared_at_ms: now - 180_000,
+        conditions_source: 'inferred',
+        dropped_references: [],
+        changed_sources: [],
+      },
+    },
+    {
+      notification_id: '01JH000000000000000000E011',
+      urgency: 'p2_digest',
+      channel: 'inline',
+      title: 'Linear issue ENG-123',
+      body: 'Check ENG-123 status',
+      route: '/inbox',
+      dedup_key: 'linear:ENG-123',
+      status: 'delivered',
+      created_at_ms: now - 1_200_000,
+      triage_state: 'open',
+      effective_triage_state: 'open',
+      snoozed_until: null,
+      resolved_at: null,
+      target_key: 'linear_issue:ENG-123',
+      target_kind: 'linear_issue',
+      target_id: 'ENG-123',
+      watch_id: null,
+      watch_active: false,
+      snooze_expired: false,
+      thread_id: null,
+      occurrence_count: 1,
+      last_seen_at: new Date(now - 1_200_000).toISOString(),
+      metadata_json: '{}',
+      decision: {
+        question: 'Check ENG-123 status',
+        references: [],
+        options: [],
+        delivery_mode: 'chat_fallback',
+        delivery_effect: 'No direct answer channel.',
+        content_hash: 'exp-hash-11',
+      },
+      expiry: {
+        outcome: 'auto_cleared',
+        auto_cleared: true,
+        clear_reason: 'ENG-123 is Done',
+        cleared_at: new Date(now - 300_000).toISOString(),
+        cleared_at_ms: now - 300_000,
+        conditions_source: 'inferred',
+        dropped_references: [],
+        changed_sources: [],
+      },
+    },
+  ];
+
+  await page.route('**/api/v1/health', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        status: 'ok',
+        version: '0.1.0',
+        primary_harness: 'mock',
+        available_harnesses: ['mock'],
+        mcp_read_only: false,
+        mcp_server_count: 14,
+        pending_approvals: 0,
+        webauthn_enrolled: false,
+        vapid_public_key: 'test-vapid',
+        csrf_token: 'csrf-expiry',
+      }),
+    });
+  });
+  await page.route('**/api/v1/stream**', async (route) => {
+    await route.fulfill({ status: 200, contentType: 'text/event-stream', body: ': keepalive\n\n' });
+  });
+  await page.route('**/api/v1/threads**', async (route) => {
+    await route.fulfill({ status: 200, contentType: 'application/json', body: '{"threads":[]}' });
+  });
+  await page.route('**/api/v1/approvals**', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: '{"approvals":[],"pending_count":0,"leases":[]}',
+    });
+  });
+  await page.route('**/api/v1/work', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: '{"nodes":[],"edges":[],"critic_verdicts":[],"turns":[],"limits":{"global_llm_slots":8,"interactive_reserved_llm_slots":2,"available_shared_llm":6,"available_interactive_reserve":2,"global_subprocess_slots":4,"available_subprocesses":4,"per_mcp_server_slots":4}}',
+    });
+  });
+  await page.route('**/api/v1/memory/proposals**', async (route) => {
+    await route.fulfill({ status: 200, contentType: 'application/json', body: '{"proposals":[],"pending_count":0}' });
+  });
+  await page.route('**/api/v1/artifacts**', async (route) => {
+    await route.fulfill({ status: 200, contentType: 'application/json', body: '{"artifacts":[]}' });
+  });
+  await page.route('**/api/v1/reflector/proposals**', async (route) => {
+    await route.fulfill({ status: 200, contentType: 'application/json', body: '{"proposals":[],"pending_count":0}' });
+  });
+  await page.route('**/api/v1/notifications/presence', async (route) => {
+    await route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' });
+  });
+
+  await page.route('**/api/v1/notifications/*/expiry/undo', async (route) => {
+    const url = new URL(route.request().url());
+    const id = decodeURIComponent(url.pathname.split('/')[4] ?? '');
+    undoCalls.push(id);
+    const idx = autoClearedItems.findIndex((i) => i.notification_id === id);
+    if (idx === -1) {
+      await route.fulfill({ status: 404, contentType: 'application/json', body: '{"error":"not found"}' });
+      return;
+    }
+    const [restored] = autoClearedItems.splice(idx, 1);
+    restored.expiry = {
+      outcome: 'active',
+      auto_cleared: false,
+      clear_reason: null,
+      cleared_at: null,
+      cleared_at_ms: null,
+      undone_at: new Date().toISOString(),
+      conditions_source: 'inferred',
+      dropped_references: [],
+      changed_sources: [],
+    };
+    activeItems.push(restored);
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        ok: true,
+        notification: restored,
+        expiry: restored.expiry,
+        counts: {
+          active: activeItems.length,
+          snoozed: 0,
+          resolved: 0,
+          dismissed: 0,
+          auto_cleared: autoClearedItems.length,
+        },
+      }),
+    });
+  });
+
+  await page.route('**/api/v1/notifications/*/answer', async (route) => {
+    const url = new URL(route.request().url());
+    const id = decodeURIComponent(url.pathname.split('/')[4] ?? '');
+    const body = JSON.parse(route.request().postData() ?? '{}');
+    answerCalls.push({ id, body });
+
+    const target = activeItems.find((i) => i.notification_id === id);
+    if (id === '01JH000000000000000000E002' && target) {
+      const updated = structuredClone(target) as Record<string, unknown>;
+      updated.expiry = {
+        outcome: 'auto_cleared',
+        auto_cleared: true,
+        clear_reason: 'acme/repo#88 is already merged',
+        stale_on_answer_reason: 'acme/repo#88 is already merged',
+        conditions_source: 'inferred',
+        dropped_references: [],
+        changed_sources: [],
+      };
+      await route.fulfill({
+        status: 409,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          ok: false,
+          stale: true,
+          stale_outcome: 'resolved',
+          stale_reason: 'acme/repo#88 is already merged',
+          error: 'Answer not delivered: acme/repo#88 is already merged',
+          notification: updated,
+          counts: {
+            active: activeItems.length - 1,
+            snoozed: 0,
+            resolved: 0,
+            dismissed: 0,
+            auto_cleared: autoClearedItems.length + 1,
+          },
+        }),
+      });
+      return;
+    }
+
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        ok: true,
+        delivery_status: 'delivered',
+        notification: target,
+      }),
+    });
+  });
+
+  await page.route(/\/api\/v1\/notifications(\?.*)?$/, async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        notifications: activeItems,
+        auto_cleared: autoClearedItems,
+        counts: {
+          active: activeItems.length,
+          snoozed: 0,
+          resolved: 0,
+          dismissed: 0,
+          auto_cleared: autoClearedItems.length,
+        },
+        state: 'active',
+      }),
+    });
+  });
+
+  await page.goto('/');
+  await page.getByTestId('sidebar-tab-inbox').click();
+  await expect(page.getByTestId('inbox-alert-card')).toHaveCount(2);
+
+  // 1. Card 1 shows compact partial-resolution notice, changed-state notice, and disabled stale approval option
+  const card1 = page.locator(
+    '[data-testid="inbox-alert-card"][data-notification-id="01JH000000000000000000E001"]',
+  );
+  await expect(card1.getByTestId('decision-partial-resolution')).toContainText(
+    'acme/repo#51 is already merged',
+  );
+  await expect(card1.getByTestId('decision-changed-state')).toContainText(
+    'head changed from 1111111 to 9999999',
+  );
+  const staleOpt = card1.getByTestId('decision-option-1');
+  await expect(staleOpt).toBeDisabled();
+  await expect(staleOpt).toHaveAttribute('data-disabled', 'true');
+  await expect(staleOpt.getByTestId('decision-option-stale-badge')).toContainText('Stale');
+  await expect(staleOpt.getByTestId('decision-option-disabled-reason')).toContainText(
+    'cannot approve stale head',
+  );
+
+  // Keyboard '1' on focused card MUST NOT submit disabled stale option!
+  await card1.focus();
+  await page.keyboard.press('1');
+  expect(answerCalls.length).toBe(0);
+
+  // 2. Stale-on-answer on card 2 blocks dispatch and shows explanation directly on the card
+  const card2 = page.locator(
+    '[data-testid="inbox-alert-card"][data-notification-id="01JH000000000000000000E002"]',
+  );
+  await card2.getByTestId('decision-option-1').click();
+  await expect(card2.getByTestId('decision-stale-on-answer')).toBeVisible();
+  await expect(card2.getByTestId('decision-stale-on-answer')).toContainText(
+    'acme/repo#88 is already merged',
+  );
+  // No blind Retry button for stale answers; shows Refresh instead
+  await expect(card2.getByTestId('decision-retry-button')).toHaveCount(0);
+  await expect(card2.getByTestId('decision-stale-refresh-button')).toBeVisible();
+
+  // 3. "Cleared automatically" section is collapsed by default, shows count, expands to show reason, time & Undo
+  const toggle = page.getByTestId('inbox-auto-cleared-toggle');
+  await expect(toggle).toBeVisible();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(toggle).toContainText('Cleared automatically (2)');
+  await expect(page.getByTestId('inbox-auto-cleared-list')).toHaveCount(0);
+
+  await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  await expect(page.getByTestId('inbox-auto-cleared-item')).toHaveCount(2);
+
+  const clearedPr = page.locator(
+    '[data-testid="inbox-auto-cleared-item"][data-notification-id="01JH000000000000000000E010"]',
+  );
+  await expect(clearedPr.getByTestId('auto-cleared-reason')).toContainText(
+    'travisjeffery/meridian#25 is already merged',
+  );
+  await expect(clearedPr.getByTestId('auto-cleared-time')).toBeVisible();
+
+  // Clicking Undo restores PR #25 back into Active and decrements Cleared automatically count to 1
+  await clearedPr.getByTestId('auto-cleared-undo').click();
+  await expect.poll(() => undoCalls).toEqual(['01JH000000000000000000E010']);
+  await expect(toggle).toContainText('Cleared automatically (1)');
+  await expect(page.getByTestId('inbox-alert-card')).toHaveCount(3);
+  await assertZeroHorizontalOverflow(page);
+
+  // 4. Verify compact mobile layout (390x844) keeps zero horizontal overflow
+  await page.setViewportSize({ width: 390, height: 844 });
+  await assertZeroHorizontalOverflow(page);
+});

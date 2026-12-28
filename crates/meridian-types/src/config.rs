@@ -385,6 +385,8 @@ pub struct MeridianConfig {
     #[serde(default)]
     pub notifications: NotificationPolicyConfig,
     #[serde(default)]
+    pub inbox_expiry: InboxExpiryConfig,
+    #[serde(default)]
     pub memory: MemoryConfig,
     #[serde(default)]
     pub compaction: CompactionConfig,
@@ -421,6 +423,7 @@ impl Default for MeridianConfig {
             harness: HarnessConfig::default(),
             mcp: McpConfig::default(),
             notifications: NotificationPolicyConfig::default(),
+            inbox_expiry: InboxExpiryConfig::default(),
             memory: MemoryConfig::default(),
             compaction: CompactionConfig::default(),
             proactive: ProactiveConfig::default(),
@@ -444,6 +447,7 @@ impl MeridianConfig {
         self.harness.validate()?;
         self.compaction.validate()?;
         self.proactive.validate()?;
+        self.inbox_expiry.validate()?;
         self.quartermaster.validate()?;
         self.web.validate()?;
         self.watches.validate()?;
@@ -460,6 +464,12 @@ impl MeridianConfig {
             "[proactive]",
             proactive_agy.agy_model.as_deref(),
             proactive_agy.agy_effort.as_deref(),
+        )?;
+        let expiry_agy = self.resolve_inbox_expiry_agy_model();
+        validate_agy_model_effort(
+            "[inbox_expiry]",
+            expiry_agy.agy_model.as_deref(),
+            expiry_agy.agy_effort.as_deref(),
         )?;
         if !self.server.listen_addr.starts_with("127.0.0.1:")
             && !self.server.listen_addr.starts_with("[::1]:")
@@ -498,6 +508,15 @@ impl MeridianConfig {
     /// Stage-2 triage), applying `[proactive]` overrides with field-by-field fallback to `[harness]`.
     pub fn resolve_proactive_agy_model(&self) -> ResolvedAgyModelConfig {
         self.proactive.resolve_agy_model(&self.harness)
+    }
+
+    /// Resolves the `agy` model/effort for fallback Inbox expiry model checks, applying
+    /// `[inbox_expiry]` overrides, falling back to `[proactive]` when configured, and finally
+    /// defaulting to Helium (`gemini-helium-medium` / `medium`) so interactive Neon settings
+    /// are never used when `[proactive]` is unset.
+    pub fn resolve_inbox_expiry_agy_model(&self) -> ResolvedAgyModelConfig {
+        self.inbox_expiry
+            .resolve_agy_model(&self.proactive, &self.harness)
     }
 
     /// Returns the effective `[watches]` configuration with any `[quartermaster.watch]`
@@ -1373,6 +1392,279 @@ fn normalize_opt_model(raw: Option<&str>) -> Option<String> {
 fn normalize_opt_effort(raw: Option<&str>) -> Option<String> {
     raw.map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
+}
+
+/// Default background evaluation interval for Decision Inbox auto-expiry (2 minutes).
+pub const DEFAULT_INBOX_EXPIRY_EVAL_INTERVAL_SECS: u64 = 120;
+/// Default read-only source-state cache TTL (5 minutes).
+pub const DEFAULT_INBOX_EXPIRY_SOURCE_CACHE_TTL_SECS: u64 = 300;
+/// Default short freshness bound for rechecking conditions on `POST /notifications/{id}/answer`.
+pub const DEFAULT_INBOX_EXPIRY_ANSWER_RECHECK_MAX_AGE_SECS: u64 = 15;
+/// Default wall-clock timeout per source lookup (seconds).
+pub const DEFAULT_INBOX_EXPIRY_LOOKUP_TIMEOUT_SECS: u64 = 6;
+/// Default minimum per-item interval between fallback Helium model checks (4 hours).
+pub const DEFAULT_INBOX_EXPIRY_MODEL_CHECK_MIN_INTERVAL_SECS: u64 = 14_400;
+/// Default global cap on fallback Helium model checks per hour across all items.
+pub const DEFAULT_INBOX_EXPIRY_MODEL_CHECKS_PER_HOUR: u32 = 6;
+/// Default wall-clock timeout for a fallback Helium model check (seconds).
+pub const DEFAULT_INBOX_EXPIRY_MODEL_CHECK_TIMEOUT_SECS: u64 = 15;
+/// Default cooldown duration for `undo_suppression_mode = "cooldown"` (24 hours).
+pub const DEFAULT_INBOX_EXPIRY_UNDO_COOLDOWN_SECS: u64 = 86_400;
+
+/// How an undone auto-clear suppresses future auto-clearing of the same Inbox item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxExpiryUndoSuppressionMode {
+    /// Suppress auto-clear until the item's evaluated condition state changes meaningfully
+    /// (for example a new head SHA, a different state transition, or changed card content).
+    #[default]
+    UntilConditionChange,
+    /// Suppress auto-clear for `undo_cooldown_secs` after the undo.
+    Cooldown,
+}
+
+impl InboxExpiryUndoSuppressionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UntilConditionChange => "until_condition_change",
+            Self::Cooldown => "cooldown",
+        }
+    }
+}
+
+/// Decision Inbox generic auto-expiry configuration (`[inbox_expiry]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxExpiryConfig {
+    /// Enable automatic validity condition evaluation and auto-clearing (default: `true`).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Background evaluation loop interval in seconds (10..=86400, default: `120`).
+    #[serde(default = "default_inbox_expiry_eval_interval_secs")]
+    pub eval_interval_secs: u64,
+    /// Default cache TTL in seconds for read-only source-state lookups (5..=86400, default: `300`).
+    #[serde(default = "default_inbox_expiry_source_cache_ttl_secs")]
+    pub source_cache_ttl_secs: u64,
+    /// Optional per-source cache TTL overrides in seconds (e.g. `github_pr = 300`,
+    /// `linear_issue = 300`, `quartermaster_task = 60`).
+    #[serde(default)]
+    pub source_ttl_secs: BTreeMap<String, u64>,
+    /// Short freshness bound in seconds when rechecking conditions on `POST /notifications/{id}/answer`
+    /// (0..=300, default: `15`).
+    #[serde(default = "default_inbox_expiry_answer_recheck_max_age_secs")]
+    pub answer_recheck_max_age_secs: u64,
+    /// Hard wall-clock timeout in seconds for each read-only source lookup (1..=60, default: `6`).
+    #[serde(default = "default_inbox_expiry_lookup_timeout_secs")]
+    pub lookup_timeout_secs: u64,
+    /// Enable fallback Helium model checks ONLY for items with no source-state and no deadline
+    /// conditions (default: `true`).
+    #[serde(default = "default_true")]
+    pub model_check_enabled: bool,
+    /// Minimum seconds between fallback model checks on the same Inbox item (60..=604800, default: `14400` = 4h).
+    #[serde(default = "default_inbox_expiry_model_check_min_interval_secs")]
+    pub model_check_min_interval_secs: u64,
+    /// Global maximum fallback model checks per rolling hour across all Inbox items (0..=120, default: `6`).
+    #[serde(default = "default_inbox_expiry_model_checks_per_hour")]
+    pub model_checks_per_hour: u32,
+    /// Hard wall-clock timeout in seconds for each fallback model check (1..=60, default: `15`).
+    #[serde(default = "default_inbox_expiry_model_check_timeout_secs")]
+    pub model_check_timeout_secs: u64,
+    /// Suppression behavior after the operator clicks Undo on an auto-cleared item:
+    /// `"until_condition_change"` (default) or `"cooldown"`.
+    #[serde(default)]
+    pub undo_suppression_mode: InboxExpiryUndoSuppressionMode,
+    /// Cooldown duration in seconds when `undo_suppression_mode = "cooldown"` (60..=2592000, default: `86400` = 24h).
+    #[serde(default = "default_inbox_expiry_undo_cooldown_secs")]
+    pub undo_cooldown_secs: u64,
+    /// Optional `agy` model override for fallback model checks (defaults to `[proactive] agy_model`
+    /// or `"gemini-helium-medium"`).
+    #[serde(default)]
+    pub agy_model: Option<String>,
+    /// Optional `agy` effort override for fallback model checks (`none|low|medium|high|xhigh|max`;
+    /// defaults to `[proactive] agy_effort` or `"medium"`).
+    #[serde(default)]
+    pub agy_effort: Option<String>,
+}
+
+impl Default for InboxExpiryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            eval_interval_secs: default_inbox_expiry_eval_interval_secs(),
+            source_cache_ttl_secs: default_inbox_expiry_source_cache_ttl_secs(),
+            source_ttl_secs: BTreeMap::new(),
+            answer_recheck_max_age_secs: default_inbox_expiry_answer_recheck_max_age_secs(),
+            lookup_timeout_secs: default_inbox_expiry_lookup_timeout_secs(),
+            model_check_enabled: true,
+            model_check_min_interval_secs: default_inbox_expiry_model_check_min_interval_secs(),
+            model_checks_per_hour: default_inbox_expiry_model_checks_per_hour(),
+            model_check_timeout_secs: default_inbox_expiry_model_check_timeout_secs(),
+            undo_suppression_mode: InboxExpiryUndoSuppressionMode::UntilConditionChange,
+            undo_cooldown_secs: default_inbox_expiry_undo_cooldown_secs(),
+            agy_model: None,
+            agy_effort: None,
+        }
+    }
+}
+
+impl InboxExpiryConfig {
+    pub fn ttl_for_source_ms(&self, source_kind: &str) -> i64 {
+        let secs = self
+            .source_ttl_secs
+            .get(source_kind)
+            .copied()
+            .unwrap_or(self.source_cache_ttl_secs);
+        (secs as i64).saturating_mul(1_000)
+    }
+
+    pub fn resolve_agy_model(
+        &self,
+        proactive: &ProactiveConfig,
+        harness: &HarnessConfig,
+    ) -> ResolvedAgyModelConfig {
+        let override_model = normalize_opt_model(self.agy_model.as_deref());
+        let override_effort = normalize_opt_effort(self.agy_effort.as_deref());
+        if override_model.is_some() || override_effort.is_some() {
+            let pro_model = normalize_opt_model(proactive.agy_model.as_deref());
+            let agy_model = override_model.or(pro_model);
+            let agy_effort = override_effort;
+            return ResolvedAgyModelConfig {
+                agy_model,
+                agy_effort,
+                override_active: true,
+            };
+        }
+        let pro_model = normalize_opt_model(proactive.agy_model.as_deref());
+        let pro_effort = normalize_opt_effort(proactive.agy_effort.as_deref());
+        if pro_model.is_some() || pro_effort.is_some() {
+            let resolved = proactive.resolve_agy_model(harness);
+            return ResolvedAgyModelConfig {
+                agy_model: resolved.agy_model,
+                agy_effort: resolved.agy_effort,
+                override_active: false,
+            };
+        }
+        ResolvedAgyModelConfig {
+            agy_model: Some("gemini-helium-medium".to_string()),
+            agy_effort: Some("medium".to_string()),
+            override_active: false,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.eval_interval_secs < 10 || self.eval_interval_secs > 86_400 {
+            return Err(ConfigError::Invalid(format!(
+                "inbox_expiry.eval_interval_secs '{}' must be in 10..=86400",
+                self.eval_interval_secs
+            )));
+        }
+        if self.source_cache_ttl_secs < 5 || self.source_cache_ttl_secs > 86_400 {
+            return Err(ConfigError::Invalid(format!(
+                "inbox_expiry.source_cache_ttl_secs '{}' must be in 5..=86400",
+                self.source_cache_ttl_secs
+            )));
+        }
+        for (source, &ttl) in &self.source_ttl_secs {
+            if is_forbidden_server(source) {
+                return Err(ConfigError::SecurityPolicyViolation {
+                    server: source.clone(),
+                    rule: "admitter_hard_excluded_inbox_expiry_source_ttl".to_string(),
+                });
+            }
+            if source.trim().is_empty()
+                || !source
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "inbox_expiry.source_ttl_secs key '{source}' must contain only [a-z0-9_-]"
+                )));
+            }
+            if !(5..=86_400).contains(&ttl) {
+                return Err(ConfigError::Invalid(format!(
+                    "inbox_expiry.source_ttl_secs.{source} '{ttl}' must be in 5..=86400"
+                )));
+            }
+        }
+        if self.answer_recheck_max_age_secs > 300 {
+            return Err(ConfigError::Invalid(format!(
+                "inbox_expiry.answer_recheck_max_age_secs '{}' must be in 0..=300",
+                self.answer_recheck_max_age_secs
+            )));
+        }
+        if self.lookup_timeout_secs == 0 || self.lookup_timeout_secs > 60 {
+            return Err(ConfigError::Invalid(format!(
+                "inbox_expiry.lookup_timeout_secs '{}' must be in 1..=60",
+                self.lookup_timeout_secs
+            )));
+        }
+        if self.model_check_min_interval_secs < 60 || self.model_check_min_interval_secs > 604_800 {
+            return Err(ConfigError::Invalid(format!(
+                "inbox_expiry.model_check_min_interval_secs '{}' must be in 60..=604800",
+                self.model_check_min_interval_secs
+            )));
+        }
+        if self.model_checks_per_hour > 120 {
+            return Err(ConfigError::Invalid(format!(
+                "inbox_expiry.model_checks_per_hour '{}' must be in 0..=120",
+                self.model_checks_per_hour
+            )));
+        }
+        if self.model_check_timeout_secs == 0 || self.model_check_timeout_secs > 60 {
+            return Err(ConfigError::Invalid(format!(
+                "inbox_expiry.model_check_timeout_secs '{}' must be in 1..=60",
+                self.model_check_timeout_secs
+            )));
+        }
+        if self.undo_cooldown_secs < 60 || self.undo_cooldown_secs > 2_592_000 {
+            return Err(ConfigError::Invalid(format!(
+                "inbox_expiry.undo_cooldown_secs '{}' must be in 60..=2592000",
+                self.undo_cooldown_secs
+            )));
+        }
+        if let Some(ref raw_model) = self.agy_model {
+            let trimmed = raw_model.trim();
+            if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                return Err(ConfigError::Invalid(format!(
+                    "inbox_expiry.agy_model '{raw_model}' must be a non-empty model identifier without whitespace or control characters"
+                )));
+            }
+        }
+        if let Some(ref raw_effort) = self.agy_effort {
+            let norm = raw_effort.trim().to_ascii_lowercase();
+            if !VALID_AGY_EFFORTS.contains(&norm.as_str()) {
+                return Err(ConfigError::Invalid(format!(
+                    "inbox_expiry.agy_effort '{raw_effort}' is invalid (expected one of: {})",
+                    VALID_AGY_EFFORTS.join(", ")
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn default_inbox_expiry_eval_interval_secs() -> u64 {
+    DEFAULT_INBOX_EXPIRY_EVAL_INTERVAL_SECS
+}
+fn default_inbox_expiry_source_cache_ttl_secs() -> u64 {
+    DEFAULT_INBOX_EXPIRY_SOURCE_CACHE_TTL_SECS
+}
+fn default_inbox_expiry_answer_recheck_max_age_secs() -> u64 {
+    DEFAULT_INBOX_EXPIRY_ANSWER_RECHECK_MAX_AGE_SECS
+}
+fn default_inbox_expiry_lookup_timeout_secs() -> u64 {
+    DEFAULT_INBOX_EXPIRY_LOOKUP_TIMEOUT_SECS
+}
+fn default_inbox_expiry_model_check_min_interval_secs() -> u64 {
+    DEFAULT_INBOX_EXPIRY_MODEL_CHECK_MIN_INTERVAL_SECS
+}
+fn default_inbox_expiry_model_checks_per_hour() -> u32 {
+    DEFAULT_INBOX_EXPIRY_MODEL_CHECKS_PER_HOUR
+}
+fn default_inbox_expiry_model_check_timeout_secs() -> u64 {
+    DEFAULT_INBOX_EXPIRY_MODEL_CHECK_TIMEOUT_SECS
+}
+fn default_inbox_expiry_undo_cooldown_secs() -> u64 {
+    DEFAULT_INBOX_EXPIRY_UNDO_COOLDOWN_SECS
 }
 
 /// Progressive local Markdown skill registry configuration (docs/DESIGN.md §8.3).

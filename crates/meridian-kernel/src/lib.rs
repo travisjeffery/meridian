@@ -3,6 +3,7 @@ pub mod context;
 pub mod dag;
 pub mod decision;
 pub mod directives;
+pub mod expiry;
 pub mod fsm;
 pub mod mailbox;
 pub mod policy;
@@ -49,6 +50,16 @@ pub use directives::{
     parse_qm_slash_command, render_directive_protocol_block, strip_model_directives,
     validate_actor, validate_agent, validate_candidates, validate_decision_id, validate_limit,
     validate_model, validate_qm_text, validate_repo, validate_task_id, validate_ttl, validate_via,
+};
+pub use expiry::{
+    AggregatedExpiryEvaluation, ExpiryModelVerdict, INBOX_EXPIRY_MODEL_CHECK_SYSTEM_PROMPT,
+    aggregate_condition_evaluations, apply_expiry_to_decision_card,
+    build_changed_head_refresh_prompt, build_expiry_model_check_prompt, canonical_github_pr_slug,
+    compute_changed_state_hash, compute_eval_fingerprint, evaluate_condition_against_observation,
+    evaluate_deadline_condition, extract_explicit_conditions_from_metadata,
+    extract_linear_references_from_text, infer_validity_conditions, normalize_linear_issue_key,
+    parse_expiry_model_check_response, parse_github_pr_url, parse_linear_issue_url,
+    should_suppress_auto_clear,
 };
 pub use fsm::{
     ApprovalFsm, FsmError, OutboxFsm, ToolCallFsm, TurnFsm, WorkerFsm,

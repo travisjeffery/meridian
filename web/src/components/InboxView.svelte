@@ -7,6 +7,7 @@
     dismissReflectorProposal,
     dispatchQuartermaster,
     editApprovalDraft,
+    isStaleAnswerError,
     isStepUpRequiredError,
     openNotificationInChat,
     panicFreezeLeases,
@@ -15,6 +16,7 @@
     resolveDeadLetter,
     runReflector,
     triageNotification,
+    undoAutoClearedNotification,
     unwatchNotification,
   } from '../lib/api';
   import type {
@@ -41,6 +43,7 @@
     approvals: OutboxIntentRecord[];
     leases: CapabilityLeaseRecord[];
     notifications?: NotificationRecord[];
+    autoClearedNotifications?: NotificationRecord[];
     notificationCounts?: NotificationCounts;
     alertFilter?: 'active' | 'snoozed' | 'resolved';
     reflectorProposals?: ReflectorProposalRecord[];
@@ -59,6 +62,7 @@
     approvals,
     leases,
     notifications = [],
+    autoClearedNotifications = [],
     notificationCounts,
     alertFilter = 'active',
     reflectorProposals = [],
@@ -91,6 +95,10 @@
     Record<string, { option_id?: string; free_text?: string; expected_content_hash?: string }>
   >({});
   let alertErrors = $state<Record<string, string>>({});
+  let staleOnAnswerReasons = $state<Record<string, string>>({});
+  let staleNotificationOverrides = $state<Record<string, NotificationRecord>>({});
+  let autoClearedOpen = $state(false);
+  let autoClearedBusyId = $state<string | null>(null);
   let feedback = $state<{
     tone: 'ok' | 'err';
     text: string;
@@ -146,13 +154,17 @@
   });
 
   const totalAlertCount = $derived(
-    resolvedCounts.active + resolvedCounts.snoozed + resolvedCounts.resolved,
+    resolvedCounts.active +
+      resolvedCounts.snoozed +
+      resolvedCounts.resolved +
+      Math.max(resolvedCounts.auto_cleared ?? 0, autoClearedNotifications.length),
   );
 
   const alertCards = $derived(
     notifications
       .filter((note) => !(alertFilter === 'active' && optimisticHiddenIds[note.notification_id]))
-      .map((note) => {
+      .map((rawNote) => {
+        const note = staleNotificationOverrides[rawNote.notification_id] ?? rawNote;
         const meta = parseAlertMeta(note.metadata_json);
         const stateNow = effectiveAlertState(note);
         const decision = resolveCardDecision(note, meta);
@@ -168,11 +180,31 @@
           occCount: note.occurrence_count ?? 1,
           isBusy: alertBusyId === note.notification_id,
           cardError: alertErrors[note.notification_id] ?? null,
+          staleOnAnswerReason:
+            staleOnAnswerReasons[note.notification_id] ??
+            note.expiry?.stale_on_answer_reason ??
+            null,
           canRetry:
             Boolean(failedAttempts[note.notification_id]) ||
             decision.last_delivery?.status === 'failed',
         };
       }),
+  );
+
+  const autoClearedRows = $derived(
+    autoClearedNotifications.map((note) => {
+      const meta = parseAlertMeta(note.metadata_json);
+      const decision = resolveCardDecision(note, meta);
+      const clearedAtMs = note.expiry?.cleared_at_ms ?? note.created_at_ms;
+      return {
+        note,
+        title: decision.question || note.title,
+        targetPill: formatTargetPill(note),
+        reason: note.expiry?.clear_reason ?? 'Condition resolved',
+        clearedTs: formatRelativeTimestamp(clearedAtMs),
+        isBusy: autoClearedBusyId === note.notification_id,
+      };
+    }),
   );
 
   const activeAlertCards = $derived(alertCards.filter((c) => c.activeCard));
@@ -263,17 +295,18 @@
         ? 'qm'
         : note.target_kind === 'github_pr'
           ? 'pr'
-          : note.target_kind === 'systemd_unit'
-            ? 'systemd'
-            : note.target_kind === 'meridian_run'
-              ? 'run'
-              : note.target_kind ?? 'target';
+          : note.target_kind === 'linear_issue' || note.target_kind === 'linear'
+            ? 'linear'
+            : note.target_kind === 'systemd_unit'
+              ? 'systemd'
+              : note.target_kind === 'meridian_run'
+                ? 'run'
+                : note.target_kind ?? 'target';
     return `${shortKind} · ${note.target_id}`;
   }
 
-  function formatAlertTimestamp(note: NotificationRecord): { label: string; iso: string } {
-    const ms = note.last_seen_at ? Date.parse(note.last_seen_at) : note.created_at_ms;
-    const validMs = Number.isFinite(ms) ? ms : note.created_at_ms;
+  function formatRelativeTimestamp(ms: number): { label: string; iso: string } {
+    const validMs = Number.isFinite(ms) ? ms : Date.now();
     const iso = new Date(validMs).toISOString();
     const diffSec = Math.max(0, Math.floor((Date.now() - validMs) / 1000));
     if (diffSec < 60) return { label: 'just now', iso };
@@ -283,6 +316,11 @@
       label: new Date(validMs).toLocaleDateString([], { month: 'short', day: 'numeric' }),
       iso,
     };
+  }
+
+  function formatAlertTimestamp(note: NotificationRecord): { label: string; iso: string } {
+    const ms = note.last_seen_at ? Date.parse(note.last_seen_at) : note.created_at_ms;
+    return formatRelativeTimestamp(Number.isFinite(ms) ? ms : note.created_at_ms);
   }
 
   function formatSnoozedUntil(iso?: string | null): string {
@@ -473,13 +511,60 @@
         await focusCardDomAfterAction(nextFocusId);
       }
     } catch (e) {
-      // Restore card immediately on failure, keep draft intact, and enable one-tap Retry.
+      // Restore card immediately on failure, keep draft intact.
       restoreOptimisticCard(id);
-      failedAttempts = { ...failedAttempts, [id]: requestPayload };
-      setAlertError(id, e instanceof Error ? e.message : String(e));
+      if (isStaleAnswerError(e)) {
+        const reason = e.data.stale_reason ?? e.message;
+        staleOnAnswerReasons = { ...staleOnAnswerReasons, [id]: reason };
+        if (e.data.notification) {
+          staleNotificationOverrides = {
+            ...staleNotificationOverrides,
+            [id]: e.data.notification,
+          };
+        }
+        const nextFailed = { ...failedAttempts };
+        delete nextFailed[id];
+        failedAttempts = nextFailed;
+        feedback = { tone: 'err', text: `Not dispatched — ${reason}` };
+      } else {
+        failedAttempts = { ...failedAttempts, [id]: requestPayload };
+        setAlertError(id, e instanceof Error ? e.message : String(e));
+      }
       await focusCardDomAfterAction(id);
     } finally {
       alertBusyId = null;
+    }
+  }
+
+  async function handleRefreshAfterStale(notificationId: string) {
+    const nextReasons = { ...staleOnAnswerReasons };
+    delete nextReasons[notificationId];
+    staleOnAnswerReasons = nextReasons;
+    const nextOverrides = { ...staleNotificationOverrides };
+    delete nextOverrides[notificationId];
+    staleNotificationOverrides = nextOverrides;
+    feedback = null;
+    await onRefresh();
+  }
+
+  async function handleUndoAutoCleared(note: NotificationRecord) {
+    const id = note.notification_id;
+    autoClearedBusyId = id;
+    feedback = null;
+    try {
+      await undoAutoClearedNotification(id);
+      const nextReasons = { ...staleOnAnswerReasons };
+      delete nextReasons[id];
+      staleOnAnswerReasons = nextReasons;
+      const nextOverrides = { ...staleNotificationOverrides };
+      delete nextOverrides[id];
+      staleNotificationOverrides = nextOverrides;
+      feedback = { tone: 'ok', text: `Restored "${note.title}" to Active.` };
+      await onRefresh();
+    } catch (e) {
+      feedback = { tone: 'err', text: e instanceof Error ? e.message : String(e) };
+    } finally {
+      autoClearedBusyId = null;
     }
   }
 
@@ -770,7 +855,7 @@
     if (ev.key === '1' || ev.key === '2' || ev.key === '3') {
       const idx = Number.parseInt(ev.key, 10) - 1;
       const opt = current.decision.options[idx];
-      if (opt) {
+      if (opt && !opt.disabled) {
         ev.preventDefault();
         void handleSubmitDecisionAnswer(current.note, current.decision, {
           option_id: opt.id,
@@ -787,7 +872,7 @@
       activeEl.dataset.testid === 'inbox-alert-card' &&
       activeEl.dataset.notificationId === current.note.notification_id
     ) {
-      const rec = current.decision.options.find((o) => o.recommended);
+      const rec = current.decision.options.find((o) => o.recommended && !o.disabled);
       if (rec) {
         ev.preventDefault();
         void handleSubmitDecisionAnswer(current.note, current.decision, {
@@ -1582,6 +1667,8 @@
               overflowOpen={overflowMenuId === card.note.notification_id}
               snoozeOpen={snoozeMenuId === card.note.notification_id}
               cardError={card.cardError}
+              staleOnAnswerReason={card.staleOnAnswerReason}
+              onRefreshStaleCard={() => void handleRefreshAfterStale(card.note.notification_id)}
               canRetry={card.canRetry}
               draftText={draftReplies[card.note.notification_id] ?? ''}
               {formatSnoozedUntil}
@@ -1626,6 +1713,81 @@
               onUnwatch={() => void handleUnwatchAlert(card.note)}
             />
           {/each}
+        </div>
+      {/if}
+
+      <!-- Collapsed "Cleared automatically" section (Meridian-only auto-clear with reason & Undo) -->
+      {#if alertFilter === 'active' && autoClearedRows.length > 0}
+        <div
+          data-testid="inbox-auto-cleared-section"
+          class="rounded-xl border border-slate-800/80 bg-base/80 overflow-hidden"
+        >
+          <button
+            type="button"
+            data-testid="inbox-auto-cleared-toggle"
+            aria-expanded={autoClearedOpen}
+            class="touch-target flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-slate-300 hover:bg-elevated/60"
+            onclick={() => (autoClearedOpen = !autoClearedOpen)}
+          >
+            <span class="flex items-center gap-1.5 min-w-0">
+              <span aria-hidden="true" class="text-slate-400">{autoClearedOpen ? '▾' : '▸'}</span>
+              <span class="truncate">Cleared automatically ({autoClearedRows.length})</span>
+            </span>
+            <span class="shrink-0 text-[10.5px] text-slate-400">
+              {autoClearedOpen ? 'Hide' : 'Show'}
+            </span>
+          </button>
+
+          {#if autoClearedOpen}
+            <ul
+              data-testid="inbox-auto-cleared-list"
+              class="divide-y divide-slate-800/70 border-t border-slate-800/80"
+            >
+              {#each autoClearedRows as item (item.note.notification_id)}
+                <li
+                  data-testid="inbox-auto-cleared-item"
+                  data-notification-id={item.note.notification_id}
+                  class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
+                >
+                  <div class="min-w-0 flex-1 space-y-0.5">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      {#if item.targetPill}
+                        <span class="rounded border border-slate-700/80 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-teal-200">
+                          {item.targetPill}
+                        </span>
+                      {/if}
+                      <span class="font-medium text-slate-200 break-words">
+                        {item.title}
+                      </span>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-400">
+                      <span data-testid="auto-cleared-reason" class="text-slate-300 break-words">
+                        {item.reason}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <time
+                        data-testid="auto-cleared-time"
+                        datetime={item.clearedTs.iso}
+                        title={item.clearedTs.iso}
+                        class="font-mono text-[10.5px] text-slate-400"
+                      >
+                        Cleared {item.clearedTs.label}
+                      </time>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="auto-cleared-undo"
+                    disabled={item.isBusy}
+                    class="touch-target shrink-0 rounded-xl border border-teal-400/60 bg-teal-500/15 px-3 text-xs font-semibold text-teal-100 hover:bg-teal-500/25 disabled:opacity-40"
+                    onclick={() => void handleUndoAutoCleared(item.note)}
+                  >
+                    Undo
+                  </button>
+                </li>
+              {/each}
+            </ul>
+          {/if}
         </div>
       {/if}
     </section>

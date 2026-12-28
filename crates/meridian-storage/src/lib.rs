@@ -14,18 +14,20 @@ use meridian_kernel::{
 };
 use meridian_types::{
     ApprovalState, ArtifactId, ArtifactRecord, BackupManifest, BudgetEnvelope, BudgetUsage,
-    CadenceId, CadenceRecord, CadenceSpec, CallId, CasHash, CasPointerStub, CompactionId,
-    CompactionNode, DecisionCardPayload, DecisionDeliveryMode, DecisionDeliveryRecord,
-    DecisionDeliveryStatus, DerivedDecisionOptions, EdgeCondition, EventActor, EventEnvelope,
-    EventId, EventPayload, FeedbackId, FeedbackRecord, FeedbackSignalKind, HarnessKind, LeaseId,
-    MediaAttachmentRecord, MediaId, MediaKind, MessageId, ModelTier, NodeId, NodeKind,
-    NotificationCounts, NotificationFilterState, NotificationId, NotificationTriageState,
-    NotificationUrgency, OutboxIntentId, OutboxState, ProactiveRunId, ProactiveRunRecord,
-    ReflectorProposalId, ReflectorProposalKind, ReflectorProposalRecord, ReflectorProposalStatus,
-    SecurityLayer, SentinelId, SentinelRecord, SentinelSnooze, SentinelSpec, ThreadId,
-    ThreadTitleSource, TimestampMs, ToolState, TraceId, TurnId, TurnState, WatchId, WatchKind,
-    WatchRecord, WatchSource, WatchStatus, WorkerState, derive_notification_target,
-    format_rfc3339_utc_ms, is_notification_effectively_active, is_snooze_expired, parse_target_key,
+    CadenceId, CadenceRecord, CadenceSpec, CallId, CasHash, CasPointerStub, ChangedSourceRecord,
+    CompactionId, CompactionNode, ConditionEvaluationResult, ConditionOrigin, DecisionCardPayload,
+    DecisionDeliveryMode, DecisionDeliveryRecord, DecisionDeliveryStatus, DerivedDecisionOptions,
+    DroppedReferenceRecord, EdgeCondition, EventActor, EventEnvelope, EventId, EventPayload,
+    FeedbackId, FeedbackRecord, FeedbackSignalKind, HarnessKind, InboxExpiryOutcome,
+    InboxExpiryRecord, LeaseId, MediaAttachmentRecord, MediaId, MediaKind, MessageId, ModelTier,
+    NodeId, NodeKind, NotificationCounts, NotificationFilterState, NotificationId,
+    NotificationTriageState, NotificationUrgency, OutboxIntentId, OutboxState, ProactiveRunId,
+    ProactiveRunRecord, ReflectorProposalId, ReflectorProposalKind, ReflectorProposalRecord,
+    ReflectorProposalStatus, SecurityLayer, SentinelId, SentinelRecord, SentinelSnooze,
+    SentinelSpec, SourceStateObservation, ThreadId, ThreadTitleSource, TimestampMs, ToolState,
+    TraceId, TurnId, TurnState, ValidityCondition, WatchId, WatchKind, WatchRecord, WatchSource,
+    WatchStatus, WorkerState, derive_notification_target, format_rfc3339_utc_ms,
+    is_notification_effectively_active, is_snooze_expired, parse_target_key,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -55,6 +57,7 @@ const DECISION_FOLLOWUPS_SCHEMA_SQL: &str =
     include_str!("../../../migrations/0011_decision_followups.sql");
 const TURN_RELIABILITY_SCHEMA_SQL: &str =
     include_str!("../../../migrations/0012_turn_reliability.sql");
+const INBOX_EXPIRY_SCHEMA_SQL: &str = include_str!("../../../migrations/0013_inbox_expiry.sql");
 const READER_POOL_SIZE: usize = 8;
 
 const NOTIFICATION_SELECT_SQL: &str =
@@ -1421,6 +1424,263 @@ impl Storage {
         Ok(())
     }
 
+    // =========================================================================
+    // Generic Decision Inbox Auto-Expiry State, Source Cache & Model-Check Log
+    // =========================================================================
+
+    pub fn get_inbox_expiry_state(
+        &self,
+        notification_id: &str,
+    ) -> Result<Option<InboxExpiryRecord>, StorageError> {
+        self.with_reader(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT notification_id, conditions_json, conditions_source, inferred_from_hash,
+                            outcome, evaluations_json, auto_cleared, clear_reason, cleared_at_ms,
+                            undone_at_ms, undo_state_fingerprint, undo_suppressed_until_ms,
+                            dropped_references_json, partial_resolution_note,
+                            changed_sources_json, refreshed_for_change_hash,
+                            stale_on_answer_reason, stale_on_answer_at_ms,
+                            last_model_check_at_ms, last_model_check_context_hash,
+                            last_model_check_verdict, last_model_check_reason,
+                            last_evaluated_at_ms, updated_at_ms
+                     FROM inbox_expiry_state
+                     WHERE notification_id = ?1",
+                    params![notification_id],
+                    read_inbox_expiry_row,
+                )
+                .optional()?;
+            match row {
+                Some(raw) => Ok(Some(decode_inbox_expiry_row(raw)?)),
+                None => Ok(None),
+            }
+        })
+    }
+
+    pub fn list_inbox_expiry_states(
+        &self,
+        ids: &[NotificationId],
+    ) -> Result<HashMap<String, InboxExpiryRecord>, StorageError> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let wanted: HashSet<String> = ids.iter().map(|id| id.to_string()).collect();
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT notification_id, conditions_json, conditions_source, inferred_from_hash,
+                        outcome, evaluations_json, auto_cleared, clear_reason, cleared_at_ms,
+                        undone_at_ms, undo_state_fingerprint, undo_suppressed_until_ms,
+                        dropped_references_json, partial_resolution_note,
+                        changed_sources_json, refreshed_for_change_hash,
+                        stale_on_answer_reason, stale_on_answer_at_ms,
+                        last_model_check_at_ms, last_model_check_context_hash,
+                        last_model_check_verdict, last_model_check_reason,
+                        last_evaluated_at_ms, updated_at_ms
+                 FROM inbox_expiry_state",
+            )?;
+            let rows = stmt
+                .query_map([], read_inbox_expiry_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut out = HashMap::new();
+            for raw in rows {
+                if wanted.contains(&raw.notification_id) {
+                    let rec = decode_inbox_expiry_row(raw)?;
+                    out.insert(rec.notification_id.clone(), rec);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn list_auto_cleared_inbox_expiry_states(
+        &self,
+    ) -> Result<Vec<InboxExpiryRecord>, StorageError> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT notification_id, conditions_json, conditions_source, inferred_from_hash,
+                        outcome, evaluations_json, auto_cleared, clear_reason, cleared_at_ms,
+                        undone_at_ms, undo_state_fingerprint, undo_suppressed_until_ms,
+                        dropped_references_json, partial_resolution_note,
+                        changed_sources_json, refreshed_for_change_hash,
+                        stale_on_answer_reason, stale_on_answer_at_ms,
+                        last_model_check_at_ms, last_model_check_context_hash,
+                        last_model_check_verdict, last_model_check_reason,
+                        last_evaluated_at_ms, updated_at_ms
+                 FROM inbox_expiry_state
+                 WHERE auto_cleared = 1
+                 ORDER BY COALESCE(cleared_at_ms, updated_at_ms) DESC, notification_id DESC",
+            )?;
+            let rows = stmt
+                .query_map([], read_inbox_expiry_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut out = Vec::with_capacity(rows.len());
+            for raw in rows {
+                out.push(decode_inbox_expiry_row(raw)?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn upsert_inbox_expiry_state(&self, row: &InboxExpiryRecord) -> Result<(), StorageError> {
+        let conditions_json = serde_json::to_string(&row.conditions)?;
+        let evaluations_json = serde_json::to_string(&row.evaluations)?;
+        let dropped_references_json = serde_json::to_string(&row.dropped_references)?;
+        let changed_sources_json = serde_json::to_string(&row.changed_sources)?;
+        let conn = self.writer.lock().expect("writer mutex poisoned");
+        conn.execute(
+            "INSERT INTO inbox_expiry_state (
+                notification_id, conditions_json, conditions_source, inferred_from_hash,
+                outcome, evaluations_json, auto_cleared, clear_reason, cleared_at_ms,
+                undone_at_ms, undo_state_fingerprint, undo_suppressed_until_ms,
+                dropped_references_json, partial_resolution_note,
+                changed_sources_json, refreshed_for_change_hash,
+                stale_on_answer_reason, stale_on_answer_at_ms,
+                last_model_check_at_ms, last_model_check_context_hash,
+                last_model_check_verdict, last_model_check_reason,
+                last_evaluated_at_ms, updated_at_ms
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24
+             )
+             ON CONFLICT(notification_id) DO UPDATE SET
+                conditions_json = excluded.conditions_json,
+                conditions_source = excluded.conditions_source,
+                inferred_from_hash = excluded.inferred_from_hash,
+                outcome = excluded.outcome,
+                evaluations_json = excluded.evaluations_json,
+                auto_cleared = excluded.auto_cleared,
+                clear_reason = excluded.clear_reason,
+                cleared_at_ms = excluded.cleared_at_ms,
+                undone_at_ms = excluded.undone_at_ms,
+                undo_state_fingerprint = excluded.undo_state_fingerprint,
+                undo_suppressed_until_ms = excluded.undo_suppressed_until_ms,
+                dropped_references_json = excluded.dropped_references_json,
+                partial_resolution_note = excluded.partial_resolution_note,
+                changed_sources_json = excluded.changed_sources_json,
+                refreshed_for_change_hash = excluded.refreshed_for_change_hash,
+                stale_on_answer_reason = excluded.stale_on_answer_reason,
+                stale_on_answer_at_ms = excluded.stale_on_answer_at_ms,
+                last_model_check_at_ms = excluded.last_model_check_at_ms,
+                last_model_check_context_hash = excluded.last_model_check_context_hash,
+                last_model_check_verdict = excluded.last_model_check_verdict,
+                last_model_check_reason = excluded.last_model_check_reason,
+                last_evaluated_at_ms = excluded.last_evaluated_at_ms,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                row.notification_id,
+                conditions_json,
+                row.conditions_source.as_str(),
+                row.inferred_from_hash,
+                row.outcome.as_str(),
+                evaluations_json,
+                row.auto_cleared as i64,
+                row.clear_reason,
+                row.cleared_at_ms,
+                row.undone_at_ms,
+                row.undo_state_fingerprint,
+                row.undo_suppressed_until_ms,
+                dropped_references_json,
+                row.partial_resolution_note,
+                changed_sources_json,
+                row.refreshed_for_change_hash,
+                row.stale_on_answer_reason,
+                row.stale_on_answer_at_ms,
+                row.last_model_check_at_ms,
+                row.last_model_check_context_hash,
+                row.last_model_check_verdict,
+                row.last_model_check_reason,
+                row.last_evaluated_at_ms,
+                row.updated_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_source_state_cache(
+        &self,
+        cache_key: &str,
+    ) -> Result<Option<SourceStateObservation>, StorageError> {
+        self.with_reader(|conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT observation_json FROM inbox_source_state_cache WHERE cache_key = ?1",
+                    params![cache_key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match raw {
+                Some(json_str) => {
+                    let obs: SourceStateObservation = serde_json::from_str(&json_str)
+                        .map_err(|e| StorageError::CorruptRow(format!("observation_json: {e}")))?;
+                    Ok(Some(obs))
+                }
+                None => Ok(None),
+            }
+        })
+    }
+
+    pub fn put_source_state_cache(
+        &self,
+        cache_key: &str,
+        source_kind: &str,
+        target: &str,
+        obs: &SourceStateObservation,
+    ) -> Result<(), StorageError> {
+        let obs_json = serde_json::to_string(obs)?;
+        let conn = self.writer.lock().expect("writer mutex poisoned");
+        conn.execute(
+            "INSERT INTO inbox_source_state_cache (cache_key, source_kind, target, observation_json, fetched_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(cache_key) DO UPDATE SET
+                source_kind = excluded.source_kind,
+                target = excluded.target,
+                observation_json = excluded.observation_json,
+                fetched_at_ms = excluded.fetched_at_ms",
+            params![cache_key, source_kind, target, obs_json, obs.fetched_at_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn count_recent_inbox_model_checks(
+        &self,
+        since_ms: TimestampMs,
+    ) -> Result<u32, StorageError> {
+        self.with_reader(|conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM inbox_model_check_log WHERE checked_at_ms >= ?1",
+                params![since_ms],
+                |r| r.get(0),
+            )?;
+            Ok(count.max(0) as u32)
+        })
+    }
+
+    pub fn record_inbox_model_check(
+        &self,
+        notification_id: &str,
+        context_hash: &str,
+        verdict: &str,
+        reason: Option<&str>,
+        model_name: Option<&str>,
+        checked_at_ms: TimestampMs,
+    ) -> Result<(), StorageError> {
+        let conn = self.writer.lock().expect("writer mutex poisoned");
+        conn.execute(
+            "INSERT INTO inbox_model_check_log
+                (notification_id, context_hash, verdict, reason, model_name, checked_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                notification_id,
+                context_hash,
+                verdict,
+                reason,
+                model_name,
+                checked_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn get_notification(
         &self,
         notification_id: NotificationId,
@@ -1465,8 +1725,9 @@ impl Storage {
         })
     }
 
-    /// Lists notifications filtered by triage state (accounting for expired snoozes at `now_ms`)
-    /// ordered most-recently-seen first, together with global `NotificationCounts`.
+    /// Lists notifications filtered by triage state (accounting for expired snoozes and
+    /// auto-cleared expiry state at `now_ms`) ordered most-recently-seen first, together with
+    /// global `NotificationCounts`.
     pub fn list_notifications_filtered(
         &self,
         filter: NotificationFilterState,
@@ -1474,6 +1735,16 @@ impl Storage {
         now_ms: TimestampMs,
     ) -> Result<(Vec<NotificationRecord>, NotificationCounts), StorageError> {
         self.with_reader(|conn| {
+            let auto_cleared_map: HashMap<String, i64> = {
+                let mut stmt = conn.prepare(
+                    "SELECT notification_id, COALESCE(cleared_at_ms, updated_at_ms)
+                     FROM inbox_expiry_state
+                     WHERE auto_cleared = 1",
+                )?;
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+                    .collect::<Result<HashMap<_, _>, _>>()?
+            };
+
             let sql = format!(
                 "{NOTIFICATION_SELECT_SQL}
                  ORDER BY COALESCE(last_seen_at, '') DESC, created_at_ms DESC, notification_id DESC"
@@ -1484,25 +1755,41 @@ impl Storage {
                 .collect::<Result<Vec<_>, _>>()?;
 
             let mut counts = NotificationCounts::default();
-            let mut filtered = Vec::new();
+            let mut filtered: Vec<(i64, NotificationRecord)> = Vec::new();
             let cap = limit.clamp(1, 500);
 
             for raw in rows {
                 let rec = decode_notification_row(raw)?;
-                let eff_active = is_notification_effectively_active(
-                    rec.triage_state,
-                    rec.snoozed_until.as_deref(),
-                    now_ms,
-                );
-                let is_active_snooze =
-                    rec.triage_state == NotificationTriageState::Snoozed && !eff_active;
+                let nid = rec.notification_id.to_string();
                 let is_dismissed = rec.triage_state == NotificationTriageState::Dismissed;
                 let is_resolved_bucket = matches!(
                     rec.triage_state,
                     NotificationTriageState::Resolved | NotificationTriageState::Dismissed
                 );
+                let cleared_at = if !is_resolved_bucket {
+                    auto_cleared_map.get(&nid).copied()
+                } else {
+                    None
+                };
+                let is_auto_cleared = cleared_at.is_some();
 
-                if eff_active {
+                let eff_active = !is_auto_cleared
+                    && is_notification_effectively_active(
+                        rec.triage_state,
+                        rec.snoozed_until.as_deref(),
+                        now_ms,
+                    );
+                let is_active_snooze = !is_auto_cleared
+                    && rec.triage_state == NotificationTriageState::Snoozed
+                    && !is_notification_effectively_active(
+                        rec.triage_state,
+                        rec.snoozed_until.as_deref(),
+                        now_ms,
+                    );
+
+                if is_auto_cleared {
+                    counts.auto_cleared += 1;
+                } else if eff_active {
                     counts.active += 1;
                 } else if is_active_snooze {
                     counts.snoozed += 1;
@@ -1518,13 +1805,18 @@ impl Storage {
                     NotificationFilterState::Snoozed => is_active_snooze,
                     NotificationFilterState::Resolved => is_resolved_bucket,
                     NotificationFilterState::Dismissed => is_dismissed,
+                    NotificationFilterState::AutoCleared => is_auto_cleared,
                     NotificationFilterState::All => true,
                 };
-                if matches && filtered.len() < cap {
-                    filtered.push(rec);
+                if matches {
+                    filtered.push((cleared_at.unwrap_or(rec.created_at_ms), rec));
                 }
             }
-            Ok((filtered, counts))
+            if filter == NotificationFilterState::AutoCleared {
+                filtered.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+            }
+            let out = filtered.into_iter().take(cap).map(|(_, r)| r).collect();
+            Ok((out, counts))
         })
     }
 
@@ -4548,6 +4840,21 @@ fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
             [],
         )?;
     }
+    let has_v13: bool = conn
+        .query_row(
+            "SELECT 1 FROM schema_migrations WHERE version = 13",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if !has_v13 {
+        conn.execute_batch(INBOX_EXPIRY_SCHEMA_SQL)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (13, 0)",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -7109,7 +7416,7 @@ mod tests {
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
-            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
         }
 
         // 2. Existing DB stuck at version 5 upgrades cleanly through versions 6 and 7.
@@ -7148,7 +7455,7 @@ mod tests {
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
-            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
 
             // Idempotent re-run of run_migrations + SQL batch succeeds cleanly.
             run_migrations(&conn).unwrap();
@@ -7338,7 +7645,7 @@ mod tests {
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
-            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
         }
 
         // 2. Existing v7 DB with legacy notifications upgrades cleanly and backfills targets & last_seen_at.
@@ -7735,3 +8042,105 @@ fn read_followup_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DecisionFollowup
 
 /// Cached read-only GitHub PR state: (state, merged, head_sha, fetched_at_ms).
 pub type GithubPrStateCacheRow = (String, bool, Option<String>, i64);
+
+struct RawInboxExpiryRow {
+    notification_id: String,
+    conditions_json: String,
+    conditions_source: String,
+    inferred_from_hash: Option<String>,
+    outcome: String,
+    evaluations_json: String,
+    auto_cleared: i64,
+    clear_reason: Option<String>,
+    cleared_at_ms: Option<i64>,
+    undone_at_ms: Option<i64>,
+    undo_state_fingerprint: Option<String>,
+    undo_suppressed_until_ms: Option<i64>,
+    dropped_references_json: String,
+    partial_resolution_note: Option<String>,
+    changed_sources_json: String,
+    refreshed_for_change_hash: Option<String>,
+    stale_on_answer_reason: Option<String>,
+    stale_on_answer_at_ms: Option<i64>,
+    last_model_check_at_ms: Option<i64>,
+    last_model_check_context_hash: Option<String>,
+    last_model_check_verdict: Option<String>,
+    last_model_check_reason: Option<String>,
+    last_evaluated_at_ms: Option<i64>,
+    updated_at_ms: i64,
+}
+
+fn read_inbox_expiry_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawInboxExpiryRow> {
+    Ok(RawInboxExpiryRow {
+        notification_id: r.get(0)?,
+        conditions_json: r.get(1)?,
+        conditions_source: r.get(2)?,
+        inferred_from_hash: r.get(3)?,
+        outcome: r.get(4)?,
+        evaluations_json: r.get(5)?,
+        auto_cleared: r.get(6)?,
+        clear_reason: r.get(7)?,
+        cleared_at_ms: r.get(8)?,
+        undone_at_ms: r.get(9)?,
+        undo_state_fingerprint: r.get(10)?,
+        undo_suppressed_until_ms: r.get(11)?,
+        dropped_references_json: r.get(12)?,
+        partial_resolution_note: r.get(13)?,
+        changed_sources_json: r.get(14)?,
+        refreshed_for_change_hash: r.get(15)?,
+        stale_on_answer_reason: r.get(16)?,
+        stale_on_answer_at_ms: r.get(17)?,
+        last_model_check_at_ms: r.get(18)?,
+        last_model_check_context_hash: r.get(19)?,
+        last_model_check_verdict: r.get(20)?,
+        last_model_check_reason: r.get(21)?,
+        last_evaluated_at_ms: r.get(22)?,
+        updated_at_ms: r.get(23)?,
+    })
+}
+
+fn decode_inbox_expiry_row(raw: RawInboxExpiryRow) -> Result<InboxExpiryRecord, StorageError> {
+    let conditions: Vec<ValidityCondition> = serde_json::from_str(&raw.conditions_json)
+        .map_err(|e| StorageError::CorruptRow(format!("conditions_json: {e}")))?;
+    let conditions_source = match raw.conditions_source.as_str() {
+        "explicit" => ConditionOrigin::Explicit,
+        _ => ConditionOrigin::Inferred,
+    };
+    let outcome = InboxExpiryOutcome::from_str(&raw.outcome)
+        .map_err(|e| StorageError::CorruptRow(format!("outcome: {e}")))?;
+    let evaluations: Vec<ConditionEvaluationResult> =
+        serde_json::from_str(&raw.evaluations_json)
+            .map_err(|e| StorageError::CorruptRow(format!("evaluations_json: {e}")))?;
+    let dropped_references: Vec<DroppedReferenceRecord> =
+        serde_json::from_str(&raw.dropped_references_json)
+            .map_err(|e| StorageError::CorruptRow(format!("dropped_references_json: {e}")))?;
+    let changed_sources: Vec<ChangedSourceRecord> = serde_json::from_str(&raw.changed_sources_json)
+        .map_err(|e| StorageError::CorruptRow(format!("changed_sources_json: {e}")))?;
+
+    Ok(InboxExpiryRecord {
+        notification_id: raw.notification_id,
+        conditions,
+        conditions_source,
+        inferred_from_hash: raw.inferred_from_hash,
+        outcome,
+        evaluations,
+        auto_cleared: raw.auto_cleared != 0,
+        clear_reason: raw.clear_reason,
+        cleared_at_ms: raw.cleared_at_ms,
+        undone_at_ms: raw.undone_at_ms,
+        undo_state_fingerprint: raw.undo_state_fingerprint,
+        undo_suppressed_until_ms: raw.undo_suppressed_until_ms,
+        dropped_references,
+        partial_resolution_note: raw.partial_resolution_note,
+        changed_sources,
+        refreshed_for_change_hash: raw.refreshed_for_change_hash,
+        stale_on_answer_reason: raw.stale_on_answer_reason,
+        stale_on_answer_at_ms: raw.stale_on_answer_at_ms,
+        last_model_check_at_ms: raw.last_model_check_at_ms,
+        last_model_check_context_hash: raw.last_model_check_context_hash,
+        last_model_check_verdict: raw.last_model_check_verdict,
+        last_model_check_reason: raw.last_model_check_reason,
+        last_evaluated_at_ms: raw.last_evaluated_at_ms,
+        updated_at_ms: raw.updated_at_ms,
+    })
+}

@@ -1,3 +1,4 @@
+use crate::inbox_expiry::{AnswerRecheckOutcome, lookup_refreshed_options};
 use crate::quartermaster::QuartermasterError;
 use crate::{AppState, RuntimeHandle, api_error, runtime};
 use axum::Json;
@@ -8,8 +9,9 @@ use meridian_kernel::{
     DECISION_OPTIONS_SYSTEM_PROMPT, MAX_QM_ANSWER_TEXT_CHARS, NotificationRecord,
     QuartermasterAction, QuartermasterDecisionAnswerRequest, QuartermasterDecisionListRequest,
     QuartermasterNoteRequest, QuartermasterTaskRequest, apply_derived_options,
-    build_decision_options_prompt, build_fallback_decision_payload, format_needs_me_answer_note,
-    format_qm_decision_answer, parse_helium_derived_options, parse_quartermaster_decision_row,
+    apply_expiry_to_decision_card, build_decision_options_prompt, build_fallback_decision_payload,
+    compute_changed_state_hash, format_needs_me_answer_note, format_qm_decision_answer,
+    parse_helium_derived_options, parse_quartermaster_decision_row,
     parse_quartermaster_task_decision, validate_decision_id, validate_task_id,
 };
 use meridian_storage::{
@@ -17,8 +19,8 @@ use meridian_storage::{
 };
 use meridian_types::{
     DecisionCardPayload, DecisionChoice, DecisionDeliveryMode, DecisionDeliveryRecord,
-    DecisionDeliveryStatus, HarnessKind, NotificationId, NotificationTriageState, SecretScrubber,
-    ThreadId, TimestampMs, TurnId, WatchId, WatchKind, derive_notification_target,
+    DecisionDeliveryStatus, HarnessKind, InboxExpiryView, NotificationId, NotificationTriageState,
+    SecretScrubber, ThreadId, TimestampMs, TurnId, WatchId, WatchKind, derive_notification_target,
     is_notification_effectively_active, is_snooze_expired,
 };
 use serde::Deserialize;
@@ -220,18 +222,18 @@ pub async fn enrich_notifications_list(
 
         join_set.spawn(async move {
             let _permit = sem_clone.acquire_owned().await.ok();
-            let payload = build_decision_payload_for_notification(
+            let (payload, expiry) = build_decision_and_expiry_for_notification(
                 &rt, &rec_clone, delivery, now_ms, allow_live,
             )
             .await;
-            (idx, payload)
+            (idx, payload, expiry)
         });
     }
 
-    let mut payloads: Vec<Option<DecisionCardPayload>> = vec![None; items.len()];
-    while let Some(Ok((idx, payload))) = join_set.join_next().await {
+    let mut payloads: Vec<Option<(DecisionCardPayload, InboxExpiryView)>> = vec![None; items.len()];
+    while let Some(Ok((idx, payload, expiry))) = join_set.join_next().await {
         if idx < payloads.len() {
-            payloads[idx] = Some(payload);
+            payloads[idx] = Some((payload, expiry));
         }
     }
 
@@ -239,16 +241,52 @@ pub async fn enrich_notifications_list(
         .iter()
         .enumerate()
         .map(|(idx, rec)| {
-            let decision = payloads[idx].as_ref();
+            let pair = payloads[idx].as_ref();
             serialize_enriched_notification(
                 rec,
                 active_watch_ids,
                 active_watch_targets,
                 now_ms,
-                decision,
+                pair.map(|(d, _)| d),
+                pair.map(|(_, e)| e),
             )
         })
         .collect()
+}
+
+/// Non-blocking cache-only enrichment for a list of notifications (used for auto-cleared items
+/// so rendering the collapsed auto-cleared section never triggers live external lookups).
+pub async fn enrich_notifications_list_cached(
+    runtime: &RuntimeHandle,
+    items: &[NotificationRecord],
+    active_watch_ids: &HashSet<String>,
+    active_watch_targets: &HashSet<(String, String)>,
+    now_ms: TimestampMs,
+) -> Vec<Value> {
+    let ids: Vec<NotificationId> = items.iter().map(|r| r.notification_id).collect();
+    let deliveries = runtime
+        .storage()
+        .list_notification_deliveries(&ids)
+        .unwrap_or_default();
+
+    let mut out = Vec::with_capacity(items.len());
+    for rec in items {
+        let delivery = deliveries
+            .get(&rec.notification_id)
+            .cloned()
+            .or_else(|| extract_delivery_from_metadata(&rec.metadata_json));
+        let (payload, expiry) =
+            build_decision_and_expiry_for_notification(runtime, rec, delivery, now_ms, false).await;
+        out.push(serialize_enriched_notification(
+            rec,
+            active_watch_ids,
+            active_watch_targets,
+            now_ms,
+            Some(&payload),
+            Some(&expiry),
+        ));
+    }
+    out
 }
 
 /// Fast, non-blocking enrichment for single-notification API responses (`/triage`, `/unwatch`,
@@ -266,14 +304,15 @@ pub async fn enrich_single_notification_cached(
         .ok()
         .flatten()
         .or_else(|| extract_delivery_from_metadata(&rec.metadata_json));
-    let payload =
-        build_decision_payload_for_notification(runtime, rec, delivery, now_ms, false).await;
+    let (payload, expiry) =
+        build_decision_and_expiry_for_notification(runtime, rec, delivery, now_ms, false).await;
     serialize_enriched_notification(
         rec,
         active_watch_ids,
         active_watch_targets,
         now_ms,
         Some(&payload),
+        Some(&expiry),
     )
 }
 
@@ -283,6 +322,7 @@ pub fn serialize_enriched_notification(
     active_watch_targets: &HashSet<(String, String)>,
     now_ms: TimestampMs,
     decision: Option<&DecisionCardPayload>,
+    expiry: Option<&InboxExpiryView>,
 ) -> Value {
     let watch_active = rec
         .watch_id
@@ -313,8 +353,44 @@ pub fn serialize_enriched_notification(
         {
             obj.insert("decision".into(), dec_val);
         }
+        if let Some(exp) = expiry
+            && let Ok(exp_val) = serde_json::to_value(exp)
+        {
+            obj.insert("expiry".into(), exp_val);
+        }
     }
     val
+}
+
+async fn build_decision_and_expiry_for_notification(
+    runtime: &RuntimeHandle,
+    rec: &NotificationRecord,
+    delivery: Option<DecisionDeliveryRecord>,
+    now_ms: TimestampMs,
+    allow_live_fetch: bool,
+) -> (DecisionCardPayload, InboxExpiryView) {
+    let mut payload =
+        build_decision_payload_for_notification(runtime, rec, delivery, now_ms, allow_live_fetch)
+            .await;
+    let expiry_rec = runtime.inbox_expiry().ensure_conditions_for_notification(
+        runtime,
+        rec,
+        Some(&payload),
+        None,
+        now_ms,
+    );
+    let refreshed = lookup_refreshed_options(runtime, &payload, &expiry_rec);
+    let options_refreshed =
+        apply_expiry_to_decision_card(&mut payload, &expiry_rec, refreshed.as_ref());
+    if !expiry_rec.changed_sources.is_empty() && !options_refreshed {
+        let refreshed_hash =
+            compute_changed_state_hash(&payload.content_hash, &expiry_rec.changed_sources);
+        if runtime.decision_derivations().is_in_flight(&refreshed_hash) {
+            payload.deriving_options = true;
+        }
+    }
+    let view = expiry_rec.to_view(options_refreshed);
+    (payload, view)
 }
 
 async fn build_decision_payload_for_notification(
@@ -777,8 +853,12 @@ pub async fn post_answer_notification(
         .flatten()
         .or_else(|| extract_delivery_from_metadata(&notif.metadata_json));
 
+    let already_delivered_previously = existing_delivery
+        .as_ref()
+        .is_some_and(|d| d.status == DecisionDeliveryStatus::Delivered);
+
     // Resolve the current decision card (live read-only lookup if QM cache is missing/stale).
-    let card = build_decision_payload_for_notification(
+    let mut card = build_decision_payload_for_notification(
         &state.runtime,
         &notif,
         existing_delivery,
@@ -786,6 +866,61 @@ pub async fn post_answer_notification(
         true,
     )
     .await;
+
+    // Recheck validity conditions (fresh or cached within short bound) BEFORE recording or
+    // dispatching any new answer. Already-delivered replays stay idempotent without re-checking.
+    if !already_delivered_previously {
+        match state
+            .runtime
+            .inbox_expiry()
+            .recheck_for_answer(
+                &state.runtime,
+                &notif,
+                &card,
+                option_id.as_deref(),
+                req.expected_content_hash.as_deref(),
+                now_ms,
+            )
+            .await
+        {
+            AnswerRecheckOutcome::Stale {
+                stale_outcome,
+                reason,
+                ..
+            } => {
+                let counts = storage
+                    .get_notification_counts(runtime::now_ms())
+                    .unwrap_or_default();
+                let (active_ids, active_targets) =
+                    storage.active_watch_lookup().unwrap_or_default();
+                let enriched = enrich_single_notification_cached(
+                    &state.runtime,
+                    &notif,
+                    &active_ids,
+                    &active_targets,
+                    runtime::now_ms(),
+                )
+                .await;
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "ok": false,
+                        "stale": true,
+                        "stale_outcome": stale_outcome,
+                        "stale_reason": reason,
+                        "error": format!("Answer not delivered: {reason}"),
+                        "notification": enriched,
+                        "counts": counts,
+                    })),
+                )
+                    .into_response();
+            }
+            AnswerRecheckOutcome::Valid { record } => {
+                let refreshed = lookup_refreshed_options(&state.runtime, &card, &record);
+                let _ = apply_expiry_to_decision_card(&mut card, &record, refreshed.as_ref());
+            }
+        }
+    }
 
     if let Some(ref expected) = req.expected_content_hash
         && !expected.trim().is_empty()
@@ -799,6 +934,38 @@ pub async fn post_answer_notification(
 
     let chosen_option: Option<DecisionChoice> = if let Some(ref oid) = option_id {
         match card.options.iter().find(|o| o.id == *oid) {
+            Some(opt) if opt.disabled => {
+                let reason = opt
+                    .disabled_reason
+                    .clone()
+                    .unwrap_or_else(|| "selected option is stale and disabled".into());
+                let counts = storage
+                    .get_notification_counts(runtime::now_ms())
+                    .unwrap_or_default();
+                let (active_ids, active_targets) =
+                    storage.active_watch_lookup().unwrap_or_default();
+                let enriched = enrich_single_notification_cached(
+                    &state.runtime,
+                    &notif,
+                    &active_ids,
+                    &active_targets,
+                    runtime::now_ms(),
+                )
+                .await;
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "ok": false,
+                        "stale": true,
+                        "stale_outcome": "changed",
+                        "stale_reason": reason,
+                        "error": format!("Answer not delivered: {reason}"),
+                        "notification": enriched,
+                        "counts": counts,
+                    })),
+                )
+                    .into_response();
+            }
             Some(opt) => Some(opt.clone()),
             None => {
                 return api_error(

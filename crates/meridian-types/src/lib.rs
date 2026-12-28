@@ -6,6 +6,7 @@ pub mod context;
 pub mod dag;
 pub mod decision;
 pub mod events;
+pub mod expiry;
 pub mod fsm;
 pub mod ids;
 pub mod media;
@@ -33,13 +34,17 @@ pub use config::{
     AuthConfig, CompactionConfig, ConfigError, DEFAULT_ALLOWED_SERVERS,
     DEFAULT_AUTO_TITLE_TIMEOUT_SECS, DEFAULT_COMPACTION_LLM_TIMEOUT_SECS,
     DEFAULT_COMPACTION_MAX_INPUT_CHARS, DEFAULT_DECISION_OPTIONS_TIMEOUT_SECS,
+    DEFAULT_INBOX_EXPIRY_ANSWER_RECHECK_MAX_AGE_SECS, DEFAULT_INBOX_EXPIRY_EVAL_INTERVAL_SECS,
+    DEFAULT_INBOX_EXPIRY_LOOKUP_TIMEOUT_SECS, DEFAULT_INBOX_EXPIRY_MODEL_CHECK_MIN_INTERVAL_SECS,
+    DEFAULT_INBOX_EXPIRY_MODEL_CHECK_TIMEOUT_SECS, DEFAULT_INBOX_EXPIRY_MODEL_CHECKS_PER_HOUR,
+    DEFAULT_INBOX_EXPIRY_SOURCE_CACHE_TTL_SECS, DEFAULT_INBOX_EXPIRY_UNDO_COOLDOWN_SECS,
     DEFAULT_SYSTEM_PROMPT_MAX_BYTES, FORBIDDEN_SERVERS, HarnessConfig, HarnessExecutionMode,
-    HarnessPolicyOverride, HarnessRole, MAX_SYSTEM_PROMPT_MAX_BYTES, McpConfig, MediaConfig,
-    MediaEngineMode, MemoryConfig, MeridianConfig, ProactiveConfig, QuartermasterConfig,
-    QuartermasterWatchOverride, ResolvedAgyModelConfig, ResolvedHarnessPolicyConfig, ServerConfig,
-    SkillsConfig, SttConfig, TtsConfig, VALID_AGY_EFFORTS, WatchesConfig, WebConfig,
-    WebSearchBackend, is_forbidden_server, is_forbidden_subprocess_env_var,
-    is_harness_mcp_tool_pattern, normalize_server_name,
+    HarnessPolicyOverride, HarnessRole, InboxExpiryConfig, InboxExpiryUndoSuppressionMode,
+    MAX_SYSTEM_PROMPT_MAX_BYTES, McpConfig, MediaConfig, MediaEngineMode, MemoryConfig,
+    MeridianConfig, ProactiveConfig, QuartermasterConfig, QuartermasterWatchOverride,
+    ResolvedAgyModelConfig, ResolvedHarnessPolicyConfig, ServerConfig, SkillsConfig, SttConfig,
+    TtsConfig, VALID_AGY_EFFORTS, WatchesConfig, WebConfig, WebSearchBackend, is_forbidden_server,
+    is_forbidden_subprocess_env_var, is_harness_mcp_tool_pattern, normalize_server_name,
 };
 pub use context::{
     CasPointerStub, CompactionNode, KvCacheTelemetry, RecallCasMode, RecallCasRequest,
@@ -56,6 +61,12 @@ pub use decision::{
     DerivedDecisionOptions, RecommendationSource,
 };
 pub use events::{EventActor, EventEnvelope, EventPayload, SecurityLayer, ThreadTitleSource};
+pub use expiry::{
+    ChangedSourceRecord, ConditionEvalStatus, ConditionEvaluationResult, ConditionOrigin,
+    ConditionRole, DroppedReferenceRecord, InboxExpiryOutcome, InboxExpiryRecord, InboxExpiryView,
+    MAX_VALIDITY_CONDITIONS_PER_ITEM, SourceStateObservation, ValidityCondition,
+    ValidityConditionKind, default_resolved_states_for_source, validate_and_normalize_conditions,
+};
 pub use fsm::{ApprovalState, OutboxState, ToolState, TurnState, WorkerState};
 pub use ids::{
     ArtifactId, CadenceId, CallId, CasHash, ClaimId, CompactionId, EdgeId, EntityId, EpisodeId,

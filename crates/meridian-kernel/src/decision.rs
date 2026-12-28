@@ -391,6 +391,24 @@ pub fn build_fallback_decision_payload(
         {
             refs.push(r);
         }
+        if refs.is_empty()
+            && matches!(target_kind, Some("linear") | Some("linear_issue"))
+            && let Some(issue_key) = target_id
+            && let Some(norm) = crate::expiry::normalize_linear_issue_key(issue_key)
+        {
+            refs.push(DecisionReference {
+                label: norm,
+                url: None,
+                head_sha: None,
+                summary: blocker
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| clip_chars(s, MAX_REF_SUMMARY_CHARS)),
+                live_state: None,
+                live_head_sha: None,
+                stale_reason: None,
+            });
+        }
         parsed.references = refs;
     }
 
@@ -686,6 +704,8 @@ pub fn parse_helium_derived_options(
             detail,
             recommended: false,
             implies_external_write,
+            disabled: false,
+            disabled_reason: None,
         });
     }
 
@@ -1113,6 +1133,8 @@ fn parse_structured_decision_prose(raw: &str) -> ParsedProse {
             detail,
             recommended: false,
             implies_external_write,
+            disabled: false,
+            disabled_reason: None,
         });
     }
 
@@ -1491,6 +1513,42 @@ fn parse_reference_line(bullet: &str) -> Option<DecisionReference> {
         return build_github_pr_reference(cleaned_tok, head_sha, summary.as_deref());
     }
 
+    // 3. Linear issue URL: https://linear.app/<workspace>/issue/<KEY>...
+    if let Some(url_start) = bullet.find("https://linear.app/") {
+        let after_start = &bullet[url_start..];
+        let url_end = after_start
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | ',' | ';'))
+            .unwrap_or(after_start.len());
+        let url = &after_start[..url_end];
+        let rest = after_start[url_end..].trim();
+        let label = crate::expiry::parse_linear_issue_url(url)?;
+        let summary = extract_inline_ref_summary(rest);
+        return Some(DecisionReference {
+            label,
+            url: Some(url.to_string()),
+            head_sha: None,
+            summary,
+            live_state: None,
+            live_head_sha: None,
+            stale_reason: None,
+        });
+    }
+
+    // 4. Shorthand Linear issue key (e.g. ENG-123 — summary)
+    if let Some(key) = crate::expiry::normalize_linear_issue_key(cleaned_tok) {
+        let rest = bullet[first_tok.len()..].trim();
+        let summary = extract_inline_ref_summary(rest);
+        return Some(DecisionReference {
+            label: key,
+            url: None,
+            head_sha: None,
+            summary,
+            live_state: None,
+            live_head_sha: None,
+            stale_reason: None,
+        });
+    }
+
     None
 }
 
@@ -1509,6 +1567,22 @@ fn extract_references_from_text(text: &str) -> Vec<DecisionReference> {
                 .any(|existing: &DecisionReference| existing.label == r.label)
         {
             refs.push(r);
+        }
+    }
+    for (key, url) in crate::expiry::extract_linear_references_from_text(text) {
+        if !refs
+            .iter()
+            .any(|existing: &DecisionReference| existing.label.eq_ignore_ascii_case(&key))
+        {
+            refs.push(DecisionReference {
+                label: key,
+                url,
+                head_sha: None,
+                summary: None,
+                live_state: None,
+                live_head_sha: None,
+                stale_reason: None,
+            });
         }
     }
     refs
@@ -1934,6 +2008,8 @@ mod tests {
             detail: None,
             recommended: true,
             implies_external_write: false,
+            disabled: false,
+            disabled_reason: None,
         };
         let note1 = format_needs_me_answer_note(
             "Which action should be taken for acme/backend#19546?",
