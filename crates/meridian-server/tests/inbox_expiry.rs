@@ -2151,3 +2151,150 @@ async fn linear_lookup_works_against_live_mcp_mux_retrieve_entities_shape() {
     rt.shutdown().await;
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn persisted_inferred_conditions_are_recomputed_for_pr_review_with_incidental_linear_key() {
+    let dir = tempdir().unwrap();
+    let cfg = base_cfg(dir.path());
+    let helium = RecordingHeliumHarness::new(r#"{"verdict":"resolved","reason":"unused"}"#);
+    let (rt, app) = spawn_with_helium(cfg, helium.clone());
+
+    let gh_mock = MockSourceAdapter::new("github_pr");
+    let now = runtime::now_ms();
+    for slug in ["Oscilar/backend#19551", "Oscilar/backend#19529"] {
+        gh_mock.set_obs(
+            slug,
+            SourceStateObservation {
+                normalized_state: "approved".into(),
+                satisfied_states: vec!["approved".into()],
+                raw_state: Some("open".into()),
+                head_sha: None,
+                review_decision: Some("APPROVED".into()),
+                fetched_at_ms: now,
+                detail: None,
+            },
+        );
+    }
+    rt.inbox_expiry()
+        .registry()
+        .register(Arc::new(gh_mock.clone()));
+    let linear_mock = MockSourceAdapter::new("linear_issue");
+    linear_mock.set_obs(
+        "INF-2559",
+        SourceStateObservation {
+            normalized_state: "in_review".into(),
+            satisfied_states: vec![],
+            raw_state: Some("In Review".into()),
+            head_sha: None,
+            review_decision: None,
+            fetched_at_ms: now,
+            detail: None,
+        },
+    );
+    rt.inbox_expiry()
+        .registry()
+        .register(Arc::new(linear_mock.clone()));
+
+    let card: meridian_types::DecisionCardPayload = serde_json::from_value(json!({
+        "question": "How should we disposition backend#19551 and backend#19529?",
+        "context_title": "PR review escalation (#team-infra-internal): backend#19551, backend#19529",
+        "references": [
+            {"label": "Oscilar/backend#19551", "url": "https://github.com/Oscilar/backend/pull/19551"},
+            {"label": "Oscilar/backend#19529", "url": "https://github.com/Oscilar/backend/pull/19529"}
+        ],
+        "options": [
+            {"id": "1", "number": 1, "label": "Approve listed clean high-risk PR(s) at exact head", "full_text": "Approve listed clean high-risk PR(s) at exact head", "recommended": false, "implies_external_write": true},
+            {"id": "3", "number": 3, "label": "Skip and close", "full_text": "Skip and close", "recommended": true, "implies_external_write": false}
+        ],
+        "details": "1. Oscilar/backend#19551 — https://github.com/Oscilar/backend/pull/19551\n   - Title: INF-2559: give each flagged DSA customer's Feldera namespace a KMS key of its own\n2. Oscilar/backend#19529 — https://github.com/Oscilar/backend/pull/19529\n  Reason: verify #19528 was applied before merge.",
+        "delivery_mode": "qm_task_note",
+        "delivery_effect": "Records your answer",
+        "delivery_target": "t-review9",
+        "content_hash": "cardhash1",
+        "deriving_options": false
+    }))
+    .unwrap();
+    rt.storage()
+        .upsert_decision_context_cache("quartermaster:t-review9", "quartermaster", &card, now, now)
+        .unwrap();
+
+    rt
+        .emit_notification_with_meta(
+            NotificationUrgency::P1Action,
+            "watch:catchup",
+            "Needs Attention: t-review9",
+            "Quartermaster task t-review9 (PR review escalation (#team-infra-internal): backend#19551, backend#19529) needs your attention",
+            Some("/inbox".into()),
+            "watch:quartermaster:t-review9:needs_attention",
+            false,
+            now,
+            NotificationMeta {
+                target_key: Some("quartermaster:t-review9".into()),
+                target_kind: Some("quartermaster".into()),
+                target_id: Some("t-review9".into()),
+                watch_id: None,
+                metadata_json: Some(r#"{"state_key":"needs_attention","target_title":"PR review escalation (#team-infra-internal): backend#19551, backend#19529"}"#.into()),
+                initial_triage_state: None,
+                validity_conditions: None,
+            },
+        )
+        .await;
+    let nid: String = {
+        let conn = Connection::open(dir.path().join("meridian.db")).unwrap();
+        conn.query_row(
+            "SELECT notification_id FROM notifications_log WHERE dedup_key = 'watch:quartermaster:t-review9:needs_attention'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+
+    // Simulate a row persisted by the previous inference rule: the incidental Linear key
+    // INF-2559 was stored as a reference condition, leaving the item partially resolved.
+    let old_conditions = json!([
+        {"id":"inferred:quartermaster_task:t-review9","role":"item_owner","origin":"inferred","kind":"source_state","source":"quartermaster_task","target":"t-review9","resolved_when":["closed","not_needs_me"],"label":"t-review9"},
+        {"id":"inferred:github_pr:Oscilar/backend#19551","role":"reference","origin":"inferred","kind":"source_state","source":"github_pr","target":"Oscilar/backend#19551","resolved_when":["merged","closed","approved"],"label":"Oscilar/backend#19551"},
+        {"id":"inferred:github_pr:Oscilar/backend#19529","role":"reference","origin":"inferred","kind":"source_state","source":"github_pr","target":"Oscilar/backend#19529","resolved_when":["merged","closed","approved"],"label":"Oscilar/backend#19529"},
+        {"id":"inferred:linear_issue:INF-2559","role":"reference","origin":"inferred","kind":"source_state","source":"linear_issue","target":"INF-2559","resolved_when":["done","canceled"],"label":"INF-2559"}
+    ]);
+    {
+        let conn = Connection::open(dir.path().join("meridian.db")).unwrap();
+        conn.execute(
+            "INSERT INTO inbox_expiry_state (notification_id, conditions_json, conditions_source, inferred_from_hash, outcome, evaluations_json, auto_cleared, dropped_references_json, changed_sources_json, updated_at_ms)
+             VALUES (?1, ?2, 'inferred', 'legacyhash000000', 'partially_resolved', '[]', 0, '[]', '[]', ?3)
+             ON CONFLICT(notification_id) DO UPDATE SET conditions_json = excluded.conditions_json, conditions_source = 'inferred', inferred_from_hash = 'legacyhash000000'",
+            params![nid, old_conditions.to_string(), now],
+        )
+        .unwrap();
+    }
+
+    let report = rt.evaluate_inbox_expiry_once(now + 1_000).await;
+    assert_eq!(
+        report.auto_cleared, 1,
+        "recomputed conditions should clear the review escalation"
+    );
+    let row = rt.storage().get_inbox_expiry_state(&nid).unwrap().unwrap();
+    let stored = serde_json::to_value(&row.conditions).unwrap().to_string();
+    assert!(
+        !stored.contains("INF-2559"),
+        "incidental Linear condition must be dropped: {stored}"
+    );
+    assert!(row.auto_cleared);
+
+    let list = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/notifications?state=active")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(list["counts"]["active"], 0);
+    assert_eq!(helium.call_count(), 0);
+
+    rt.shutdown().await;
+}

@@ -24,15 +24,15 @@ use crate::{RuntimeHandle, runtime};
 use async_trait::async_trait;
 use meridian_kernel::{
     DECISION_OPTIONS_SYSTEM_PROMPT, ExpiryModelVerdict, INBOX_EXPIRY_MODEL_CHECK_SYSTEM_PROMPT,
-    NotificationRecord, QuartermasterAction, QuartermasterDecisionListRequest,
-    QuartermasterTaskRequest, aggregate_condition_evaluations, apply_expiry_to_decision_card,
-    build_changed_head_refresh_prompt, build_expiry_model_check_prompt,
-    build_fallback_decision_payload, canonical_github_pr_slug, compute_changed_state_hash,
-    compute_eval_fingerprint, evaluate_condition_against_observation, evaluate_deadline_condition,
-    extract_explicit_conditions_from_metadata, infer_validity_conditions,
-    normalize_linear_issue_key, parse_expiry_model_check_response, parse_helium_derived_options,
-    parse_quartermaster_task_decision, should_suppress_auto_clear, validate_decision_id,
-    validate_task_id,
+    INFERENCE_RULE_VERSION, NotificationRecord, QuartermasterAction,
+    QuartermasterDecisionListRequest, QuartermasterTaskRequest, aggregate_condition_evaluations,
+    apply_expiry_to_decision_card, build_changed_head_refresh_prompt,
+    build_expiry_model_check_prompt, build_fallback_decision_payload, canonical_github_pr_slug,
+    compute_changed_state_hash, compute_eval_fingerprint, evaluate_condition_against_observation,
+    evaluate_deadline_condition, extract_explicit_conditions_from_metadata,
+    infer_validity_conditions, normalize_linear_issue_key, parse_expiry_model_check_response,
+    parse_helium_derived_options, parse_quartermaster_task_decision, should_suppress_auto_clear,
+    validate_decision_id, validate_task_id,
 };
 use meridian_mcp::{McpMuxClient, classify_tool_capability};
 use meridian_types::{
@@ -1011,6 +1011,22 @@ impl InboxExpiryService {
                 return row;
             }
             let inferred = infer_validity_conditions(notif, card);
+            // If the operator undid an auto-clear and nothing about the sources changed since,
+            // recomputing inferred conditions must not lift that suppression by itself.
+            if row.undone_at_ms.is_some() {
+                let old_fp = compute_eval_fingerprint(&row.conditions, &row.evaluations);
+                if row.undo_state_fingerprint.as_deref() == Some(old_fp.as_str()) {
+                    let kept: HashSet<String> = inferred.iter().map(|c| c.id.clone()).collect();
+                    let projected_evals: Vec<ConditionEvaluationResult> = row
+                        .evaluations
+                        .iter()
+                        .filter(|e| kept.contains(&e.condition_id))
+                        .cloned()
+                        .collect();
+                    row.undo_state_fingerprint =
+                        Some(compute_eval_fingerprint(&inferred, &projected_evals));
+                }
+            }
             row.conditions = inferred;
             row.conditions_source = ConditionOrigin::Inferred;
             row.inferred_from_hash = Some(notif_hash);
@@ -1890,7 +1906,8 @@ fn load_cached_card_for_notification(
 
 fn compute_inference_source_hash(notif: &NotificationRecord, card_hash: &str) -> String {
     let raw = format!(
-        "{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
+        "{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
+        INFERENCE_RULE_VERSION,
         notif.title,
         notif.body,
         notif.target_kind.as_deref().unwrap_or(""),

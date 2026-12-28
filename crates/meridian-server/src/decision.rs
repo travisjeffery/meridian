@@ -10,8 +10,8 @@ use meridian_kernel::{
     QuartermasterAction, QuartermasterDecisionAnswerRequest, QuartermasterDecisionListRequest,
     QuartermasterNoteRequest, QuartermasterTaskRequest, apply_derived_options,
     apply_expiry_to_decision_card, build_decision_options_prompt, build_fallback_decision_payload,
-    compute_changed_state_hash, format_needs_me_answer_note, format_qm_decision_answer,
-    parse_helium_derived_options, parse_quartermaster_decision_row,
+    compute_changed_state_hash, dropped_references_still_visible, format_needs_me_answer_note,
+    format_qm_decision_answer, parse_helium_derived_options, parse_quartermaster_decision_row,
     parse_quartermaster_task_decision, validate_decision_id, validate_task_id,
 };
 use meridian_storage::{
@@ -389,7 +389,13 @@ async fn build_decision_and_expiry_for_notification(
             payload.deriving_options = true;
         }
     }
-    let view = expiry_rec.to_view(options_refreshed);
+    let mut view = expiry_rec.to_view(options_refreshed);
+    // Partial resolution only drops finished references when at least one visible reference
+    // remains. If the dropped references are still shown, do not claim they were dropped.
+    if !view.auto_cleared && dropped_references_still_visible(&payload, &view.dropped_references) {
+        view.dropped_references.clear();
+        view.partial_resolution_note = None;
+    }
     (payload, view)
 }
 

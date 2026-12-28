@@ -114,6 +114,9 @@ pub fn infer_validity_conditions(
     let (target_kind, target_id) = resolve_target_pair(notif);
     let combined_text = build_inference_corpus(notif, card);
     let is_review_request = is_pr_review_or_approval_request(notif, card, &combined_text);
+    // Already-approved only satisfies a review/approval/disposition ask. A request to merge an
+    // already-approved PR is still open until the PR is merged or closed.
+    let asks_to_merge = decision_asks_to_merge(notif, card);
 
     // 1. Quartermaster task / decision owner condition
     match (target_kind.as_deref(), target_id.as_deref()) {
@@ -191,11 +194,12 @@ pub fn infer_validity_conditions(
         add_pr(slug, sha);
     }
 
-    let pr_resolved_when = if is_review_request {
+    let pr_resolved_when = if is_review_request && !asks_to_merge {
         vec!["merged".into(), "closed".into(), "approved".into()]
     } else {
         vec!["merged".into(), "closed".into()]
     };
+    let pr_count = pr_order.len();
     for slug in pr_order {
         let sha = pr_refs.remove(&slug).flatten();
         conditions.push(ValidityCondition {
@@ -257,6 +261,9 @@ pub fn infer_validity_conditions(
         }
     }
     for (key, _) in extract_linear_references_from_text(&combined_text) {
+        if pr_count > 0 && !linear_key_is_decision_subject(&key, notif, card, &combined_text) {
+            continue;
+        }
         add_linear(&key);
     }
 
@@ -705,6 +712,24 @@ pub fn compute_changed_state_hash(
     compute_decision_content_hash(&refs)
 }
 
+/// True when a partial-resolution drop did not actually remove the finished references from
+/// the card, because removing them would leave no visible references while the item stays open.
+pub fn dropped_references_still_visible(
+    card: &DecisionCardPayload,
+    dropped: &[DroppedReferenceRecord],
+) -> bool {
+    if dropped.is_empty() {
+        return false;
+    }
+    let dropped_targets: HashSet<String> = dropped
+        .iter()
+        .map(|d| d.target.to_ascii_lowercase())
+        .collect();
+    card.references
+        .iter()
+        .any(|r| reference_in_set(&r.label, r.url.as_deref(), &dropped_targets))
+}
+
 /// Applies persisted expiry state (partial resolution, live state annotations, changed-head
 /// stale option disabling, and optional refreshed Helium options) onto a `DecisionCardPayload`.
 /// Returns `true` if refreshed options were applied for a changed state.
@@ -995,6 +1020,180 @@ fn build_inference_corpus(
         }
     }
     parts.join("\n")
+}
+
+/// Inference rule version. Bump when inferred-condition semantics change so already-persisted
+/// inferred rows are recomputed. Explicit creator-set conditions are never recomputed.
+pub const INFERENCE_RULE_VERSION: &str = "subjects-v2";
+
+fn metadata_target_title(notif: &NotificationRecord) -> Option<String> {
+    let meta: Value = serde_json::from_str(&notif.metadata_json).ok()?;
+    meta.get("target_title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn decision_subject_text(notif: &NotificationRecord, card: Option<&DecisionCardPayload>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    parts.push(notif.title.clone());
+    if let Some(t) = metadata_target_title(notif) {
+        parts.push(t);
+    }
+    if let Some(c) = card {
+        parts.push(c.question.clone());
+        if let Some(ref ct) = c.context_title {
+            parts.push(ct.clone());
+        }
+        for r in &c.references {
+            parts.push(r.label.clone());
+            if let Some(ref u) = r.url {
+                parts.push(u.clone());
+            }
+        }
+    } else {
+        // Without a decision card, the notification body is the request itself, except lines
+        // that quote another reference's title, description, or findings.
+        for line in notif.body.lines() {
+            if !line_is_nested_reference_detail(line) {
+                parts.push(line.to_string());
+            }
+        }
+    }
+    parts.join(
+        "
+",
+    )
+}
+
+fn line_is_nested_reference_detail(line: &str) -> bool {
+    let t = line
+        .trim()
+        .trim_start_matches(['-', '*', '•'])
+        .trim()
+        .to_ascii_lowercase();
+    t.starts_with("title:")
+        || t.starts_with("pr title:")
+        || t.starts_with("description:")
+        || t.starts_with("finding")
+}
+
+fn text_mentions_linear_key(text: &str, key: &str) -> bool {
+    extract_linear_references_from_text(text)
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case(key))
+}
+
+/// A Linear key is a decision subject when the item is about that issue: it is the target,
+/// creator metadata names it, a card reference is the issue, or it appears in the decision
+/// subject (question, titles, reference labels). A key that only appears inside another
+/// reference's title, description, or findings is incidental when the decision is about PRs.
+fn linear_key_is_decision_subject(
+    key: &str,
+    notif: &NotificationRecord,
+    card: Option<&DecisionCardPayload>,
+    _combined_text: &str,
+) -> bool {
+    let (target_kind, target_id) = resolve_target_pair(notif);
+    if matches!(
+        target_kind.as_deref(),
+        Some("linear") | Some("linear_issue")
+    ) && target_id
+        .as_deref()
+        .and_then(normalize_linear_issue_key)
+        .is_some_and(|k| k.eq_ignore_ascii_case(key))
+    {
+        return true;
+    }
+    if let Ok(meta) = serde_json::from_str::<Value>(&notif.metadata_json) {
+        for field in ["linear_issue", "issue_key", "issue_id"] {
+            if meta
+                .get(field)
+                .and_then(Value::as_str)
+                .and_then(normalize_linear_issue_key)
+                .is_some_and(|k| k.eq_ignore_ascii_case(key))
+            {
+                return true;
+            }
+        }
+        if let Some(arr) = meta.get("linear_issues").and_then(Value::as_array) {
+            for item in arr {
+                if item
+                    .as_str()
+                    .and_then(normalize_linear_issue_key)
+                    .is_some_and(|k| k.eq_ignore_ascii_case(key))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(c) = card {
+        for r in &c.references {
+            if normalize_linear_issue_key(&r.label).is_some_and(|k| k.eq_ignore_ascii_case(key)) {
+                return true;
+            }
+            if r.url
+                .as_deref()
+                .and_then(parse_linear_issue_url)
+                .is_some_and(|k| k.eq_ignore_ascii_case(key))
+            {
+                return true;
+            }
+        }
+    }
+    let subject = decision_subject_text(notif, card);
+    if text_mentions_linear_key(&subject, key) {
+        return true;
+    }
+    // Not named as a subject. If the decision subject is about pull requests, treat the key as
+    // incidental to those PRs. Otherwise keep Linear inference.
+    let subject_has_pr = !extract_github_prs_from_text(&subject).is_empty()
+        || card.is_some_and(|c| {
+            c.references.iter().any(|r| {
+                canonical_github_pr_slug(&r.label).is_some()
+                    || r.url.as_deref().and_then(parse_github_pr_url).is_some()
+            })
+        });
+    !subject_has_pr
+}
+
+fn word_tokens(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_ascii_lowercase())
+        .collect()
+}
+
+/// True when the decision itself asks to merge a PR, rather than to review or approve it.
+/// Looks at the question and titles, not supporting notes, so phrases like "before merge"
+/// inside findings do not reclassify a review escalation.
+fn decision_asks_to_merge(notif: &NotificationRecord, card: Option<&DecisionCardPayload>) -> bool {
+    let mut parts = vec![notif.title.clone()];
+    if let Some(t) = metadata_target_title(notif) {
+        parts.push(t);
+    }
+    if let Some(c) = card {
+        parts.push(c.question.clone());
+        if let Some(ref ct) = c.context_title {
+            parts.push(ct.clone());
+        }
+    } else {
+        parts.push(notif.body.clone());
+    }
+    let tokens = word_tokens(&parts.join(" "));
+    let asks_merge = tokens.iter().any(|w| w == "merge" || w == "merging");
+    if !asks_merge {
+        return false;
+    }
+    let asks_review = tokens.iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "review" | "approve" | "approval" | "disposition" | "signoff"
+        )
+    });
+    !asks_review
 }
 
 fn is_pr_review_or_approval_request(
@@ -1519,6 +1718,253 @@ mod tests {
                 .unwrap()
                 .contains("acme/app#1 is already merged")
         );
+    }
+
+    fn pr_ref(label: &str) -> meridian_types::DecisionReference {
+        let (repo, num) = label.split_once('#').unwrap();
+        meridian_types::DecisionReference {
+            label: label.into(),
+            url: Some(format!("https://github.com/{repo}/pull/{num}")),
+            head_sha: None,
+            summary: None,
+            live_state: None,
+            live_head_sha: None,
+            stale_reason: None,
+        }
+    }
+
+    fn card_with(
+        question: &str,
+        context_title: &str,
+        details: &str,
+        references: Vec<meridian_types::DecisionReference>,
+    ) -> DecisionCardPayload {
+        DecisionCardPayload {
+            question: question.into(),
+            warning: None,
+            context_title: Some(context_title.into()),
+            summary: None,
+            references,
+            options: Vec::new(),
+            option_source: None,
+            recommendation_source: None,
+            recommendation_reason: None,
+            details: Some(details.into()),
+            delivery_mode: DecisionDeliveryMode::QmTaskNote,
+            delivery_effect: String::new(),
+            delivery_target: None,
+            content_hash: "hash".into(),
+            deriving_options: false,
+            already_answered_note: None,
+            last_delivery: None,
+            followup: None,
+        }
+    }
+
+    fn condition_targets(conds: &[ValidityCondition], source: &str) -> Vec<String> {
+        conds
+            .iter()
+            .filter_map(|c| match &c.kind {
+                ValidityConditionKind::SourceState {
+                    source: s, target, ..
+                } if s == source => Some(target.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn pr_resolved_when(conds: &[ValidityCondition]) -> Vec<String> {
+        conds
+            .iter()
+            .find_map(|c| match &c.kind {
+                ValidityConditionKind::SourceState {
+                    source,
+                    resolved_when,
+                    ..
+                } if source == "github_pr" => Some(resolved_when.clone()),
+                _ => None,
+            })
+            .expect("github_pr condition")
+    }
+
+    #[test]
+    fn pr_review_escalation_ignores_linear_key_inside_pr_title() {
+        // Shape of the t-miwc1n escalation: the decision is about two PRs, and INF-2559
+        // appears only in one PR's title inside the task notes.
+        let mut notif = sample_notif(
+            "Needs Attention: t-review1",
+            "Quartermaster task t-review1 (PR review escalation (#team-infra-internal): backend#19551, backend#19529) needs your attention",
+            Some("quartermaster"),
+            Some("t-review1"),
+        );
+        notif.dedup_key = "watch:quartermaster:t-review1:needs_attention".into();
+        notif.metadata_json = r#"{"state_key":"needs_attention","target_title":"PR review escalation (#team-infra-internal): backend#19551, backend#19529"}"#.into();
+        let card = card_with(
+            "How should we disposition backend#19551 and backend#19529?",
+            "PR review escalation (#team-infra-internal): backend#19551, backend#19529",
+            "- https://github.com/Oscilar/backend/pull/19551 @ fef88ba27b0cc4cb03366bb8db0546c5f631990c
+   - Title: INF-2559: give each flagged DSA customer's Feldera namespace a KMS key of its own
+   - Finding [P2]: docs disagree.
+- https://github.com/Oscilar/backend/pull/19529 @ 1f6aafc1302163912673a8f1385259f47136e73a
+  Reason: verify #19528 was applied before merge.
+QUESTION: How should we disposition backend#19551 and backend#19529?",
+            vec![
+                pr_ref("Oscilar/backend#19551"),
+                pr_ref("Oscilar/backend#19529"),
+            ],
+        );
+        let conds = infer_validity_conditions(&notif, Some(&card));
+        assert_eq!(
+            condition_targets(&conds, "github_pr"),
+            vec![
+                "Oscilar/backend#19551".to_string(),
+                "Oscilar/backend#19529".to_string()
+            ]
+        );
+        assert!(
+            condition_targets(&conds, "linear_issue").is_empty(),
+            "Linear key quoted in a PR title must not become a validity condition: {conds:?}"
+        );
+        assert_eq!(
+            pr_resolved_when(&conds),
+            vec![
+                "merged".to_string(),
+                "closed".to_string(),
+                "approved".to_string()
+            ]
+        );
+
+        // Both PRs approved -> the review escalation is fully resolved even though the
+        // owning Quartermaster task is still needs_me.
+        let evals: Vec<ConditionEvaluationResult> = conds
+            .iter()
+            .map(|c| {
+                let ValidityConditionKind::SourceState { source, target, .. } = &c.kind else {
+                    unreachable!()
+                };
+                let approved = source == "github_pr";
+                ConditionEvaluationResult {
+                    condition_id: c.id.clone(),
+                    status: if approved {
+                        ConditionEvalStatus::Resolved
+                    } else {
+                        ConditionEvalStatus::Active
+                    },
+                    source: Some(source.clone()),
+                    target: Some(target.clone()),
+                    live_state: Some(if approved { "approved" } else { "needs_me" }.into()),
+                    live_head_sha: None,
+                    reason: approved.then(|| format!("{target} is already approved")),
+                    evaluated_at_ms: 10,
+                }
+            })
+            .collect();
+        let agg = aggregate_condition_evaluations(&conds, &evals, 10);
+        assert!(agg.should_auto_clear);
+    }
+
+    #[test]
+    fn linear_subject_item_still_gets_linear_condition() {
+        let mut notif = sample_notif(
+            "Needs Attention: t-linear1",
+            "Quartermaster task t-linear1 needs your attention",
+            Some("quartermaster"),
+            Some("t-linear1"),
+        );
+        notif.metadata_json =
+            r#"{"state_key":"needs_attention","target_title":"Decide ENG-42 rollout"}"#.into();
+        let card = card_with(
+            "Should ENG-42 be closed now that the fix landed in acme/app#77?",
+            "Decide ENG-42 rollout",
+            "ENG-42 tracks the rollout. Related PR: https://github.com/acme/app/pull/77",
+            vec![pr_ref("acme/app#77")],
+        );
+        let conds = infer_validity_conditions(&notif, Some(&card));
+        assert_eq!(
+            condition_targets(&conds, "linear_issue"),
+            vec!["ENG-42".to_string()]
+        );
+
+        // A Linear issue that is itself a card reference stays a subject even when PRs exist.
+        let mut card_ref = card.clone();
+        card_ref.question = "Which follow-up should happen next?".into();
+        card_ref.context_title = Some("Follow-up".into());
+        notif.metadata_json = r#"{"state_key":"needs_attention"}"#.into();
+        card_ref.references.push(meridian_types::DecisionReference {
+            label: "ENG-42".into(),
+            url: Some("https://linear.app/acme/issue/ENG-42/rollout".into()),
+            head_sha: None,
+            summary: None,
+            live_state: None,
+            live_head_sha: None,
+            stale_reason: None,
+        });
+        let conds = infer_validity_conditions(&notif, Some(&card_ref));
+        assert_eq!(
+            condition_targets(&conds, "linear_issue"),
+            vec!["ENG-42".to_string()]
+        );
+
+        // Without PRs, a Linear key mentioned only in the notes is still inferred.
+        let plain = sample_notif(
+            "Follow up",
+            "Please check whether ENG-77 is finished.",
+            None,
+            None,
+        );
+        let conds = infer_validity_conditions(&plain, None);
+        assert_eq!(
+            condition_targets(&conds, "linear_issue"),
+            vec!["ENG-77".to_string()]
+        );
+    }
+
+    #[test]
+    fn merge_request_is_not_resolved_by_approval_alone() {
+        let merge = sample_notif(
+            "Merge approved PR",
+            "Please merge https://github.com/acme/app/pull/88 now that it is approved",
+            Some("github_pr"),
+            Some("acme/app#88"),
+        );
+        let conds = infer_validity_conditions(&merge, None);
+        assert_eq!(
+            pr_resolved_when(&conds),
+            vec!["merged".to_string(), "closed".to_string()]
+        );
+
+        let review = sample_notif(
+            "Please review PR",
+            "Review https://github.com/acme/app/pull/89 before merge",
+            Some("github_pr"),
+            Some("acme/app#89"),
+        );
+        let conds = infer_validity_conditions(&review, None);
+        assert!(pr_resolved_when(&conds).contains(&"approved".to_string()));
+    }
+
+    #[test]
+    fn partial_note_hidden_when_dropped_refs_remain_visible() {
+        let card = card_with(
+            "Disposition?",
+            "Review",
+            "",
+            vec![pr_ref("acme/app#1"), pr_ref("acme/app#2")],
+        );
+        let dropped = vec![DroppedReferenceRecord {
+            condition_id: "pr1".into(),
+            source: "github_pr".into(),
+            target: "acme/app#1".into(),
+            label: "acme/app#1".into(),
+            reason: "acme/app#1 is already approved".into(),
+            live_state: Some("approved".into()),
+            dropped_at_ms: 1,
+        }];
+        // Both refs still displayed: the drop was not applied visually.
+        assert!(dropped_references_still_visible(&card, &dropped));
+        let mut trimmed = card.clone();
+        trimmed.references.retain(|r| r.label != "acme/app#1");
+        assert!(!dropped_references_still_visible(&trimmed, &dropped));
     }
 
     #[test]

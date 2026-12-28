@@ -141,11 +141,11 @@ Inbox items can carry one or more generic **validity conditions** persisted in o
 }
 ```
 
-When omitted, Meridian infers default conditions from GitHub PR, Linear issue, and Quartermaster task references and backfills existing open items lazily without rewriting unrelated data.
+When omitted, Meridian infers default conditions from GitHub PR, Linear issue, and Quartermaster task references and backfills existing open items lazily without rewriting unrelated data. Inferred conditions describe what the decision is about: when the decision subject is one or more pull requests, a Linear key that appears only inside a PR title, description, or findings is not treated as a separate subject. A Linear issue named in the question, titles, target, metadata, or card references still gets a Linear condition. Already-persisted inferred conditions are recomputed once when the inference rule changes; explicit creator-set conditions are never overridden. Already-approved clears a PR only for review, approval, or disposition requests, not for a request to merge an approved PR.
 
 ### Outcomes, Recheck on Answer & Safety Boundaries
 
 - **Fully resolved or expired**: moves the item into the collapsed **"Cleared automatically"** section with reason, cleared timestamp, and **Undo** (`POST /api/v1/notifications/{id}/expiry/undo`). Undo suppresses immediate re-clearing (`until_condition_change` by default, or configurable `cooldown`). Auto-clearing NEVER mutates Quartermaster tasks, Linear issues, or PRs.
-- **Partially resolved**: when multiple peer references exist and only some finish, finished references are dropped and noted compactly while keeping the card active for the remaining ones.
+- **Partially resolved**: when multiple peer references exist and only some finish, finished references are dropped and noted compactly while keeping the card active for the remaining ones. If dropping them would leave no visible references while the item stays open, the references stay visible with their resolved-state labels and the dropped-resolved note is not shown.
 - **Changed (e.g. new PR head)**: stale approval options are disabled immediately and async Helium option refresh runs for the new state.
 - **Recheck on answer**: `POST /api/v1/notifications/{id}/answer` performs a freshness-bounded zero-token recheck (`answer_recheck_max_age_secs`, default 15s) before recording or dispatching. Stale items return `409 Conflict` (`stale: true`) with an inline explanation on the card and zero external writes or dispatch; still-valid items keep immediate dispatch by default (`skip_dispatch` opt-out preserved).
