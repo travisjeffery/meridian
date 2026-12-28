@@ -369,8 +369,26 @@ fn parse_pr_label(label: &str) -> Option<(String, String, String)> {
     Some((owner.to_string(), repo.to_string(), num.to_string()))
 }
 
-async fn fetch_pr(owner: &str, repo: &str, num: &str) -> Option<(String, bool, Option<String>)> {
-    let bin = std::env::var("MERIDIAN_GH_BIN").unwrap_or_else(|_| "gh".to_string());
+async fn fetch_pr(
+    runtime: &RuntimeHandle,
+    owner: &str,
+    repo: &str,
+    num: &str,
+) -> Option<(String, bool, Option<String>)> {
+    let configured = runtime.config().effective_watches_config().gh_bin;
+    let configured = configured.trim();
+    let bin = if !configured.is_empty() && configured != "gh" {
+        configured.to_string()
+    } else if let Ok(env_bin) = std::env::var("MERIDIAN_GH_BIN")
+        && !env_bin.trim().is_empty()
+    {
+        env_bin.trim().to_string()
+    } else {
+        "gh".to_string()
+    };
+    if runtime.config().harness.primary == meridian_types::HarnessKind::Mock && bin == "gh" {
+        return None;
+    }
     let mut cmd = tokio::process::Command::new(bin);
     cmd.args([
         "api",
@@ -428,7 +446,7 @@ pub async fn annotate_github_references(
         let state = if let Some((state, merged, sha, _)) = fresh {
             Some((state, merged, sha))
         } else if allow_live && github_lookups_enabled() {
-            match fetch_pr(&owner, &repo, &num).await {
+            match fetch_pr(runtime, &owner, &repo, &num).await {
                 Some((state, merged, sha)) => {
                     let _ = runtime.storage().put_github_pr_state_cache(
                         &key,

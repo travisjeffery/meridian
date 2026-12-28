@@ -42,6 +42,8 @@
     onRetryFollowup?: () => void;
     skipDispatch?: boolean;
     onToggleSkipDispatch?: () => void;
+    staleOnAnswerReason?: string | null;
+    onRefreshStaleCard?: () => void;
   }
 
   let {
@@ -79,6 +81,8 @@
     onRetryFollowup,
     skipDispatch = false,
     onToggleSkipDispatch,
+    staleOnAnswerReason = null,
+    onRefreshStaleCard,
   }: Props = $props();
 
   let detailsExpanded = $state(false);
@@ -106,6 +110,19 @@
   const effectiveError = $derived(
     cardError ??
       (decision.last_delivery?.status === 'failed' ? decision.last_delivery.error ?? null : null),
+  );
+  const expiry = $derived(note.expiry ?? null);
+  const partialResolutionNotice = $derived.by(() => {
+    if (!expiry) return null;
+    if (expiry.partial_resolution_note?.trim()) return expiry.partial_resolution_note.trim();
+    if (expiry.dropped_references && expiry.dropped_references.length > 0) {
+      return `Dropped resolved: ${expiry.dropped_references.map((d) => d.reason || d.label).join('; ')}`;
+    }
+    return null;
+  });
+  const changedSources = $derived(expiry?.changed_sources ?? []);
+  const effectiveStaleOnAnswer = $derived(
+    staleOnAnswerReason?.trim() || expiry?.stale_on_answer_reason?.trim() || null,
   );
   // Option details, including conditions such as "once" / "only if" / "unless", stay on the option.
   const hiddenOptionDetails = $derived([] as typeof decision.options);
@@ -525,6 +542,61 @@
       </div>
     {/if}
 
+    <!-- Compact partial-resolution notice (dropped resolved references; remaining stay active) -->
+    {#if partialResolutionNotice}
+      <div
+        data-testid="decision-partial-resolution"
+        class="rounded-lg border border-teal-500/35 bg-teal-500/10 px-2.5 py-1.5 text-[11.5px] leading-snug text-teal-100 break-words"
+      >
+        <span class="font-semibold text-teal-300">Partial update:</span>
+        {shortenShas(partialResolutionNotice)}
+      </div>
+    {/if}
+
+    <!-- Compact changed-state notice (e.g. new PR head invalidated prior review) -->
+    {#if changedSources.length > 0}
+      <div
+        data-testid="decision-changed-state"
+        class="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11.5px] leading-snug text-amber-100 break-words"
+      >
+        <span class="font-semibold text-amber-300">Changed since review:</span>
+        {changedSources.map((c) => shortenShas(c.reason)).join('; ')}
+        {#if decision.deriving_options}
+          <span class="ml-1 text-amber-200/80 italic">· Refreshing options…</span>
+        {:else if expiry?.options_refreshed}
+          <span class="ml-1 text-teal-200">· Options refreshed for new state</span>
+        {/if}
+      </div>
+    {/if}
+
+    <!-- Stale-on-answer explanation (blocked before dispatch on recheck) -->
+    {#if effectiveStaleOnAnswer}
+      <div
+        role="alert"
+        data-testid="decision-stale-on-answer"
+        class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/50 bg-rose-500/15 px-2.5 py-2 text-xs text-rose-100"
+      >
+        <span class="min-w-0 flex-1 break-words">
+          <span class="font-semibold text-rose-200">Not dispatched — item is stale:</span>
+          {shortenShas(effectiveStaleOnAnswer)}
+        </span>
+        {#if onRefreshStaleCard}
+          <button
+            type="button"
+            data-testid="decision-stale-refresh-button"
+            disabled={isBusy}
+            class="touch-target shrink-0 rounded-lg border border-rose-400/60 bg-rose-500/20 px-3 text-xs font-semibold text-rose-100 hover:bg-rose-500/30 disabled:opacity-40"
+            onclick={(ev) => {
+              ev.stopPropagation();
+              onRefreshStaleCard?.();
+            }}
+          >
+            Refresh
+          </button>
+        {/if}
+      </div>
+    {/if}
+
     {#if activeCard && decision.already_answered_note}
       <div
         data-testid="decision-already-answered"
@@ -573,7 +645,7 @@
     {/if}
 
     <!-- Delivery or triage error banner with Retry action -->
-    {#if effectiveError}
+    {#if effectiveError && !effectiveStaleOnAnswer}
       <div
         role="alert"
         data-testid="alert-error"
@@ -683,18 +755,23 @@
               data-testid={`decision-option-${opt.id}`}
               data-recommended={opt.recommended ? 'true' : 'false'}
               data-external-write={opt.implies_external_write ? 'true' : 'false'}
-              disabled={isBusy}
-              class="touch-target group flex w-full items-start gap-2.5 rounded-xl border px-3 py-2.5 text-left transition disabled:opacity-40 {opt.recommended
-                ? 'border-teal-400/90 bg-teal-400/15 text-slate-100 ring-1 ring-teal-400/35 hover:bg-teal-400/22'
-                : 'border-slate-700/90 bg-inset text-slate-100 hover:border-teal-400/50 hover:bg-elevated'}"
+              data-disabled={opt.disabled ? 'true' : 'false'}
+              disabled={isBusy || Boolean(opt.disabled)}
+              title={opt.disabled ? opt.disabled_reason ?? 'Stale option disabled' : undefined}
+              class="touch-target group flex w-full items-start gap-2.5 rounded-xl border px-3 py-2.5 text-left transition disabled:opacity-45 {opt.disabled
+                ? 'cursor-not-allowed border-slate-800 bg-inset/60 text-slate-400'
+                : opt.recommended
+                  ? 'border-teal-400/90 bg-teal-400/15 text-slate-100 ring-1 ring-teal-400/35 hover:bg-teal-400/22'
+                  : 'border-slate-700/90 bg-inset text-slate-100 hover:border-teal-400/50 hover:bg-elevated'}"
               onclick={(ev) => {
                 ev.stopPropagation();
+                if (opt.disabled) return;
                 onFocusCard();
                 onSelectOption(opt);
               }}
             >
               <span
-                class="mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md border font-mono text-[11px] font-bold {opt.recommended
+                class="mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md border font-mono text-[11px] font-bold {opt.recommended && !opt.disabled
                   ? 'border-teal-300/80 bg-teal-400 text-slate-950'
                   : 'border-slate-600/80 bg-slate-800/90 text-slate-300'}"
               >
@@ -702,10 +779,17 @@
               </span>
               <span class="min-w-0 flex-1 space-y-0.5">
                 <span class="flex flex-wrap items-center gap-1.5">
-                  <span class="text-[12.5px] font-semibold leading-snug break-words">
+                  <span class="text-[12.5px] font-semibold leading-snug break-words {opt.disabled ? 'line-through' : ''}">
                     {opt.label}
                   </span>
-                  {#if opt.recommended}
+                  {#if opt.disabled}
+                    <span
+                      data-testid="decision-option-stale-badge"
+                      class="rounded-md border border-rose-400/50 bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-rose-200"
+                    >
+                      Stale
+                    </span>
+                  {:else if opt.recommended}
                     <span
                       data-testid="decision-recommended-badge"
                       data-recommendation-source={decision.recommendation_source ?? 'conservative_default'}
@@ -728,7 +812,14 @@
                     </span>
                   {/if}
                 </span>
-                {#if opt.detail?.trim()}
+                {#if opt.disabled && opt.disabled_reason?.trim()}
+                  <span
+                    data-testid="decision-option-disabled-reason"
+                    class="block text-[11px] leading-snug text-rose-200/90 break-words"
+                  >
+                    {shortenShas(opt.disabled_reason)}
+                  </span>
+                {:else if opt.detail?.trim()}
                   <span
                     data-testid="decision-option-detail"
                     class="block text-[11px] leading-snug text-slate-300/90 break-words"

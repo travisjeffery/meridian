@@ -96,3 +96,56 @@ NEEDS_ME ANSWERED: free text to How should we disposition backend#19551 and back
   - `notification_decision_deliveries` (atomic idempotency lock and latest delivery outcome per `notification_id`).
 - **Replay determinism preserved**: `notifications_log` mutations from answering go exclusively through `EventPayload::NotificationAnswered`, so `mrd replay-verify` produces a bit-identical projection hash before and after rebuild.
 - **Lazy, idempotent backfill**: existing live open alerts with `metadata_json = "{}"` (and `watch_id = null`) are enriched automatically on `GET /api/v1/notifications` (bounded concurrency and timeout, read-only Quartermaster lookup) and during Quartermaster watch polls, caching the parsed card in `decision_context_cache` with zero manual DB edits.
+
+---
+
+## 7. Generic Auto-Expiry & Validity Conditions
+
+Inbox items can carry one or more generic **validity conditions** persisted in operational tables via migration `0013_inbox_expiry.sql` (`inbox_expiry_state`, `inbox_source_state_cache`, `inbox_model_check_log`). Evaluation runs off the HTTP request path (background loop + on-demand `POST /api/v1/notifications/expiry/refresh`).
+
+### Condition Kinds
+
+1. **`source_state`** *(zero tokens)*: read-only adapter lookup against a referenced source.
+   - `github_pr`: read-only `gh api` (merged, closed, already approved via `/reviews`, and head SHA change).
+   - `linear_issue`: read-only `mcp-mux` `"linear"` server tools only (`get_issue` / `list_issues` / `RetrieveEntities`; never writes).
+   - `quartermaster_task`: read-only `QuartermasterBridge` (`closed` or no longer `needs_me`, plus decision state).
+   - **Extension point**: implement `meridian_server::SourceStateAdapter` and register it on `SourceStateRegistry` to add read-only adapters such as `grafana_alert` (recovered) or `deploy`.
+2. **`deadline`** *(zero tokens)*: expires at an RFC3339 timestamp (`expires_at`).
+3. **`model_check`** *(fallback only)*: runs ONLY when an item has ZERO `source_state` and ZERO `deadline` conditions, using the read-only Helium backend (`[inbox_expiry]` or `[proactive]`, defaulting to `gemini-helium-medium` / `medium`), throttled per item (`model_check_min_interval_secs`, default 4h), only when related context changed, and capped globally (`model_checks_per_hour`, default 6). Uncertain, malformed, failed, or timed-out checks leave the item unchanged.
+
+### Explicit Creation Format
+
+`POST /api/v1/notifications` (and `mrd notifications create`, watch `options.validity_conditions`, or `NotificationMeta.validity_conditions`) accepts:
+
+```json
+{
+  "title": "Review PR #25",
+  "body": "Please review travisjeffery/meridian#25",
+  "expires_at": "2026-12-28T15:00:00Z",
+  "expires_reason": "Standup started",
+  "validity_conditions": [
+    {
+      "kind": "source_state",
+      "source": "github_pr",
+      "target": "travisjeffery/meridian#25",
+      "resolved_when": ["merged", "closed", "approved"],
+      "expected_head_sha": "abcdef1234567"
+    },
+    {
+      "kind": "source_state",
+      "source": "linear_issue",
+      "target": "ENG-123",
+      "resolved_when": ["done", "canceled"]
+    }
+  ]
+}
+```
+
+When omitted, Meridian infers default conditions from GitHub PR, Linear issue, and Quartermaster task references and backfills existing open items lazily without rewriting unrelated data.
+
+### Outcomes, Recheck on Answer & Safety Boundaries
+
+- **Fully resolved or expired**: moves the item into the collapsed **"Cleared automatically"** section with reason, cleared timestamp, and **Undo** (`POST /api/v1/notifications/{id}/expiry/undo`). Undo suppresses immediate re-clearing (`until_condition_change` by default, or configurable `cooldown`). Auto-clearing NEVER mutates Quartermaster tasks, Linear issues, or PRs.
+- **Partially resolved**: when multiple peer references exist and only some finish, finished references are dropped and noted compactly while keeping the card active for the remaining ones.
+- **Changed (e.g. new PR head)**: stale approval options are disabled immediately and async Helium option refresh runs for the new state.
+- **Recheck on answer**: `POST /api/v1/notifications/{id}/answer` performs a freshness-bounded zero-token recheck (`answer_recheck_max_age_secs`, default 15s) before recording or dispatching. Stale items return `409 Conflict` (`stale: true`) with an inline explanation on the card and zero external writes or dispatch; still-valid items keep immediate dispatch by default (`skip_dispatch` opt-out preserved).

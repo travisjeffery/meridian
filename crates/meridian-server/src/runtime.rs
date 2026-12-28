@@ -1,4 +1,5 @@
 use crate::decision::DecisionDerivationTracker;
+use crate::inbox_expiry::{BatchExpiryEvalReport, InboxExpiryService};
 use crate::media::MediaService;
 use crate::quartermaster::{QuartermasterBridge, QuartermasterError};
 use crate::sprint3::{AtlasServices, WheelJob};
@@ -32,9 +33,9 @@ use meridian_types::{
     MediaAttachmentDto, MediaId, MediaKind, MeridianConfig, ModelFamily, ModelTier, NodeId,
     NodeKind, NotificationId, NotificationTriageAction, NotificationTriageState,
     NotificationUrgency, OutboxIntentId, OutboxState, ReconcileOutcome, ResolvedAgyModelConfig,
-    SecretScrubber, SecurityLayer, ThreadId, TimestampMs, TurnId, TurnState, WatchId, WatchKind,
-    WatchSource, WatchStatus, WorkerState, derive_notification_target, is_snooze_expired,
-    supports_remote_idempotency_key,
+    SecretScrubber, SecurityLayer, ThreadId, TimestampMs, TurnId, TurnState, ValidityCondition,
+    WatchId, WatchKind, WatchSource, WatchStatus, WorkerState, derive_notification_target,
+    is_snooze_expired, supports_remote_idempotency_key,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -60,6 +61,7 @@ pub struct NotificationMeta {
     pub watch_id: Option<String>,
     pub metadata_json: Option<String>,
     pub initial_triage_state: Option<NotificationTriageState>,
+    pub validity_conditions: Option<Vec<ValidityCondition>>,
 }
 
 /// Typed SSE frame broadcast to connected Desktop & iPhone Safari PWA clients.
@@ -345,6 +347,7 @@ pub struct RuntimeHandle {
     notifier: NotificationRouter,
     atlas: AtlasServices,
     decision_derivations: DecisionDerivationTracker,
+    inbox_expiry: InboxExpiryService,
     scrubber: Arc<SecretScrubber>,
     config: Arc<MeridianConfig>,
     root_cancel: CancellationToken,
@@ -475,6 +478,12 @@ impl RuntimeHandle {
             storage.clone(),
             scrubber.clone(),
         );
+        let inbox_expiry = InboxExpiryService::with_defaults(
+            &config_arc,
+            storage.clone(),
+            mcp.clone(),
+            quartermaster.clone(),
+        );
 
         let boot_epoch = Ulid::new().to_string();
         let root_cancel = CancellationToken::new();
@@ -493,6 +502,7 @@ impl RuntimeHandle {
             notifier: notifier.clone(),
             atlas: atlas.clone(),
             decision_derivations: DecisionDerivationTracker::new(),
+            inbox_expiry,
             scrubber: scrubber.clone(),
             config: config_arc.clone(),
             root_cancel: root_cancel.clone(),
@@ -527,6 +537,60 @@ impl RuntimeHandle {
         };
 
         tokio::spawn(actor.run());
+
+        // Spawn background Decision Inbox validity backfill & periodic evaluator (strictly off
+        // the HTTP request path, cancelled cleanly on RuntimeHandle::shutdown).
+        if handle.config.inbox_expiry.enabled {
+            let expiry_rt = handle.clone();
+            let cancel = handle.root_cancel.child_token();
+            let interval_secs = handle.config.inbox_expiry.eval_interval_secs.max(10);
+            let is_mock = handle.config.harness.primary == HarnessKind::Mock;
+            tokio::spawn(async move {
+                // Lazy non-destructive backfill of missing inferred conditions for existing open items
+                // (pure local SQLite + inference, zero external lookups, zero tokens).
+                let boot_now = now_ms();
+                if let Ok((all, _)) = expiry_rt.storage().list_notifications_filtered(
+                    meridian_types::NotificationFilterState::All,
+                    500,
+                    boot_now,
+                ) {
+                    for rec in all {
+                        if rec.triage_state.is_reconcilable() {
+                            let _ = expiry_rt.inbox_expiry().ensure_conditions_for_notification(
+                                &expiry_rt, &rec, None, None, boot_now,
+                            );
+                        }
+                    }
+                }
+
+                // In production, run an initial sweep shortly after startup; under Mock harness
+                // wait for the full interval so tests trigger sweeps deterministically.
+                let initial_delay = if is_mock {
+                    Duration::from_secs(interval_secs)
+                } else {
+                    Duration::from_secs(5)
+                };
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(initial_delay) => {}
+                }
+
+                let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = ticker.tick() => {
+                            let _ = expiry_rt
+                                .inbox_expiry()
+                                .evaluate_all_active(&expiry_rt, now_ms())
+                                .await;
+                        }
+                    }
+                }
+            });
+        }
+
         Ok(handle)
     }
 
@@ -540,6 +604,14 @@ impl RuntimeHandle {
 
     pub fn decision_derivations(&self) -> &DecisionDerivationTracker {
         &self.decision_derivations
+    }
+
+    pub fn inbox_expiry(&self) -> &InboxExpiryService {
+        &self.inbox_expiry
+    }
+
+    pub async fn evaluate_inbox_expiry_once(&self, now_ms: TimestampMs) -> BatchExpiryEvalReport {
+        self.inbox_expiry.evaluate_all_active(self, now_ms).await
     }
 
     pub fn storage(&self) -> &Storage {
@@ -1658,6 +1730,7 @@ impl RuntimeHandle {
                 prompt,
                 timeout,
                 CancellationToken::new(),
+                None,
             )
             .await
         {
@@ -1706,6 +1779,34 @@ impl RuntimeHandle {
             user_message,
             timeout,
             parent_cancel,
+            None,
+        )
+        .await
+    }
+
+    /// Invokes the strict read-only Helium backend using `[inbox_expiry]` model/effort overrides
+    /// (falling back to `[proactive]` -> `gemini-helium-medium` / `medium`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn invoke_expiry_helium_prompt(
+        &self,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        system_prompt: &str,
+        compiled_prompt: String,
+        user_message: String,
+        timeout: Duration,
+        parent_cancel: CancellationToken,
+    ) -> Result<String, String> {
+        let resolved = self.config.resolve_inbox_expiry_agy_model();
+        self.invoke_helium_step(
+            thread_id,
+            turn_id,
+            system_prompt,
+            compiled_prompt,
+            user_message,
+            timeout,
+            parent_cancel,
+            Some(resolved),
         )
         .await
     }
@@ -1720,6 +1821,7 @@ impl RuntimeHandle {
         user_message: String,
         timeout: Duration,
         parent_cancel: CancellationToken,
+        model_override: Option<ResolvedAgyModelConfig>,
     ) -> Result<String, String> {
         let backend = self.harness_router.helium_backend();
         let child_cancel = parent_cancel.child_token();
@@ -1795,6 +1897,14 @@ impl RuntimeHandle {
             capability_mask: CapabilityMask::READ_ONLY,
         };
         self.harness_router.apply_proactive_overrides(&mut req);
+        if let Some(ov) = model_override {
+            if let Some(m) = ov.agy_model {
+                req.model_override = Some(m);
+            }
+            if let Some(e) = ov.agy_effort {
+                req.effort_override = Some(e);
+            }
+        }
 
         let (ev_tx, mut ev_rx) = mpsc::channel::<HarnessEvent>(32);
         let drain_task = tokio::spawn(async move { while ev_rx.recv().await.is_some() {} });
@@ -1910,6 +2020,17 @@ impl RuntimeHandle {
             } => Some(*notification_id),
             _ => None,
         });
+        if let Some(nid) = persisted_id
+            && let Ok(Some(notif)) = self.storage.get_notification(nid)
+        {
+            let _ = self.inbox_expiry.ensure_conditions_for_notification(
+                self,
+                &notif,
+                None,
+                meta.validity_conditions,
+                now_ms(),
+            );
+        }
         Ok(persisted_id)
     }
 
@@ -3703,6 +3824,7 @@ impl RuntimeActor {
                     first_user_text,
                     timeout,
                     cancel,
+                    None,
                 )
                 .await
             {

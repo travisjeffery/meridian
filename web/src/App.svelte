@@ -90,11 +90,13 @@
   let approvals = $state<OutboxIntentRecord[]>([]);
   let leases = $state<CapabilityLeaseRecord[]>([]);
   let inboxNotifications = $state<NotificationRecord[]>([]);
+  let autoClearedNotifications = $state<NotificationRecord[]>([]);
   let notificationCounts = $state<NotificationCounts>({
     active: 0,
     snoozed: 0,
     resolved: 0,
     dismissed: 0,
+    auto_cleared: 0,
   });
   let alertFilter = $state<'active' | 'snoozed' | 'resolved'>('active');
   let highlightedIntentId = $state<string | null>(null);
@@ -464,6 +466,7 @@
     try {
       const res = await listNotifications(nextFilter);
       inboxNotifications = res.notifications;
+      autoClearedNotifications = res.auto_cleared ?? [];
       notificationCounts = res.counts;
     } catch {
       // non-fatal if notifications endpoint unavailable
@@ -1951,6 +1954,7 @@
           {approvals}
           {leases}
           notifications={inboxNotifications}
+          {autoClearedNotifications}
           {notificationCounts}
           {alertFilter}
           {reflectorProposals}

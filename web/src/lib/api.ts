@@ -44,6 +44,8 @@ import type {
   UnwatchNotificationResponse,
   ThreadSummary,
   TimingWheelStats,
+  UndoAutoClearResponse,
+  ValidityCondition,
   WakeBudgetSnapshot,
   WatchKind,
   WatchRecord,
@@ -73,6 +75,19 @@ export function isStepUpRequiredError(err: unknown): err is ApiError & {
   data: StepUpRequiredError;
 } {
   return err instanceof ApiError && err.status === 428 && Boolean(err.data?.intent_id);
+}
+
+export function isStaleAnswerError(err: unknown): err is ApiError & {
+  data: {
+    stale: true;
+    stale_outcome?: string;
+    stale_reason?: string;
+    error?: string;
+    notification?: NotificationRecord;
+    counts?: NotificationCounts;
+  };
+} {
+  return err instanceof ApiError && err.status === 409 && err.data?.stale === true;
 }
 
 async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -1269,16 +1284,53 @@ export async function listNotifications(
       : `/api/v1/notifications?state=${encodeURIComponent(state)}`;
   const data = await apiFetch<{
     notifications?: NotificationRecord[];
+    auto_cleared?: NotificationRecord[];
     counts?: NotificationCounts;
     state?: NotificationFilterState;
   }>(path);
   const notifications = data.notifications ?? [];
+  const auto_cleared = data.auto_cleared ?? [];
   const counts = data.counts ?? deriveFallbackCounts(notifications);
   return {
     notifications,
+    auto_cleared,
     counts,
     state: data.state ?? state ?? 'active',
   };
+}
+
+export async function createNotification(payload: {
+  title: string;
+  body: string;
+  urgency?: string;
+  target_kind?: string;
+  target_id?: string;
+  expires_at?: string;
+  expires_reason?: string;
+  validity_conditions?: ValidityCondition[];
+}): Promise<{ ok: boolean; notification: NotificationRecord; counts?: NotificationCounts }> {
+  return apiFetch('/api/v1/notifications', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function undoAutoClearedNotification(
+  notificationId: string,
+): Promise<UndoAutoClearResponse> {
+  return apiFetch(`/api/v1/notifications/${encodeURIComponent(notificationId)}/expiry/undo`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export async function refreshNotificationsExpiry(
+  notificationId?: string,
+): Promise<Record<string, unknown>> {
+  return apiFetch('/api/v1/notifications/expiry/refresh', {
+    method: 'POST',
+    body: JSON.stringify(notificationId ? { notification_id: notificationId } : {}),
+  });
 }
 
 export async function triageNotification(

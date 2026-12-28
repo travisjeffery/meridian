@@ -155,6 +155,46 @@ esac
     script_path
 }
 
+static GH_ENV_RWLOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+#[cfg(unix)]
+struct GhEnvGuard {
+    prev_bin: Option<String>,
+    prev_lookups: Option<String>,
+}
+
+#[cfg(unix)]
+impl GhEnvGuard {
+    fn set(gh_bin: &Path, lookups: &str) -> Self {
+        let prev_bin = std::env::var("MERIDIAN_GH_BIN").ok();
+        let prev_lookups = std::env::var("MERIDIAN_GITHUB_LOOKUPS").ok();
+        unsafe {
+            std::env::set_var("MERIDIAN_GH_BIN", gh_bin);
+            std::env::set_var("MERIDIAN_GITHUB_LOOKUPS", lookups);
+        }
+        Self {
+            prev_bin,
+            prev_lookups,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for GhEnvGuard {
+    fn drop(&mut self) {
+        unsafe {
+            match &self.prev_bin {
+                Some(v) => std::env::set_var("MERIDIAN_GH_BIN", v),
+                None => std::env::remove_var("MERIDIAN_GH_BIN"),
+            }
+            match &self.prev_lookups {
+                Some(v) => std::env::set_var("MERIDIAN_GITHUB_LOOKUPS", v),
+                None => std::env::remove_var("MERIDIAN_GITHUB_LOOKUPS"),
+            }
+        }
+    }
+}
+
 fn make_cfg(dir: &Path, qm_bin: &Path) -> MeridianConfig {
     let mut cfg = MeridianConfig {
         data_dir: dir.to_path_buf(),
@@ -425,6 +465,7 @@ async fn bridge_validates_and_executes_note_decision_list_and_decision_answer_ar
 #[cfg(unix)]
 #[tokio::test]
 async fn legacy_backfill_delivery_failure_retry_idempotency_approval_gate_and_replay() {
+    let _gh_env_read = GH_ENV_RWLOCK.read().await;
     let dir = tempdir().unwrap();
     let argv_log = dir.path().join("argv.log");
     let fail_marker = dir.path().join("fail-once");
@@ -474,6 +515,7 @@ async fn legacy_backfill_delivery_failure_retry_idempotency_approval_gate_and_re
                 watch_id: None,
                 metadata_json: Some("{}".into()),
                 initial_triage_state: None,
+                validity_conditions: None,
             },
         )
         .await;
@@ -496,6 +538,7 @@ async fn legacy_backfill_delivery_failure_retry_idempotency_approval_gate_and_re
             watch_id: None,
             metadata_json: Some(json!({"blocker":"cargo-clippy (FAILURE)"}).to_string()),
             initial_triage_state: None,
+            validity_conditions: None,
         },
     )
     .await;
@@ -871,6 +914,7 @@ fn additive_migration_0010_preserves_existing_v9_data() {
 #[cfg(unix)]
 #[tokio::test]
 async fn background_helium_derivation_caches_by_content_hash_and_falls_back_on_timeout() {
+    let _gh_env_read = GH_ENV_RWLOCK.read().await;
     // --- Part A: Prose-only task triggers non-blocking Helium derivation, caches result ---
     let dir = tempdir().unwrap();
     let argv_log = dir.path().join("argv.log");
@@ -917,6 +961,7 @@ async fn background_helium_derivation_caches_by_content_hash_and_falls_back_on_t
             watch_id: None,
             metadata_json: Some("{}".into()),
             initial_triage_state: None,
+            validity_conditions: None,
         },
     )
     .await;
@@ -1034,6 +1079,7 @@ async fn background_helium_derivation_caches_by_content_hash_and_falls_back_on_t
             watch_id: None,
             metadata_json: Some("{}".into()),
             initial_triage_state: None,
+            validity_conditions: None,
         },
     )
     .await;
@@ -1102,6 +1148,7 @@ async fn background_helium_derivation_caches_by_content_hash_and_falls_back_on_t
 
 #[tokio::test]
 async fn watch_poll_cache_keeps_open_qm_decision_routing() {
+    let _gh_env_read = GH_ENV_RWLOCK.read().await;
     let dir = tempdir().unwrap();
     let argv_log = dir.path().join("argv.log");
     let stub = write_stub_qm_script(dir.path(), &argv_log, None);
@@ -1134,6 +1181,7 @@ async fn watch_poll_cache_keeps_open_qm_decision_routing() {
             watch_id: None,
             metadata_json: Some("{}".into()),
             initial_triage_state: None,
+            validity_conditions: None,
         },
     )
     .await;
@@ -1248,6 +1296,7 @@ async fn seed_qm(rt: &RuntimeHandle, tid: &str) {
             watch_id: None,
             metadata_json: Some("{}".into()),
             initial_triage_state: None,
+            validity_conditions: None,
         },
     )
     .await;
@@ -1298,6 +1347,7 @@ fn count_cmd(log: &Path, cmd: &str) -> usize {
 #[cfg(unix)]
 #[tokio::test]
 async fn answer_dispatches_worker_immediately_keeps_card_visible_and_is_idempotent() {
+    let _gh_env_read = GH_ENV_RWLOCK.read().await;
     let dir = tempdir().unwrap();
     let argv_log = dir.path().join("argv.log");
     let stub = write_stub_qm_script(dir.path(), &argv_log, None);
@@ -1394,6 +1444,7 @@ async fn answer_dispatches_worker_immediately_keeps_card_visible_and_is_idempote
 #[cfg(unix)]
 #[tokio::test]
 async fn previously_answered_items_are_not_dispatched_on_startup_or_list() {
+    let _gh_env_read = GH_ENV_RWLOCK.read().await;
     let dir = tempdir().unwrap();
     let argv_log = dir.path().join("argv.log");
     let stub = write_stub_qm_script(dir.path(), &argv_log, None);
@@ -1440,15 +1491,13 @@ async fn previously_answered_items_are_not_dispatched_on_startup_or_list() {
 #[cfg(unix)]
 #[tokio::test]
 async fn github_pr_state_is_shown_and_cached_before_answering() {
+    let _gh_env_write = GH_ENV_RWLOCK.write().await;
     let dir = tempdir().unwrap();
     let argv_log = dir.path().join("argv.log");
     let gh_log = dir.path().join("gh.log");
     let stub = write_stub_qm_script(dir.path(), &argv_log, None);
     let gh = write_stub_gh(dir.path(), &gh_log);
-    unsafe {
-        std::env::set_var("MERIDIAN_GH_BIN", &gh);
-        std::env::set_var("MERIDIAN_GITHUB_LOOKUPS", "1");
-    }
+    let _gh_env_guard = GhEnvGuard::set(&gh, "1");
     let (rt, app) = spawn_inbox(dir.path(), &stub).await;
     seed_qm(&rt, "t-946b2d").await;
     seed_qm(&rt, "t-miwc1n").await;
@@ -1519,6 +1568,7 @@ async fn notification_id_for(app: &axum::Router, tid: &str) -> String {
 #[cfg(unix)]
 #[tokio::test]
 async fn skip_dispatch_saves_answer_without_starting_a_worker() {
+    let _gh_env_read = GH_ENV_RWLOCK.read().await;
     let dir = tempdir().unwrap();
     let argv_log = dir.path().join("argv.log");
     let stub = write_stub_qm_script(dir.path(), &argv_log, None);
@@ -1550,6 +1600,7 @@ async fn skip_dispatch_saves_answer_without_starting_a_worker() {
 #[cfg(unix)]
 #[tokio::test]
 async fn explicit_dispatch_endpoint_still_requires_approval() {
+    let _gh_env_read = GH_ENV_RWLOCK.read().await;
     let dir = tempdir().unwrap();
     let argv_log = dir.path().join("argv.log");
     let stub = write_stub_qm_script(dir.path(), &argv_log, None);
@@ -1591,6 +1642,7 @@ async fn explicit_dispatch_endpoint_still_requires_approval() {
 #[cfg(unix)]
 #[tokio::test]
 async fn attached_worker_is_not_dispatched_again() {
+    let _gh_env_read = GH_ENV_RWLOCK.read().await;
     let dir = tempdir().unwrap();
     let argv_log = dir.path().join("argv.log");
     let stub = write_stub_qm_script(dir.path(), &argv_log, None);
@@ -1618,6 +1670,7 @@ async fn attached_worker_is_not_dispatched_again() {
 #[cfg(unix)]
 #[tokio::test]
 async fn failed_dispatch_is_shown_and_retry_starts_the_worker() {
+    let _gh_env_read = GH_ENV_RWLOCK.read().await;
     let dir = tempdir().unwrap();
     let argv_log = dir.path().join("argv.log");
     let stub = write_stub_qm_script(dir.path(), &argv_log, None);

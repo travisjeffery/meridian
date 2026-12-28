@@ -2513,6 +2513,9 @@ impl WatchService {
         })
         .to_string();
 
+        let watch_validity_conditions =
+            meridian_kernel::extract_explicit_conditions_from_metadata(&watch.options_json);
+
         // 1. Dispatch through Meridian's unified notification router (D-Bus, Web Push, SSE inline,
         //    and durable `notifications_log`), respecting quiet hours & urgency policy.
         runtime
@@ -2532,6 +2535,7 @@ impl WatchService {
                     watch_id: Some(watch.watch_id.to_string()),
                     metadata_json: Some(metadata_json),
                     initial_triage_state: Some(initial_triage_state),
+                    validity_conditions: watch_validity_conditions,
                 },
             )
             .await;

@@ -130,6 +130,7 @@ pub enum NotificationFilterState {
     Snoozed,
     Resolved,
     Dismissed,
+    AutoCleared,
     All,
 }
 
@@ -140,6 +141,7 @@ impl NotificationFilterState {
             Self::Snoozed => "snoozed",
             Self::Resolved => "resolved",
             Self::Dismissed => "dismissed",
+            Self::AutoCleared => "auto_cleared",
             Self::All => "all",
         }
     }
@@ -154,9 +156,10 @@ impl FromStr for NotificationFilterState {
             "snoozed" => Ok(Self::Snoozed),
             "resolved" => Ok(Self::Resolved),
             "dismissed" => Ok(Self::Dismissed),
+            "auto_cleared" => Ok(Self::AutoCleared),
             "all" => Ok(Self::All),
             other => Err(format!(
-                "invalid notifications state filter '{other}' (expected: active, snoozed, resolved, all)"
+                "invalid notifications state filter '{other}' (expected: active, snoozed, resolved, auto_cleared, all)"
             )),
         }
     }
@@ -164,13 +167,16 @@ impl FromStr for NotificationFilterState {
 
 /// Summary counts returned alongside `GET /api/v1/notifications`.
 /// Note: `resolved` counts all resolved + dismissed items shown under the `resolved` filter tab,
-/// while `dismissed` provides the subset count of explicitly dismissed items.
+/// `dismissed` provides the subset count of explicitly dismissed items, and `auto_cleared` counts
+/// items automatically cleared by validity conditions into the collapsed auto-cleared section.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotificationCounts {
     pub active: usize,
     pub snoozed: usize,
     pub resolved: usize,
     pub dismissed: usize,
+    #[serde(default)]
+    pub auto_cleared: usize,
 }
 
 /// Canonical parsed target for an actionable notification card.

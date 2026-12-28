@@ -1,5 +1,6 @@
 pub mod decision;
 mod decision_followup;
+pub mod inbox_expiry;
 pub mod media;
 pub mod quartermaster;
 pub mod runtime;
@@ -9,6 +10,10 @@ pub mod watch;
 pub mod web_tools;
 pub mod webauthn;
 
+pub use inbox_expiry::{
+    BatchExpiryEvalReport, EvaluateOptions, InboxExpiryService, SourceLookupError,
+    SourceStateAdapter, SourceStateRegistry,
+};
 pub use media::{MediaError, MediaFormat, MediaService, MediaStatusResponse};
 pub use quartermaster::{QuartermasterBridge, QuartermasterError, QuartermasterExecResult};
 pub use runtime::{
@@ -39,11 +44,12 @@ use meridian_kernel::{
 use meridian_mcp::{McpPolicyError, PER_MCP_SERVER_SLOTS};
 use meridian_storage::PushSubscriptionRecord;
 use meridian_types::{
-    ApprovalState, CasHash, DeadLetterResolution, HarnessExecutionMode, HarnessKind, LeaseId,
-    ModelTier, NodeId, NotificationFilterState, NotificationId, NotificationPolicyConfig,
-    NotificationTriageAction, OutboxIntentId, SecretScrubber, ThreadId, TurnId, WatchId, WatchKind,
-    WatchStatus, compute_tomorrow_9am_utc_ms, format_rfc3339_utc_ms, is_valid_safe_target_id,
-    parse_rfc3339_to_ms,
+    ApprovalState, CasHash, ConditionOrigin, ConditionRole, DeadLetterResolution,
+    HarnessExecutionMode, HarnessKind, LeaseId, ModelTier, NodeId, NotificationFilterState,
+    NotificationId, NotificationPolicyConfig, NotificationTriageAction, NotificationUrgency,
+    OutboxIntentId, SecretScrubber, ThreadId, TurnId, ValidityCondition, ValidityConditionKind,
+    WatchId, WatchKind, WatchStatus, compute_tomorrow_9am_utc_ms, format_rfc3339_utc_ms,
+    is_valid_safe_target_id, parse_rfc3339_to_ms, validate_and_normalize_conditions,
 };
 use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
@@ -183,8 +189,19 @@ pub fn build_router(state: AppState) -> Router {
         .route("/work/nodes/{id}/cancel", post(post_cancel_work_node))
         .route("/work/nodes/{id}/steer", post(post_steer_work_node))
         .route("/work/nodes/{id}/promote", post(post_promote_work_node))
-        .route("/notifications", get(list_notifications))
+        .route(
+            "/notifications",
+            get(list_notifications).post(post_create_notification),
+        )
+        .route(
+            "/notifications/expiry/refresh",
+            post(post_refresh_notifications_expiry),
+        )
         .route("/notifications/{id}/triage", post(post_triage_notification))
+        .route(
+            "/notifications/{id}/expiry/undo",
+            post(post_undo_notification_auto_clear),
+        )
         .route(
             "/notifications/{id}/answer",
             post(decision::post_answer_notification),
@@ -1588,15 +1605,335 @@ async fn list_notifications(
     )
     .await;
 
+    let auto_cleared = if matches!(
+        filter,
+        NotificationFilterState::Active | NotificationFilterState::AutoCleared
+    ) {
+        let (cleared_items, _) = storage
+            .list_notifications_filtered(NotificationFilterState::AutoCleared, 100, now_ms)
+            .unwrap_or_default();
+        decision::enrich_notifications_list_cached(
+            &state.runtime,
+            &cleared_items,
+            &active_ids,
+            &active_targets,
+            now_ms,
+        )
+        .await
+    } else {
+        Vec::new()
+    };
+
     (
         StatusCode::OK,
         Json(json!({
             "notifications": enriched,
+            "auto_cleared": auto_cleared,
             "counts": counts,
             "state": filter.as_str(),
         })),
     )
         .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateNotificationReq {
+    title: String,
+    body: String,
+    #[serde(default)]
+    urgency: Option<NotificationUrgency>,
+    #[serde(default)]
+    target_kind: Option<String>,
+    #[serde(default)]
+    target_id: Option<String>,
+    #[serde(default)]
+    target_key: Option<String>,
+    #[serde(default)]
+    dedup_key: Option<String>,
+    #[serde(default)]
+    route: Option<String>,
+    #[serde(default)]
+    metadata: Option<Value>,
+    #[serde(default)]
+    expires_at: Option<String>,
+    #[serde(default)]
+    expires_reason: Option<String>,
+    #[serde(default)]
+    validity_conditions: Option<Vec<ValidityCondition>>,
+}
+
+async fn post_create_notification(
+    State(state): State<AppState>,
+    Json(req): Json<CreateNotificationReq>,
+) -> Response {
+    let title = req.title.trim().to_string();
+    let body = req.body.trim().to_string();
+    if title.is_empty() || title.chars().count() > 240 {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "title must be non-empty and at most 240 characters",
+        );
+    }
+    if body.is_empty() || body.chars().count() > 8_000 {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "body must be non-empty and at most 8000 characters",
+        );
+    }
+
+    let mut raw_conditions = req.validity_conditions.unwrap_or_default();
+    if let Some(ref exp) = req.expires_at {
+        let trimmed = exp.trim();
+        if let Err(e) = parse_rfc3339_to_ms(trimmed) {
+            return api_error(StatusCode::BAD_REQUEST, e);
+        }
+        raw_conditions.push(ValidityCondition {
+            id: String::new(),
+            role: Some(ConditionRole::ItemOwner),
+            origin: ConditionOrigin::Explicit,
+            kind: ValidityConditionKind::Deadline {
+                expires_at: trimmed.to_string(),
+                reason: req
+                    .expires_reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from),
+            },
+        });
+    }
+
+    let explicit_conditions = if raw_conditions.is_empty() {
+        None
+    } else {
+        match validate_and_normalize_conditions(raw_conditions, ConditionOrigin::Explicit) {
+            Ok(norm) => Some(norm),
+            Err(e) => return api_error(StatusCode::BAD_REQUEST, e),
+        }
+    };
+
+    let target_kind = req
+        .target_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let target_id = req
+        .target_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let target_key = req
+        .target_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            target_kind
+                .as_ref()
+                .zip(target_id.as_ref())
+                .map(|(k, i)| format!("{k}:{i}"))
+        });
+    let dedup_key = req
+        .dedup_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| format!("api:{}", Ulid::new()));
+    let metadata_json = match req.metadata {
+        Some(v) if v.is_object() => Some(v.to_string()),
+        Some(_) => return api_error(StatusCode::BAD_REQUEST, "metadata must be a JSON object"),
+        None => Some("{}".to_string()),
+    };
+
+    let urgency = req.urgency.unwrap_or(NotificationUrgency::P1Action);
+    let route = req.route.or_else(|| Some("/inbox".to_string()));
+
+    let persisted_id = match state
+        .runtime
+        .record_notification_with_meta(
+            urgency,
+            "inline".to_string(),
+            title,
+            body,
+            route,
+            dedup_key,
+            "delivered".to_string(),
+            runtime::NotificationMeta {
+                target_key,
+                target_kind,
+                target_id,
+                watch_id: None,
+                metadata_json,
+                initial_triage_state: Some(meridian_types::NotificationTriageState::Open),
+                validity_conditions: explicit_conditions,
+            },
+        )
+        .await
+    {
+        Ok(Some(id)) => id,
+        Ok(None) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to persist notification",
+            );
+        }
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    state
+        .runtime
+        .broadcast_notification_updated(Some(persisted_id));
+
+    let storage = state.runtime.storage();
+    let now_ms = runtime::now_ms();
+    let Some(rec) = storage.get_notification(persisted_id).ok().flatten() else {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "created notification not found",
+        );
+    };
+    let counts = storage.get_notification_counts(now_ms).unwrap_or_default();
+    let (active_ids, active_targets) = storage.active_watch_lookup().unwrap_or_default();
+    let enriched = decision::enrich_single_notification_cached(
+        &state.runtime,
+        &rec,
+        &active_ids,
+        &active_targets,
+        now_ms,
+    )
+    .await;
+
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "ok": true,
+            "notification": enriched,
+            "counts": counts,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RefreshExpiryReq {
+    #[serde(default)]
+    notification_id: Option<String>,
+}
+
+async fn post_refresh_notifications_expiry(
+    State(state): State<AppState>,
+    body: Option<Json<RefreshExpiryReq>>,
+) -> Response {
+    let now_ms = runtime::now_ms();
+    let req = body.map(|b| b.0).unwrap_or_default();
+
+    if let Some(ref raw_id) = req.notification_id {
+        let Ok(notification_id) = NotificationId::from_str(raw_id.trim()) else {
+            return api_error(StatusCode::NOT_FOUND, "notification not found");
+        };
+        let storage = state.runtime.storage();
+        let Some(notif) = storage.get_notification(notification_id).ok().flatten() else {
+            return api_error(StatusCode::NOT_FOUND, "notification not found");
+        };
+        let step = state
+            .runtime
+            .inbox_expiry()
+            .evaluate_notification(
+                &state.runtime,
+                &notif,
+                now_ms,
+                inbox_expiry::EvaluateOptions::default(),
+            )
+            .await;
+        let counts = storage.get_notification_counts(now_ms).unwrap_or_default();
+        let (active_ids, active_targets) = storage.active_watch_lookup().unwrap_or_default();
+        let enriched = decision::enrich_single_notification_cached(
+            &state.runtime,
+            &notif,
+            &active_ids,
+            &active_targets,
+            now_ms,
+        )
+        .await;
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "notification": enriched,
+                "outcome": step.record.outcome.as_str(),
+                "model_check_ran": step.model_check_ran,
+                "counts": counts,
+            })),
+        )
+            .into_response();
+    }
+
+    let report = state.runtime.evaluate_inbox_expiry_once(now_ms).await;
+    let counts = state
+        .runtime
+        .storage()
+        .get_notification_counts(runtime::now_ms())
+        .unwrap_or_default();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "report": report,
+            "counts": counts,
+        })),
+    )
+        .into_response()
+}
+
+async fn post_undo_notification_auto_clear(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let Ok(notification_id) = NotificationId::from_str(id.trim()) else {
+        return api_error(StatusCode::NOT_FOUND, "notification not found");
+    };
+    let now_ms = runtime::now_ms();
+    match state
+        .runtime
+        .inbox_expiry()
+        .undo_auto_clear(&state.runtime, notification_id, now_ms)
+        .await
+    {
+        Ok(expiry_rec) => {
+            let storage = state.runtime.storage();
+            let Some(updated) = storage.get_notification(notification_id).ok().flatten() else {
+                return api_error(StatusCode::NOT_FOUND, "notification not found");
+            };
+            let counts = storage.get_notification_counts(now_ms).unwrap_or_default();
+            let (active_ids, active_targets) = storage.active_watch_lookup().unwrap_or_default();
+            let enriched = decision::enrich_single_notification_cached(
+                &state.runtime,
+                &updated,
+                &active_ids,
+                &active_targets,
+                now_ms,
+            )
+            .await;
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "notification": enriched,
+                    "expiry": expiry_rec.to_view(false),
+                    "counts": counts,
+                })),
+            )
+                .into_response()
+        }
+        Err(msg) if msg.contains("not found") => api_error(StatusCode::NOT_FOUND, msg),
+        Err(msg) => api_error(StatusCode::CONFLICT, msg),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1676,6 +2013,22 @@ async fn post_triage_notification(
         .await
     {
         Ok(updated) => {
+            // Reopening an auto-cleared notification also records undo suppression so it stays open.
+            if action == NotificationTriageAction::Reopen
+                && state
+                    .runtime
+                    .storage()
+                    .get_inbox_expiry_state(&notification_id.to_string())
+                    .ok()
+                    .flatten()
+                    .is_some_and(|e| e.auto_cleared)
+            {
+                let _ = state
+                    .runtime
+                    .inbox_expiry()
+                    .undo_auto_clear(&state.runtime, notification_id, runtime::now_ms())
+                    .await;
+            }
             let storage = state.runtime.storage();
             let counts = storage
                 .get_notification_counts(runtime::now_ms())
@@ -4347,6 +4700,7 @@ mod tests {
                             .to_string(),
                     ),
                     initial_triage_state: None,
+                    validity_conditions: None,
                 },
             )
             .await;
@@ -4371,6 +4725,7 @@ mod tests {
                             .to_string(),
                     ),
                     initial_triage_state: None,
+                    validity_conditions: None,
                 },
             )
             .await;
@@ -4466,6 +4821,7 @@ mod tests {
                     watch_id: None,
                     metadata_json: None,
                     initial_triage_state: None,
+                    validity_conditions: None,
                 },
             )
             .await;
@@ -4497,6 +4853,7 @@ mod tests {
                     watch_id: None,
                     metadata_json: None,
                     initial_triage_state: None,
+                    validity_conditions: None,
                 },
             )
             .await;

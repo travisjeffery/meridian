@@ -138,6 +138,38 @@ max_pushes_per_source_per_hour = 3
 vapid_subject = "mailto:meridian@localhost"
 enable_dbus = true
 
+[inbox_expiry]
+# Generic Decision Inbox auto-expiry: automatically evaluates validity conditions on Inbox items
+# off the request path and moves resolved/expired items into the collapsed "Cleared automatically"
+# section without modifying external sources (so Undo always stays possible).
+#
+# Zero-token checks (read-only source-state lookups for GitHub PRs, Linear issues via mcp-mux,
+# Quartermaster tasks, plus clock deadlines) run without any model calls. A strict read-only
+# Helium model check runs ONLY as a fallback when an item has neither source-state nor deadline
+# conditions, and only when related context has changed under per-item and global hourly caps.
+enabled = true
+eval_interval_secs = 120                 # Background evaluator cadence (10..=86400)
+source_cache_ttl_secs = 300              # Default read-only source lookup cache TTL (5..=86400)
+answer_recheck_max_age_secs = 15         # Short cache freshness bound on POST /notifications/{id}/answer
+lookup_timeout_secs = 6                  # Per-source lookup wall-clock timeout (1..=60)
+model_check_enabled = true               # Fallback Helium check for items with no source/deadline conditions
+model_check_min_interval_secs = 14400    # Minimum interval per item between model checks (4h)
+model_checks_per_hour = 6                # Global hourly cap on fallback model checks across all items
+model_check_timeout_secs = 15            # Wall-clock timeout for a fallback model check (1..=60)
+# Undo suppression after restoring an auto-cleared item:
+# - "until_condition_change" (default): stays restored until a source/head/state/card change occurs
+# - "cooldown": suppresses re-clearing for `undo_cooldown_secs`
+undo_suppression_mode = "until_condition_change"
+undo_cooldown_secs = 86400
+# Optional per-source cache TTL overrides (seconds):
+# [inbox_expiry.source_ttl_secs]
+# github_pr = 300
+# linear_issue = 300
+# quartermaster_task = 60
+# Optional Helium model/effort override (defaults to [proactive] or gemini-helium-medium / medium):
+# agy_model = "gemini-helium-medium"
+# agy_effort = "medium"
+
 [memory]
 # Optional local ONNX embedding weights (nomic-embed-text-v1.5 or bge-base-en-v1.5).
 # When absent, Meridian automatically uses its deterministic 768-d local embedder.

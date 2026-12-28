@@ -1088,7 +1088,13 @@ export type NotificationTriageState =
   | 'resolved'
   | 'dismissed';
 
-export type NotificationFilterState = 'active' | 'snoozed' | 'resolved' | 'dismissed' | 'all';
+export type NotificationFilterState =
+  | 'active'
+  | 'snoozed'
+  | 'resolved'
+  | 'dismissed'
+  | 'auto_cleared'
+  | 'all';
 
 export type NotificationTriageAction = 'acknowledge' | 'dismiss' | 'reopen' | 'snooze' | 'resolve';
 
@@ -1097,6 +1103,7 @@ export interface NotificationCounts {
   snoozed: number;
   resolved: number;
   dismissed?: number;
+  auto_cleared?: number;
 }
 
 export type DecisionDeliveryMode = 'qm_task_note' | 'qm_decision' | 'chat_fallback';
@@ -1137,6 +1144,63 @@ export interface DecisionChoice {
   detail?: string | null;
   recommended: boolean;
   implies_external_write: boolean;
+  disabled?: boolean;
+  disabled_reason?: string | null;
+}
+
+export type InboxExpiryOutcome = 'active' | 'partially_resolved' | 'changed' | 'auto_cleared';
+
+export interface DroppedReferenceRecord {
+  condition_id: string;
+  source: string;
+  target: string;
+  label: string;
+  reason: string;
+  live_state?: string | null;
+  dropped_at_ms: number;
+}
+
+export interface ChangedSourceRecord {
+  condition_id: string;
+  source: string;
+  target: string;
+  label: string;
+  expected_head_sha?: string | null;
+  live_head_sha?: string | null;
+  reason: string;
+  detected_at_ms: number;
+}
+
+export interface ValidityCondition {
+  id?: string;
+  role?: 'item_owner' | 'reference' | null;
+  origin?: 'explicit' | 'inferred';
+  kind: 'source_state' | 'deadline' | 'model_check';
+  source?: string;
+  target?: string;
+  resolved_when?: string[];
+  expected_head_sha?: string | null;
+  label?: string | null;
+  expires_at?: string;
+  reason?: string | null;
+  prompt_hint?: string | null;
+}
+
+export interface InboxExpiryView {
+  outcome: InboxExpiryOutcome;
+  auto_cleared: boolean;
+  clear_reason?: string | null;
+  cleared_at?: string | null;
+  cleared_at_ms?: number | null;
+  undone_at?: string | null;
+  conditions?: ValidityCondition[];
+  conditions_source?: 'explicit' | 'inferred';
+  dropped_references: DroppedReferenceRecord[];
+  partial_resolution_note?: string | null;
+  changed_sources: ChangedSourceRecord[];
+  options_refreshed?: boolean;
+  stale_on_answer_reason?: string | null;
+  last_evaluated_at?: string | null;
 }
 
 export interface DecisionDeliveryRecord {
@@ -1208,6 +1272,7 @@ export interface NotificationRecord {
   last_seen_at?: string | null;
   metadata_json?: string;
   decision?: DecisionCardPayload | null;
+  expiry?: InboxExpiryView | null;
 }
 
 export interface AnswerNotificationResponse {
@@ -1218,6 +1283,9 @@ export interface AnswerNotificationResponse {
   notification: NotificationRecord;
   counts?: NotificationCounts;
   error?: string;
+  stale?: boolean;
+  stale_outcome?: string;
+  stale_reason?: string;
   chat_handoff?: {
     thread_id: string;
     initial_message: string;
@@ -1227,8 +1295,16 @@ export interface AnswerNotificationResponse {
 
 export interface NotificationsListResponse {
   notifications: NotificationRecord[];
+  auto_cleared?: NotificationRecord[];
   counts: NotificationCounts;
   state?: NotificationFilterState;
+}
+
+export interface UndoAutoClearResponse {
+  ok: boolean;
+  notification: NotificationRecord;
+  expiry?: InboxExpiryView | null;
+  counts?: NotificationCounts;
 }
 
 export interface NotificationTriageResponse {

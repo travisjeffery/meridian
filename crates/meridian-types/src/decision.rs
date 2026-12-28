@@ -125,6 +125,10 @@ pub struct DecisionReference {
     pub stale_reason: Option<String>,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// A single concrete choice on an Inbox decision card.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecisionChoice {
@@ -138,6 +142,10 @@ pub struct DecisionChoice {
     pub recommended: bool,
     #[serde(default)]
     pub implies_external_write: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_reason: Option<String>,
 }
 
 /// Audited delivery outcome for an Inbox decision answer.

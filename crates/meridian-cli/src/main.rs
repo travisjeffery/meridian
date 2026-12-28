@@ -322,12 +322,59 @@ enum QmCommands {
 enum NotificationsCommands {
     /// List notifications & watch alerts filtered by triage state
     List {
-        /// Triage state filter: active | snoozed | resolved | dismissed | all
+        /// Triage state filter: active | snoozed | resolved | dismissed | auto_cleared | all
         #[arg(long, default_value = "active")]
         state: String,
         /// Maximum number of notifications to return (1..=500)
         #[arg(long)]
         limit: Option<usize>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create an Inbox notification with optional explicit validity conditions or deadline
+    Create {
+        /// Notification title
+        #[arg(long)]
+        title: String,
+        /// Notification body
+        #[arg(long)]
+        body: String,
+        /// Urgency: p0_critical | p1_action | p2_digest | p3_silent
+        #[arg(long)]
+        urgency: Option<String>,
+        /// Optional target kind (e.g. github_pr, linear_issue, quartermaster)
+        #[arg(long)]
+        target_kind: Option<String>,
+        /// Optional target ID (e.g. owner/repo#25, ENG-123, t-abc123)
+        #[arg(long)]
+        target_id: Option<String>,
+        /// Optional RFC3339 expiration deadline
+        #[arg(long)]
+        expires_at: Option<String>,
+        /// Optional reason shown when the deadline expires
+        #[arg(long)]
+        expires_reason: Option<String>,
+        /// Explicit ValidityCondition JSON object (repeatable)
+        #[arg(long = "condition")]
+        conditions: Vec<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Undo an automatic Inbox clear and restore the notification to Active
+    UndoClear {
+        /// Notification ID (ULID)
+        notification_id: String,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Evaluate Inbox validity conditions on demand
+    RefreshExpiry {
+        /// Optional single Notification ID (ULID) to evaluate
+        #[arg(long)]
+        notification_id: Option<String>,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -906,6 +953,43 @@ async fn main() -> ExitCode {
                 limit,
                 json: as_json,
             } => run_notifications_list(&http, &base, &state, limit, as_json).await,
+            NotificationsCommands::Create {
+                title,
+                body,
+                urgency,
+                target_kind,
+                target_id,
+                expires_at,
+                expires_reason,
+                conditions,
+                json: as_json,
+            } => {
+                run_notification_create(
+                    &http,
+                    &base,
+                    title,
+                    body,
+                    urgency,
+                    target_kind,
+                    target_id,
+                    expires_at,
+                    expires_reason,
+                    conditions,
+                    as_json,
+                )
+                .await
+            }
+            NotificationsCommands::UndoClear {
+                notification_id,
+                json: as_json,
+            } => run_notification_undo_clear(&http, &base, &notification_id, as_json).await,
+            NotificationsCommands::RefreshExpiry {
+                notification_id,
+                json: as_json,
+            } => {
+                run_notification_refresh_expiry(&http, &base, notification_id.as_deref(), as_json)
+                    .await
+            }
             NotificationsCommands::Acknowledge {
                 notification_id,
                 json: as_json,
@@ -3453,10 +3537,11 @@ async fn run_notifications_list(
             } else if status.is_success() {
                 let counts = &val["counts"];
                 println!(
-                    "Notifications (state={state_filter}): active={} snoozed={} resolved={}",
+                    "Notifications (state={state_filter}): active={} snoozed={} resolved={} auto_cleared={}",
                     counts["active"].as_u64().unwrap_or(0),
                     counts["snoozed"].as_u64().unwrap_or(0),
                     counts["resolved"].as_u64().unwrap_or(0),
+                    counts["auto_cleared"].as_u64().unwrap_or(0),
                 );
                 let items = val
                     .get("notifications")
@@ -3492,6 +3577,192 @@ async fn run_notifications_list(
                     .get("error")
                     .and_then(Value::as_str)
                     .unwrap_or("failed to list notifications");
+                eprintln!("error (HTTP {}): {err}", status.as_u16());
+            }
+            if status.is_success() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(e) => {
+            eprintln!("meridiand unreachable at {base}: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_notification_create(
+    http: &reqwest::Client,
+    base: &str,
+    title: String,
+    body: String,
+    urgency: Option<String>,
+    target_kind: Option<String>,
+    target_id: Option<String>,
+    expires_at: Option<String>,
+    expires_reason: Option<String>,
+    conditions_raw: Vec<String>,
+    as_json: bool,
+) -> ExitCode {
+    let mut parsed_conditions: Vec<Value> = Vec::with_capacity(conditions_raw.len());
+    for raw in &conditions_raw {
+        match serde_json::from_str::<Value>(raw) {
+            Ok(v) if v.is_object() => parsed_conditions.push(v),
+            Ok(_) => {
+                eprintln!("error: --condition must be a JSON object");
+                return ExitCode::FAILURE;
+            }
+            Err(e) => {
+                eprintln!("error: invalid --condition JSON: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let mut payload = serde_json::Map::new();
+    payload.insert("title".into(), json!(title));
+    payload.insert("body".into(), json!(body));
+    if let Some(u) = urgency {
+        payload.insert("urgency".into(), json!(u));
+    }
+    if let Some(tk) = target_kind {
+        payload.insert("target_kind".into(), json!(tk));
+    }
+    if let Some(tid) = target_id {
+        payload.insert("target_id".into(), json!(tid));
+    }
+    if let Some(exp) = expires_at {
+        payload.insert("expires_at".into(), json!(exp));
+    }
+    if let Some(r) = expires_reason {
+        payload.insert("expires_reason".into(), json!(r));
+    }
+    if !parsed_conditions.is_empty() {
+        payload.insert(
+            "validity_conditions".into(),
+            Value::Array(parsed_conditions),
+        );
+    }
+
+    match http
+        .post(format!("{base}/api/v1/notifications"))
+        .json(&Value::Object(payload))
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status = resp.status();
+            let val: Value = resp.json().await.unwrap_or(Value::Null);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+            } else if status.is_success() {
+                let id = val["notification"]["notification_id"]
+                    .as_str()
+                    .unwrap_or("");
+                println!("Created notification {id}");
+            } else {
+                let err = val
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("failed to create notification");
+                eprintln!("error (HTTP {}): {err}", status.as_u16());
+            }
+            if status.is_success() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(e) => {
+            eprintln!("meridiand unreachable at {base}: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_notification_undo_clear(
+    http: &reqwest::Client,
+    base: &str,
+    notification_id: &str,
+    as_json: bool,
+) -> ExitCode {
+    match http
+        .post(format!(
+            "{base}/api/v1/notifications/{notification_id}/expiry/undo"
+        ))
+        .json(&json!({}))
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status = resp.status();
+            let val: Value = resp.json().await.unwrap_or(Value::Null);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+            } else if status.is_success() {
+                println!("Restored auto-cleared notification {notification_id} to Active.");
+            } else {
+                let err = val
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("failed to undo auto-clear");
+                eprintln!("error (HTTP {}): {err}", status.as_u16());
+            }
+            if status.is_success() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(e) => {
+            eprintln!("meridiand unreachable at {base}: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_notification_refresh_expiry(
+    http: &reqwest::Client,
+    base: &str,
+    notification_id: Option<&str>,
+    as_json: bool,
+) -> ExitCode {
+    let body = match notification_id {
+        Some(id) => json!({ "notification_id": id }),
+        None => json!({}),
+    };
+    match http
+        .post(format!("{base}/api/v1/notifications/expiry/refresh"))
+        .json(&body)
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status = resp.status();
+            let val: Value = resp.json().await.unwrap_or(Value::Null);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+            } else if status.is_success() {
+                if let Some(report) = val.get("report") {
+                    println!(
+                        "Evaluated {} item(s): {} auto-cleared, {} partially resolved, {} changed, {} model check(s).",
+                        report["evaluated"].as_u64().unwrap_or(0),
+                        report["auto_cleared"].as_u64().unwrap_or(0),
+                        report["partially_resolved"].as_u64().unwrap_or(0),
+                        report["changed"].as_u64().unwrap_or(0),
+                        report["model_checks_run"].as_u64().unwrap_or(0),
+                    );
+                } else {
+                    let outcome = val["outcome"].as_str().unwrap_or("active");
+                    println!("Refreshed notification expiry -> {outcome}");
+                }
+            } else {
+                let err = val
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("failed to refresh notification expiry");
                 eprintln!("error (HTTP {}): {err}", status.as_u16());
             }
             if status.is_success() {
@@ -4021,6 +4292,60 @@ skills_dir = "~/.config/meridian/skills"
                     json: true,
                 }
             } if state == "snoozed"
+        ));
+
+        let cli = Cli::try_parse_from([
+            "mrd",
+            "notifications",
+            "create",
+            "--title",
+            "Review PR #25",
+            "--body",
+            "Check PR",
+            "--expires-at",
+            "2026-12-28T15:00:00Z",
+            "--condition",
+            r#"{"kind":"source_state","source":"github_pr","target":"travisjeffery/meridian#25"}"#,
+            "--json",
+        ])
+        .expect("parse notifications create");
+        assert!(matches!(
+            cli.command,
+            Commands::Notifications {
+                action: NotificationsCommands::Create {
+                    expires_at: Some(_),
+                    ref conditions,
+                    json: true,
+                    ..
+                }
+            } if conditions.len() == 1
+        ));
+
+        let cli = Cli::try_parse_from([
+            "mrd",
+            "notifications",
+            "undo-clear",
+            "01JH000000000000000000N001",
+            "--json",
+        ])
+        .expect("parse notifications undo-clear");
+        assert!(matches!(
+            cli.command,
+            Commands::Notifications {
+                action: NotificationsCommands::UndoClear { json: true, .. }
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["mrd", "notifications", "refresh-expiry", "--json"])
+            .expect("parse notifications refresh-expiry");
+        assert!(matches!(
+            cli.command,
+            Commands::Notifications {
+                action: NotificationsCommands::RefreshExpiry {
+                    notification_id: None,
+                    json: true
+                }
+            }
         ));
 
         let cli = Cli::try_parse_from([
