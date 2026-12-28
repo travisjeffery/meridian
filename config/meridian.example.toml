@@ -44,14 +44,15 @@ pi_model = "muse-spark-1.2"
 
 # Progress-based turn timeouts and automatic background continuation:
 # - turn_idle_timeout_secs: fail only when the harness produces zero stream activity for this long
+#   (time spent inside an in-flight tool call, e.g. a long silent build, does not count as idle)
 # - turn_max_duration_secs: generous overall wall-clock ceiling for a chat turn
 # - background_promote_after_secs: move an ongoing turn to the background after ~2 min (0 disables)
 # - worker_idle_timeout_secs / worker_max_duration_secs: independent limits for Meridian workers
 turn_idle_timeout_secs = 300
-turn_max_duration_secs = 1800
+turn_max_duration_secs = 14400
 background_promote_after_secs = 120
 worker_idle_timeout_secs = 600
-worker_max_duration_secs = 3600
+worker_max_duration_secs = 28800
 
 # Generic execution policy applied across all harness adapters (agy_stream_json, agy_acp,
 # pi_json, pi_rpc) and background DAG workers.

@@ -482,7 +482,7 @@ async fn multi_step_request_routes_to_background_worker_with_long_limit_and_keep
     );
 
     let mut cfg = base_isolated_config(tmp.path(), &fake_agy);
-    // Legacy turn_timeout_secs intentionally tiny; worker must use worker_max_duration_secs (3600s)!
+    // Legacy turn_timeout_secs intentionally tiny; worker must use worker_max_duration_secs (set to 3600s here)!
     cfg.harness.turn_timeout_secs = 1;
     cfg.harness.worker_idle_timeout_secs = 600;
     cfg.harness.worker_max_duration_secs = 3_600;
@@ -1001,4 +1001,89 @@ async fn resumed_agy_conversation_delivers_only_new_or_changed_context_across_re
     );
 
     rt2.shutdown().await;
+}
+
+#[tokio::test]
+async fn long_token_heavy_turn_with_final_answer_is_not_budget_exhausted() {
+    let tmp = tempdir().unwrap();
+    let fake_agy = tmp.path().join("heavy-agy.sh");
+    // Reports far more usage than the old chat budget (200k input, 32k output, $0.50) and
+    // stays silent inside a tool call for ~2s.
+    write_exec(
+        &fake_agy,
+        "#!/usr/bin/env sh\n\
+         printf '{\"event\":\"init\",\"conversation_id\":\"conv-heavy\"}\\n'\n\
+         printf '{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"conv-heavy\",\"step_index\":3,\"state\":\"ACTIVE\",\"step_type\":\"tool\",\"tool_name\":\"run_command\"}}\\n'\n\
+         sleep 2\n\
+         printf '{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"conv-heavy\",\"step_index\":3,\"state\":\"DONE\",\"step_type\":\"tool\",\"tool_name\":\"run_command\"}}\\n'\n\
+         printf '{\"event\":\"result\",\"result\":{\"conversation_id\":\"conv-heavy\",\"status\":\"SUCCESS\",\"response\":\"HEAVY_TURN_FINAL_ANSWER\",\"usage\":{\"input_tokens\":9000000,\"output_tokens\":900000,\"cache_read_tokens\":4000000}}}\\n'\n",
+    );
+
+    let mut cfg = base_isolated_config(tmp.path(), &fake_agy);
+    // Defaults: 4h chat ceiling, 8h worker ceiling.
+    assert_eq!(cfg.harness.turn_max_duration_secs, 14_400);
+    assert_eq!(cfg.harness.worker_max_duration_secs, 28_800);
+    cfg.harness.turn_idle_timeout_secs = 1;
+    cfg.harness.background_promote_after_secs = 0;
+
+    let chat = meridian_types::BudgetEnvelope::for_chat_turn(cfg.harness.turn_max_duration_secs);
+    assert!(chat.max_input_tokens >= 9_000_000);
+    assert!(chat.max_output_tokens >= 900_000);
+    assert_eq!(chat.max_wall_clock_ms, 14_400_000);
+    let worker =
+        meridian_types::BudgetEnvelope::for_background_worker(cfg.harness.worker_max_duration_secs);
+    assert!(worker.max_input_tokens >= chat.max_input_tokens);
+    assert_eq!(worker.max_wall_clock_ms, 28_800_000);
+
+    let storage = Storage::open(&cfg.data_dir).unwrap();
+    let mcp = McpMuxClient::from_config(&cfg.mcp).unwrap();
+    let runtime =
+        RuntimeHandle::spawn(cfg, storage.clone(), mcp, Arc::new(SecretScrubber::new())).unwrap();
+    let thread_id = runtime
+        .create_thread(
+            "Heavy turn".into(),
+            ModelTier::T1Balanced,
+            HarnessKind::AgyStreamJson,
+        )
+        .await
+        .unwrap();
+    let turn_id = runtime
+        .submit_user_message(
+            thread_id,
+            "Do a long token-heavy job".into(),
+            None,
+            "test".into(),
+        )
+        .await
+        .unwrap();
+
+    wait_until(Duration::from_secs(15), || {
+        storage
+            .list_turns(thread_id)
+            .unwrap_or_default()
+            .into_iter()
+            .any(|t| t.turn_id == turn_id && t.state.is_terminal())
+    })
+    .await;
+
+    let turn_rec = storage
+        .list_turns(thread_id)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.turn_id == turn_id)
+        .unwrap();
+    assert_eq!(
+        turn_rec.state,
+        TurnState::Completed,
+        "token-heavy turn with a final answer must complete, got {:?}",
+        turn_rec.state
+    );
+    assert!(
+        storage
+            .list_messages(thread_id)
+            .unwrap()
+            .iter()
+            .any(|m| m.role == "assistant" && m.content_text.contains("HEAVY_TURN_FINAL_ANSWER"))
+    );
+    runtime.shutdown().await;
 }
